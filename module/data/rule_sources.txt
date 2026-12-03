@@ -1,0 +1,15 @@
+# 云端规则订阅源（v1.0.7）
+# 每行：block <https 地址> 或 allow <https 地址>；# 开头是注释
+# 只认 https，http 会被拒绝；更新失败保留旧名单，不清空
+# block = 拦截名单，合并去重后写 blocklist.txt
+# allow = 放行名单，合并去重后写 whitelist.txt
+# 自建规则走 jsDelivr（v1.0.7 改）：1.0.6 用 raw.githubusercontent.com 在真机上
+# 拉不下来（自建两条 0 条失败），国内直连 GitHub raw 经常超时；
+# jsDelivr 是 GitHub 的官方 CDN 镜像，国内直连快。备路：主 URL 下载失败或
+# 解析出 0 条时，update-rules 自动把 jsDelivr 地址换算成 raw 地址再试一次。
+# 注意：jsDelivr 域名 cdn.jsdelivr.net 在自建黑名单里，需在自建白名单放行
+# @@||cdn.jsdelivr.net^，并在小米8 AGH 里刷新白名单订阅，否则平板 DNS 仍会拦它。
+# jsDelivr 有缓存延迟：刚推上 GitHub 的改动，jsDelivr 几分钟后才刷新到新版。
+# （v1.0.11 起拦截只留自建规则，anti-AD 已移除。）
+block https://cdn.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-rules@main/blacklist.txt
+allow https://cdn.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-rules@main/whitelist.txt

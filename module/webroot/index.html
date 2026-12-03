@@ -5,89 +5,125 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>广告拦截</title>
 <link rel="stylesheet" type="text/css" href="/internal/colors.css" />
+<link rel="stylesheet" type="text/css" href="/internal/insets.css" />
 <style>
-  /* 与 KernelSU 管理器对齐的 Miuix 令牌 (compose-miuix-ui/miuix 库
-     Colors.kt 的 lightColorScheme / darkColorScheme 默认值):
-       浅色 primary #3482FF / surface #F7F7F7 / surfaceContainer #FFFFFF /
-       onSurfaceVariantSummary 黑60% / dividerLine #E0E0E0 / secondary #E6E6E6 /
-       secondaryContainer #F0F0F0 / tertiaryContainer #EAF2FF / error #E94634
-       深色 primary #277AF7 / surface #000000 / surfaceContainer #242424 /
-       onSurface #F2F2F2 / summary 白50% / dividerLine #393939 /
-       secondaryContainer #434343 / tertiaryContainer #2B3B54 / error #F12522
-     若在 KSU 管理器里打开, 管理器会经 /internal/colors.css 下发它当前
-     主题的同名变量 (含 Monet 动态色), 下面的 var(--surface, …) 等会
-     优先用管理器给的值; 拿不到时回退到这里的 Miuix 默认令牌。 */
+  /* Miuix 主题（1.0.8；1.0.14 面板优化：hero + 收紧间距 + 底栏变小；
+     1.0.15 按 KernelSU / BoxProxy 原生布局重排：绿运行 hero 卡、大
+     数字三列、图标行、底栏激活态改灰 pill + 蓝字；液态玻璃折射/磨
+     砂/位移图逻辑未动）
+     变量第一来源：KernelSU 管理器下发的 /internal/colors.css。
+     管理器按当前 UiMode 生成它（MonetColorsProvider.kt，
+     tiann/KernelSU @ bec9c13）：Miuix 模式时取 MiuixTheme.colorScheme，
+     Material 模式时取 Material3 colorScheme；变量名是同一套 Material
+     命名（primary / surface / surfaceContainer / onSurface /
+     onSurfaceVariant / tertiaryContainer / outlineVariant / error 等）。
+     下面所有 var(--x, fallback) 的 fallback 都是 Miuix 0.9.4
+     lightColorScheme() 的默认值（来源：compose-miuix-ui/miuix
+     miuix-ui/.../theme/Colors.kt，经 miuix skill 的 source-verified
+     颜色表核对），只在 colors.css 没下发时生效。
+     浅/深都跟管理器走：本文件不再用 prefers-color-scheme 切整套主题。
+     唯一例外是 Miuix 没有的绿/琥珀两个自定义语义色（Miuix 的 Colors
+     里没有 success/warning/info family），深色值只能用系统深色
+     信号切，见下方 @media 块的注释。
+     页面底色用 surface 而不用 background：Miuix 里 background 与
+     surfaceContainer 在浅色都是白，卡片会融进底色；每个真实模块
+     面板（ksu_toolkit、调度器 0.4.21）都用 surface 作底、
+     surfaceContainer 作卡片，卡片才看得见。
+     液态玻璃底栏（用户要求保留，不动）：玻璃那组变量仍按系统深色切。 */
   :root{
     color-scheme:light dark;
-    --bg0:#f7f7f7; --card0:#ffffff; --text0:#000000; --muted0:rgba(0,0,0,.6);
-    --accent0:#3482ff; --accent-soft0:#eaf2ff; --line0:#e0e0e0;
-    --btn0:#f0f0f0; --tile0:#f0f0f0; --track0:#e6e6e6; --red0:#e94634;
-    --green:#0bbf6e; --green-soft:rgba(11,191,110,.12); --red-soft:rgba(233,70,52,.10);
+    --bg:var(--surface, #f7f7f7);
+    --card:var(--surfaceContainer, #ffffff);
+    --text:var(--onSurface, #000000);
+    --muted:var(--onSurfaceVariant, rgba(0,0,0,.6));
+    --accent:var(--primary, #3482ff);
+    --on-accent:var(--onPrimary, #ffffff);
+    --accent-soft:var(--tertiaryContainer, #eaf2ff);
+    --accent-container:var(--primaryContainer, #5d9bff);
+    --line:var(--outlineVariant, #e0e0e0);
+    --outline:var(--outline, #d9d9d9);
+    --btn:var(--secondaryVariant, #f0f0f0);
+    --tile:var(--secondaryContainer, #f0f0f0);
+    --track:var(--secondary, #e6e6e6);
+    --red:var(--error, #e94634);
+    --on-red:var(--onError, #ffffff);
+    --red-soft:var(--errorContainer, #fdf6f4);
+    /* 自定义语义色（Miuix 无对应 token；取值与调度器面板一致） */
+    --green:#00b578; --green-soft:#e5f7ef;
+    --amber:#f59e0b; --amber-soft:#fdf3e0;
     --glass-bg:rgba(255,255,255,.75); --glass-border:rgba(0,0,0,.06); --glass-hi:rgba(255,255,255,.65);
     --glass-lo:rgba(255,255,255,.28); --glass-tint-r:rgba(255,255,255,.20);
+    --shadow:0 1px 2px rgba(0,0,0,.04),0 4px 16px rgba(0,0,0,.05);
     --radius:20px;
   }
+  /* 例外：只有上面四个自定义色与玻璃色没有管理器变量。深色值用系统深色信号，
+     管理器默认跟随系统，所以两者默认一致；若用户在管理器里强制指定
+     与系统相反的明暗，这四个色可能错位——不影响功能，只影响这两处
+     提示色的深浅。 */
   @media (prefers-color-scheme: dark){
     :root{
-      --bg0:#000000; --card0:#242424; --text0:#f2f2f2; --muted0:rgba(255,255,255,.5);
-      --accent0:#277af7; --accent-soft0:#2b3b54; --line0:#393939;
-      --btn0:#434343; --tile0:rgba(255,255,255,.06); --track0:#434343; --red0:#f12522;
-      --green:#2fbf71; --green-soft:rgba(47,191,113,.16); --red-soft:rgba(241,37,34,.14);
+      --green:#30d158; --green-soft:rgba(48,209,88,.16);
+      --amber:#ffd60a; --amber-soft:rgba(255,214,10,.14);
       --glass-bg:rgba(36,36,36,.72); --glass-border:rgba(255,255,255,.10); --glass-hi:rgba(255,255,255,.12);
       --glass-lo:rgba(255,255,255,.05); --glass-tint-r:rgba(36,36,36,.30);
+      --shadow:0 1px 2px rgba(0,0,0,.3),0 4px 16px rgba(0,0,0,.35);
     }
-  }
-  :root{
-    --bg:var(--surface, var(--bg0));
-    --card:var(--surfaceContainer, var(--card0));
-    --text:var(--onSurface, var(--text0));
-    --muted:var(--onSurfaceVariant, var(--muted0));
-    --accent:var(--primary, var(--accent0));
-    --accent-soft:var(--tertiaryContainer, var(--accent-soft0));
-    --line:var(--outlineVariant, var(--line0));
-    --btn:var(--secondaryContainer, var(--btn0));
-    --tile:var(--secondaryContainer, var(--tile0));
-    --red:var(--error, var(--red0));
-    --track:var(--secondary, var(--track0));
   }
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei","MiSans",sans-serif;font-size:16px;line-height:1.5;-webkit-tap-highlight-color:transparent}
-  header{padding:30px 22px 4px;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;max-width:760px;margin:0 auto}
-  header h1{font-size:28px;font-weight:700;margin:0 0 4px;letter-spacing:-.3px}
+  header{padding:20px 20px 4px;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;max-width:760px;margin:0 auto}
+  header h1{font-size:28px;font-weight:700;margin:0 0 4px;letter-spacing:-.5px}
   header p{margin:0;color:var(--muted);font-size:13.5px}
-  main{padding:6px 14px 150px;max-width:760px;margin:0 auto}
-  .pill{flex:none;margin-top:8px;font-size:13px;font-weight:600;padding:6px 13px;border-radius:999px;background:var(--btn);color:var(--muted)}
-  .pill.on{background:var(--green-soft);color:var(--green)}
-  .sect{font-size:13.5px;font-weight:500;color:var(--muted);margin:26px 10px 9px}
-  .card{background:var(--card);border-radius:var(--radius);padding:8px 18px 14px;margin:0 0 6px}
-  .hint{color:var(--muted);font-size:13px;margin:8px 0 4px;line-height:1.55}
-  .warn{background:#fdf3e0;color:#7a5200;border-radius:14px;padding:12px 14px;font-size:13.5px;margin:10px 0;display:none}
-  @media (prefers-color-scheme: dark){.warn{background:rgba(255,214,10,.14);color:var(--text)}}
-  .kv{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;font-size:14px;padding-top:10px}
-  .kv>div{background:var(--tile);border-radius:14px;padding:11px 13px}
-  .kv b{font-weight:650;display:block;font-size:15px;margin-top:1px}
-  .kv span{color:var(--muted);font-size:12.5px}
-  button{appearance:none;border:0;background:var(--btn);color:var(--text);border-radius:16px;padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer;transition:transform .12s ease,background-color .15s ease,opacity .15s ease}
-  button:active{transform:scale(.95)}
-  button:disabled{opacity:.45;cursor:default}
-  button.primary{background:var(--accent);color:#fff}
+  main{padding:6px 14px 118px;max-width:760px;margin:0 auto}
+  .sect{font-size:13px;font-weight:600;color:var(--muted);margin:16px 6px 8px;letter-spacing:.5px}
+  .card{background:var(--card);border:0;border-radius:var(--radius);box-shadow:var(--shadow);padding:14px 16px;margin:0 0 4px}
+  .hint{color:var(--muted);font-size:13px;margin:8px 0 0;line-height:1.55}
+  .warn{background:var(--amber-soft);color:var(--text);border:0;border-radius:16px;padding:12px 14px;font-size:13.5px;margin:10px 0;display:none}
+  .kv{display:grid;grid-template-columns:repeat(2,1fr);gap:10px 12px;font-size:14px;padding-top:2px}
+  .kv b{font-weight:600;display:block;font-size:14px;margin-top:1px}
+  .kv span{color:var(--muted);font-size:13px}
+  /* 运行 hero 卡（1.0.15, 对照 KernelSU / BoxProxy 首页）: 运行时整
+     卡绿底, 大字是运行状态, 副行是今日拦截, 右侧大勾圆圈；停用时
+     灰底灰字。下方三列大数字是规则概况, 再下方紧凑两列其余 4 项。 */
+  .hero-card.running{background:var(--green-soft);box-shadow:none}
+  .hero{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 2px 12px}
+  .hero-state{font-size:26px;font-weight:700;letter-spacing:-.5px;line-height:1.15}
+  .hero-card.running .hero-state{color:var(--green)}
+  .hero-cap{color:var(--muted);font-size:13px;margin-top:4px}
+  .hero-cap b{color:var(--text);font-weight:700}
+  .hero-card.running .hero-cap b{color:var(--green)}
+  .hero-check{flex:none;width:64px;height:64px;color:var(--muted);opacity:.55}
+  .hero-check svg{width:64px;height:64px;display:block}
+  .hero-card.running .hero-check{color:var(--green);opacity:1}
+  .stat3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;padding:12px 2px;border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin-bottom:12px;text-align:center}
+  .hero-card.running .stat3{border-color:rgba(0,0,0,.08)}
+  .stat3 b{display:block;font-size:24px;font-weight:700;letter-spacing:-.5px;line-height:1.15}
+  .stat3 span{color:var(--muted);font-size:12.5px}
+  button{appearance:none;border:0;background:var(--btn);color:var(--text);border-radius:16px;padding:11px 10px;font-size:15px;font-weight:600;min-height:48px;cursor:pointer;transition:transform .12s ease,background-color .15s ease,opacity .15s ease}
+  button:active{transform:scale(.96)}
+  button:disabled{opacity:.4;cursor:default}
+  button.primary{background:var(--accent);color:var(--on-accent)}
   button.small{padding:7px 14px;font-size:13px;border-radius:999px}
   button.allow{background:var(--green-soft);color:var(--green)}
   button.danger{background:var(--red-soft);color:var(--red)}
-  .switch{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:13px 0;border-bottom:1px solid var(--line)}
+  .switch{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:11px 0;border-bottom:1px solid var(--line)}
   .switch:last-child{border-bottom:0}
-  .switch .t b{display:block;font-weight:600;font-size:16px}
+  .switch .t{flex:1;min-width:0}
+  .switch .t b{display:block;font-weight:600;font-size:15.5px}
   .switch .t span{color:var(--muted);font-size:13px}
-  /* Miuix Switch: 轨道 49x28, 拇指 20 圆, 关态轨道 secondary, 开态 primary */
+  /* 开关行左侧图标（1.0.15, 对照管理器设置页）: 36px 圆角方块 + 线性图标 */
+  .switch .ico{flex:none;width:36px;height:36px;border-radius:12px;background:var(--accent-soft);color:var(--accent);display:flex;align-items:center;justify-content:center}
+  .switch .ico svg{width:20px;height:20px;display:block}
+  /* Miuix Switch: 轨道 54x36, 拇指 26 圆, 关态轨道 secondary, 开态 primary（调度器面板同款） */
   .switch input{
-    -webkit-appearance:none;appearance:none;flex:none;width:49px;height:28px;margin:0;border-radius:999px;
-    background-color:var(--track);background-image:radial-gradient(circle 10px,#fff 9.5px,transparent 10.5px);
-    background-size:20px 20px;background-position:4px 4px;background-repeat:no-repeat;cursor:pointer;
+    -webkit-appearance:none;appearance:none;flex:none;width:54px;height:36px;margin:0;border-radius:999px;
+    background-color:var(--track);background-image:radial-gradient(circle 13px,#fff 12px,transparent 13.5px);
+    background-size:26px 26px;background-position:3px 5px;background-repeat:no-repeat;cursor:pointer;
     transition:background-color .2s ease,background-position .2s ease;
   }
-  .switch input:checked{background-color:var(--accent);background-position:25px 4px}
-  .switch input:disabled{opacity:.45;cursor:default}
-  .rowline{display:flex;align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid var(--line)}
+  .switch input:checked{background-color:var(--accent);background-position:25px 5px}
+  .switch input:disabled{opacity:.4;cursor:default}
+  .rowline{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
   .rowline:last-child{border-bottom:0}
   .rowline .dom{flex:1;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13.5px;word-break:break-all}
   .rowline .cnt{flex:none;color:var(--accent);font-size:12.5px;font-weight:600;background:var(--accent-soft);border-radius:999px;padding:3px 10px}
@@ -98,9 +134,9 @@
   .empty{color:var(--muted);font-size:14px;padding:10px 0}
   .listmeta{color:var(--muted);font-size:12.5px;padding:4px 0 2px}
   .morebtn{width:100%;margin-top:10px}
-  textarea{width:100%;min-height:110px;resize:vertical;border:1px solid var(--line);border-radius:14px;background:var(--tile);color:var(--text);padding:12px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13.5px;line-height:1.6;outline:none;transition:border-color .15s ease,box-shadow .15s ease}
-  textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
-  .logview{max-height:260px;overflow:auto;border:1px solid var(--line);border-radius:14px;background:var(--tile);padding:10px 12px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-all}
+  textarea{width:100%;min-height:96px;resize:vertical;border:0;border-radius:16px;background:var(--tile);color:var(--text);padding:12px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13.5px;line-height:1.6;outline:none;transition:border-color .15s ease,box-shadow .15s ease}
+  textarea:focus{box-shadow:0 0 0 2px var(--accent),0 0 0 5px var(--accent-soft)}
+  .logview{max-height:220px;overflow:auto;border:0;border-radius:16px;background:var(--tile);padding:10px 12px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-all}
   .logsize{color:var(--muted);font-size:12.5px;font-weight:400}
   .cardhead{display:flex;align-items:center;justify-content:space-between;margin:10px 0 4px}
   .cardhead b{font-size:15.5px;font-weight:650}
@@ -118,10 +154,10 @@
         任何路径下底栏都不会空白或不可读。 */
   .dock{
     position:fixed;left:50%;transform:translateX(-50%);z-index:98;
-    bottom:calc(14px + env(safe-area-inset-bottom, 0px));
-    width:min(720px,calc(100% - 28px));
+    bottom:calc(12px + var(--window-inset-bottom, env(safe-area-inset-bottom, 0px)));
+    width:min(520px,calc(100% - 48px));
     display:flex;align-items:center;justify-content:space-between;gap:6px;
-    padding:10px 16px;border-radius:999px;
+    padding:6px 8px;border-radius:999px;
     background:var(--card);
     border:1px solid var(--glass-border);
     box-shadow:0 12px 32px rgba(0,0,0,.14),inset 0 1px 0 var(--glass-hi),inset 0 -1px 0 var(--glass-lo);
@@ -151,34 +187,55 @@
   @media (prefers-reduced-transparency: reduce){
     .dock,.dock.lg-on{background:var(--card);-webkit-backdrop-filter:none;backdrop-filter:none}
   }
-  .dock-tab{position:relative;z-index:1;flex:1;background:transparent;color:var(--muted);border-radius:999px;padding:10px 0;font-size:15px;font-weight:600;transition:transform .15s ease,background-color .2s ease}
-  .dock-tab.on{background:var(--accent);color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.35),inset 0 -1px 0 rgba(0,0,0,.06)}
-  .dock-tab:active{transform:scale(.95)}
+  /* 底栏页签（1.0.15, 对照管理器底栏）: 激活态是灰 pill + 蓝字蓝标,
+     不再是整块蓝底；图标 + 文字居中。液态玻璃效果未动。 */
+  .dock-tab{position:relative;z-index:1;flex:1;display:flex;align-items:center;justify-content:center;gap:6px;background:transparent;color:var(--muted);border-radius:999px;padding:7px 0;font-size:14px;font-weight:600;transition:transform .15s ease,background-color .2s ease,color .2s ease}
+  .dock-tab svg{width:18px;height:18px;display:block}
+  .dock-tab.on{background:var(--tile);color:var(--accent)}
+  .dock-tab:active{transform:scale(.96)}
   [hidden]{display:none !important}
-  #toast{position:fixed;left:50%;bottom:104px;transform:translateX(-50%) translateY(20px);background:rgba(30,30,32,.92);color:#fff;font-size:14px;padding:10px 18px;border-radius:999px;opacity:0;pointer-events:none;transition:all .25s ease;z-index:99}
+  #toast{position:fixed;left:50%;bottom:86px;transform:translateX(-50%) translateY(20px);background:rgba(30,30,32,.92);color:#fff;font-size:14px;padding:10px 18px;border-radius:999px;opacity:0;pointer-events:none;transition:all .25s ease;z-index:99}
   #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  /* 主题设置（1.0.10，面板自带；对应管理器主题设置里的同类项）。
+     跟随管理器时用管理器下发的 colors.css；强制浅色/深色与 Monet 关
+     时用下面两套 Miuix 0.9.4 固定色板。顺序有讲究：四条规则特异度相同，
+     后面的赢——强制主题（3/4）永远优先于 Monet 关（1/2），所以主题
+     选了浅色/深色后，Monet 开关不再影响颜色。 */
+  :root[data-monet="off"]{ --bg:#f7f7f7; --card:#ffffff; --text:#000000; --muted:rgba(0,0,0,.6); --accent:#3482ff; --on-accent:#ffffff; --accent-soft:#eaf2ff; --accent-container:#5d9bff; --line:#e0e0e0; --outline:#d9d9d9; --btn:#f0f0f0; --tile:#f0f0f0; --track:#e6e6e6; --red:#e94634; --on-red:#ffffff; --red-soft:#fdf6f4; --green:#00b578; --green-soft:#e5f7ef; --amber:#f59e0b; --amber-soft:#fdf3e0; --glass-bg:rgba(255,255,255,.75); --glass-border:rgba(0,0,0,.06); --glass-hi:rgba(255,255,255,.65); --glass-lo:rgba(255,255,255,.28); --glass-tint-r:rgba(255,255,255,.20); --shadow:0 1px 2px rgba(0,0,0,.04),0 4px 16px rgba(0,0,0,.05); }
+  @media (prefers-color-scheme: dark){ :root[data-monet="off"]{ --bg:#000000; --card:#242424; --text:#f2f2f2; --muted:rgba(255,255,255,.5); --accent:#277af7; --accent-soft:#2b3b54; --accent-container:#338fe4; --line:#393939; --outline:#404040; --btn:#434343; --tile:rgba(255,255,255,.06); --track:#434343; --red:#f12522; --red-soft:#2e0603; --green:#30d158; --green-soft:rgba(48,209,88,.16); --amber:#ffd60a; --amber-soft:rgba(255,214,10,.14); --glass-bg:rgba(36,36,36,.72); --glass-border:rgba(255,255,255,.10); --glass-hi:rgba(255,255,255,.12); --glass-lo:rgba(255,255,255,.05); --glass-tint-r:rgba(36,36,36,.30); --shadow:0 1px 2px rgba(0,0,0,.3),0 4px 16px rgba(0,0,0,.35); } }
+  :root[data-theme="light"]{ --bg:#f7f7f7; --card:#ffffff; --text:#000000; --muted:rgba(0,0,0,.6); --accent:#3482ff; --on-accent:#ffffff; --accent-soft:#eaf2ff; --accent-container:#5d9bff; --line:#e0e0e0; --outline:#d9d9d9; --btn:#f0f0f0; --tile:#f0f0f0; --track:#e6e6e6; --red:#e94634; --on-red:#ffffff; --red-soft:#fdf6f4; --green:#00b578; --green-soft:#e5f7ef; --amber:#f59e0b; --amber-soft:#fdf3e0; --glass-bg:rgba(255,255,255,.75); --glass-border:rgba(0,0,0,.06); --glass-hi:rgba(255,255,255,.65); --glass-lo:rgba(255,255,255,.28); --glass-tint-r:rgba(255,255,255,.20); --shadow:0 1px 2px rgba(0,0,0,.04),0 4px 16px rgba(0,0,0,.05); }
+  :root[data-theme="dark"]{ --bg:#000000; --card:#242424; --text:#f2f2f2; --muted:rgba(255,255,255,.5); --accent:#277af7; --on-accent:#ffffff; --accent-soft:#2b3b54; --accent-container:#338fe4; --line:#393939; --outline:#404040; --btn:#434343; --tile:rgba(255,255,255,.06); --track:#434343; --red:#f12522; --on-red:#ffffff; --red-soft:#2e0603; --green:#30d158; --green-soft:rgba(48,209,88,.16); --amber:#ffd60a; --amber-soft:rgba(255,214,10,.14); --glass-bg:rgba(36,36,36,.72); --glass-border:rgba(255,255,255,.10); --glass-hi:rgba(255,255,255,.12); --glass-lo:rgba(255,255,255,.05); --glass-tint-r:rgba(36,36,36,.30); --shadow:0 1px 2px rgba(0,0,0,.3),0 4px 16px rgba(0,0,0,.35); }
+  html[data-blur="off"] .dock{ -webkit-backdrop-filter:none; backdrop-filter:none; }
 </style>
 </head>
 <body>
 <header>
   <div>
     <h1>广告拦截</h1>
-    <p>自研 NFQUEUE · DNS + HTTPS 域名双层过滤 · 与 BoxProxy 共存</p>
+    <p>DNS + SNI 双层拦截 · 与 BoxProxy 共存</p>
   </div>
-  <div class="pill" id="runPill">读取中</div>
 </header>
 <main>
   <div class="warn" id="envWarn">不在 KernelSU WebUI 里打开（没有 ksu 桥），只能看界面，按钮不可用。请在 KernelSU 管理器里打开本模块的 WebUI。</div>
 
   <div id="pageControl">
   <div class="sect">状态</div>
-  <div class="card">
+  <div class="card hero-card" id="statusCard">
+    <div class="hero">
+      <div>
+        <div class="hero-state" id="stRunning">—</div>
+        <div class="hero-cap">今日拦截 <b id="stToday">—</b> 次 <span id="stTodaySub"></span></div>
+      </div>
+      <span class="hero-check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="8 12.5 11 15.5 16 9.5"/></svg></span>
+    </div>
+    <div class="stat3">
+      <div><b id="stRules">—</b><span>拦截规则</span></div>
+      <div><b id="stWhite">—</b><span>放行规则</span></div>
+      <div><b id="stWild">—</b><span>通配符</span></div>
+    </div>
     <div class="kv">
-      <div><span>运行状态</span><b id="stRunning">—</b></div>
-      <div><span>今日拦截</span><b id="stToday">—</b></div>
-      <div><span>内置拦截规则</span><b id="stRules">—</b></div>
-      <div><span>保险白名单</span><b id="stWhite">—</b></div>
       <div><span>我的名单</span><b id="stUser">—</b></div>
+      <div><span>上次更新</span><b id="stCloud">—</b></div>
       <div><span>BoxProxy 豁免</span><b id="stProxy">—</b></div>
       <div><span>QUIC 拦截</span><b id="stQuic">—</b></div>
     </div>
@@ -187,10 +244,10 @@
 
   <div class="sect">开关</div>
   <div class="card">
-    <label class="switch"><div class="t"><b>总开关</b><span>关闭后守护进程停止，规则链清除</span></div><input type="checkbox" id="swEnabled"></label>
-    <label class="switch"><div class="t"><b>DNS 拦截</b><span>按域名拦截 DNS 查询（53 端口）</span></div><input type="checkbox" id="swDns"></label>
-    <label class="switch"><div class="t"><b>SNI 拦截</b><span>按域名拦截 HTTPS / HTTP 连接（443 / 8443 / 80）</span></div><input type="checkbox" id="swSni"></label>
-    <label class="switch"><div class="t"><b>QUIC 拦截</b><span>丢弃 UDP 443，迫使 App 回落 TCP 再按域名拦截</span></div><input type="checkbox" id="swQuic"></label>
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg></span><div class="t"><b>总开关</b><span>关闭后守护进程停止，规则链清除</span></div><input type="checkbox" id="swEnabled"></label>
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span><div class="t"><b>DNS 拦截</b><span>按域名拦截 DNS 查询（53 端口）</span></div><input type="checkbox" id="swDns"></label>
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span><div class="t"><b>SNI 拦截</b><span>按域名拦截 HTTPS / HTTP 连接（443 / 8443 / 80）</span></div><input type="checkbox" id="swSni"></label>
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span><div class="t"><b>QUIC 拦截</b><span>丢弃 UDP 443，迫使 App 回落 TCP 再按域名拦截</span></div><input type="checkbox" id="swQuic"></label>
   </div>
 
   <div class="sect">最近拦截</div>
@@ -203,18 +260,47 @@
   </div>
 
   <div id="pageTools" hidden>
+  <div class="sect">主题</div>
+  <div class="card">
+    <div class="cardhead"><b>主题模式</b></div>
+    <div class="btnrow" id="themeModeRow">
+      <button class="small" id="btnThemeAuto">跟随管理器</button>
+      <button class="small" id="btnThemeLight">浅色</button>
+      <button class="small" id="btnThemeDark">深色</button>
+    </div>
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg></span><div class="t"><b>Monet 颜色</b><span>开：用管理器动态取色；关：固定小米蓝</span></div><input type="checkbox" id="swMonet"></label>
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></span><div class="t"><b>液态玻璃</b><span>底栏折射效果；关了只剩磨砂玻璃</span></div><input type="checkbox" id="swLiquid"></label>
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></span><div class="t"><b>模糊效果</b><span>底栏的背景模糊；关了底栏就是实色</span></div><input type="checkbox" id="swBlur"></label>
+    <p class="hint">强制浅色/深色只影响本面板。悬浮底栏就是下面那个页签栏，已经有了；导航栏角标、返回手势、界面缩放、模块描述行数是管理器本身的功能，模块面板加不了。</p>
+  </div>
   <div class="sect">运行日志</div>
   <div class="card">
-    <label class="switch"><div class="t"><b>运行日志</b><span>记录启动、名单加载与异常；关闭不影响拦截与计数</span></div><input type="checkbox" id="swLog"></label>
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></span><div class="t"><b>运行日志</b><span>记录启动、名单加载与异常；关闭不影响拦截与计数</span></div><input type="checkbox" id="swLog"></label>
     <div class="cardhead" style="margin-top:12px"><b>最近日志</b><span class="logsize" id="logSize"></span><button class="small" id="btnLog">刷新</button></div>
     <div class="logview" id="logView">读取中…</div>
     <p class="hint">日志文件单个上限 512 KB，超出自动轮转、只留一个备份，不会越长越大。</p>
+  </div>
+  <div class="sect">云端规则</div>
+  <div class="card">
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg></span><div class="t"><b>云端更新</b><span>允许拉取订阅源更新规则；关闭后不再拉取，已下载的规则继续生效</span></div><input type="checkbox" id="swCloud"></label>
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></span><div class="t"><b>自动更新</b><span>开机后及每隔 24 小时自动拉取一次（空规则时开机后尽快补拉）</span></div><input type="checkbox" id="swCloudAuto"></label>
+    <p class="hint">订阅源已固定：只用自建 ad-dns-rules（拦截 + 放行）。更新失败保留旧名单；用户名单与安全白名单不受影响。</p>
+    <div class="btnrow">
+      <button class="primary" id="btnUpdateRules">立即更新</button>
+      <button id="btnCloudStatus">刷新状态</button>
+      <button class="danger" id="btnClearCloud">清空云端规则</button>
+      <button id="btnClearDns">清理 DNS 缓存</button>
+    </div>
+    <div class="cardhead"><b>更新状态</b></div>
+    <div id="cloudSummary"><div class="empty">读取中…</div></div>
+    <div id="cloudList"></div>
+    <p class="hint">「清空云端规则」把拦截 / 放行名单写回空占位（不断网、不误杀），下次更新可重新拉取。「清理 DNS 缓存」刷掉系统里缓存的解析结果，改规则 / 加白后点一下立即生效，不用等缓存过期；个别 App（如抖音）需划掉重进一次。</p>
   </div>
   <div class="sect">我的名单</div>
   <div class="card">
     <div class="cardhead"><b>放行名单</b><button class="small primary" id="btnSaveWhite">保存</button></div>
     <textarea id="taWhite" placeholder="一行一个域名，如 example.com（放行其全部子域）" spellcheck="false"></textarea>
-    <p class="hint">优先级最高：放行名单 &gt; 保险白名单 &gt; 我的拦截名单 &gt; 内置规则。</p>
+    <p class="hint">优先级：我的放行 &gt; 安全白名单 &gt; 云端放行 &gt; 我的拦截 &gt; 云端拦截。安全白名单是本地保险丝，断网也不误杀。</p>
   </div>
   <div class="card">
     <div class="cardhead"><b>拦截名单</b><button class="small primary" id="btnSaveBlock">保存</button></div>
@@ -225,8 +311,8 @@
   </div>
 </main>
 <div class="dock" id="dockBar">
-  <button class="dock-tab on" id="tabControl">控制</button>
-  <button class="dock-tab" id="tabTools">工具</button>
+  <button class="dock-tab on" id="tabControl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg><span>控制</span></button>
+  <button class="dock-tab" id="tabTools"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg><span>工具</span></button>
 </div>
 <!-- 液态玻璃折射滤镜: feImage 的位移图由 JS 按底栏尺寸在 canvas 上
      生成后写入 (href/width/height); 滤镜不存在或不可用时 .lg-on 不会被
@@ -414,8 +500,10 @@
     });
   }
 
-  var READONLY_RE = /^(status|recent|log|get-userwhite|get-userblock)(\s|$)/;
+  var READONLY_RE = /^(status|recent|log|get-userwhite|get-userblock|get-sources|sources-status)(\s|$)/;
   function api(args){ return execCmd("sh '" + modDir + "/adblock.sh' " + args, {readOnly: READONLY_RE.test(args)}); }
+  // 拉规则可能等三个源各 30 秒超时: 单独给长超时, 且绝不是只读命令。
+  function apiLong(args, ms){ return execCmd("sh '" + modDir + "/adblock.sh' " + args, {readOnly: false, timeoutMs: ms || 180000}); }
 
   // ---------- 小工具 ----------
   function $(id){ return document.getElementById(id); }
@@ -454,20 +542,22 @@
     return api("status").then(function(r){
       var s = parseKV(r.stdout);
       var running = s.running === "1";
-      var pill = $("runPill");
-      pill.textContent = running ? "运行中" : (s.enabled === "1" ? "未运行" : "已关闭");
-      pill.className = "pill" + (running ? " on" : "");
-      $("stRunning").textContent = running ? "运行中" : "已停止";
-      $("stToday").textContent = (s.today_total || "0") + " 次 · " + (s.today_unique || "0") + " 个域名";
-      $("stRules").textContent = (s.rules || "0") + " 条";
-      $("stWhite").textContent = (s.whitelist || "0") + " 条";
+      // 1.0.15: 状态进 hero 卡 (运行中 / 未运行 / 已关闭三态, 对照
+      // KernelSU / BoxProxy 首页); 绿底只在真正在跑时加。
+      $("stRunning").textContent = running ? "运行中" : (s.enabled === "1" ? "未运行" : "已关闭");
+      var sc = $("statusCard");
+      if (sc) sc.classList.toggle("running", running);
+      $("stToday").textContent = s.today_total || "0";
+      $("stTodaySub").textContent = "· " + (s.today_unique || "0") + " 个域名";
+      $("stRules").textContent = s.rules || "0";
+      $("stWhite").textContent = s.whitelist || "0";
       $("stUser").textContent = "拦截 " + (s.user_rules || "0") + " · 放行 " + (s.user_whitelist || "0");
       var bpPresent = s.boxproxy ? (s.boxproxy === "present") : (s.proxy_found === "1");
       if (bpPresent) {
-        $("stProxy").textContent = "BoxProxy 已豁免（uid " + (s.proxy_uid || "?") + "）";
+        $("stProxy").textContent = "已豁免 · uid " + (s.proxy_uid || "?");
         $("proxyHint").textContent = "已检测到 BoxProxy：代理核心（root）与应用流量均已豁免，透明代理不受影响。";
       } else {
-        $("stProxy").textContent = "未安装 BoxProxy，代理豁免未启用";
+        $("stProxy").textContent = "未安装，未启用";
         $("proxyHint").textContent = "未检测到 BoxProxy，mark 与应用 uid 豁免未下发；日后装上会自动生效，无需重刷模块。";
       }
       $("swEnabled").checked = s.enabled === "1";
@@ -475,14 +565,69 @@
       $("swSni").checked = s.sni_filter === "1";
       $("swQuic").checked = s.quic_filter !== "0";
       $("stQuic").textContent = s.quic_filter !== "0" ? "已开启（UDP 443 丢弃）" : "已关闭";
+      // v1.0.6 云端规则: 控制页显示拦截 / 放行条数与上次更新时间;
+      // 两个开关的状态也由 status 回读 (CLOUD_RULES 关掉只停拉取,
+      // 已下载的规则继续生效)。
+      // v1.0.13 通配符: 有通配符规则时在总数后补一句 "通配符 拦截/放行"
+      var wb0 = parseInt(s.cloud_block_wild || "0", 10), wa0 = parseInt(s.cloud_allow_wild || "0", 10);
+      // 1.0.15: 通配符单独一列大数字 (拦截/放行); 条数已在三列大数字里,
+      // 这里只放上次更新时间, 不再重复拼一串数字。
+      $("stWild").textContent = wb0 + " / " + wa0;
+      $("stCloud").textContent = s.cloud_updated ? s.cloud_updated : "未更新";
+      var swC = $("swCloud"), swCA = $("swCloudAuto");
+      if (swC) swC.checked = s.cloud_enabled !== "0";
+      if (swCA) swCA.checked = s.cloud_auto !== "0";
       loggingState = s.logging !== "0";
       $("swLog").checked = loggingState;
+      // v1.0.10 主题: 状态回读后同步主题设置并应用
+      themeState.mode = (s.theme_mode === "light" || s.theme_mode === "dark") ? s.theme_mode : "auto";
+      themeState.monet = s.monet === "0" ? "0" : "1";
+      themeState.liquid = s.liquid_glass === "0" ? "0" : "1";
+      themeState.blur = s.blur === "0" ? "0" : "1";
+      var swM = $("swMonet"), swL = $("swLiquid"), swB = $("swBlur");
+      if (swM) swM.checked = themeState.monet === "1";
+      if (swL) swL.checked = themeState.liquid === "1";
+      if (swB) swB.checked = themeState.blur === "1";
+      applyTheme();
       if (!loggingState) $("logView").textContent = "日志已关闭，拦截照常运行";
       var sizes = [];
       if (s.daemon_log_bytes !== undefined && s.daemon_log_bytes !== "") sizes.push("运行日志 " + fmtBytes(s.daemon_log_bytes));
       if (s.blocked_log_bytes !== undefined && s.blocked_log_bytes !== "") sizes.push("明细日志 " + fmtBytes(s.blocked_log_bytes));
       $("logSize").textContent = sizes.join(" · ");
       return s;
+    });
+  }
+
+  // ---------- 主题 ----------
+  // 主题只影响本面板外观, 不碰拦截。跟随管理器时用管理器下发的 colors.css;
+  // 强制浅色/深色与 Monet 关时用 Miuix 0.9.4 固定色板 (见 <style> 尾部)。
+  // 液态玻璃关时 lgBuildMap 不重建位移图、底栏只剩磨砂回退; 再打开时
+  // applyTheme 把 lgInited 复位、lgInit() 重新建图。
+  var themeState = { mode: "auto", monet: "1", liquid: "1", blur: "1" };
+  function applyTheme(){
+    var r = document.documentElement;
+    if (themeState.mode === "light") r.setAttribute("data-theme", "light");
+    else if (themeState.mode === "dark") r.setAttribute("data-theme", "dark");
+    else r.removeAttribute("data-theme");
+    if (themeState.monet === "0") r.setAttribute("data-monet", "off"); else r.removeAttribute("data-monet");
+    if (themeState.blur === "0") r.setAttribute("data-blur", "off"); else r.removeAttribute("data-blur");
+    if (themeState.liquid === "0") {
+      r.setAttribute("data-liquid", "off");
+      if (typeof lgInited !== "undefined") lgInited = false;
+      var d = $("dockBar"); if (d) d.classList.remove("lg-on");
+    } else {
+      r.removeAttribute("data-liquid");
+      if (typeof lgInit === "function") lgInit();
+    }
+    ["Auto", "Light", "Dark"].forEach(function(k){
+      var b = $("btnTheme" + k);
+      if (b) b.classList.toggle("primary", themeState.mode === k.toLowerCase());
+    });
+  }
+  function setThemeMode(m){
+    api("set THEME_MODE " + m).then(function(r){
+      if (String(r.stdout).indexOf("ok") === 0) { themeState.mode = m; applyTheme(); }
+      else toast("主题切换失败");
     });
   }
 
@@ -514,9 +659,10 @@
     var d = new Date(ts * 1000);
     return ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2);
   }
-  // 分批渲染: 数据一次拉回 (loadRecent), 前端每批只渲染 20 条,
-  // 底部「展开更多」逐批追加; 重新拉数据 (刷新/放行后) 回到首批 20 条。
-  var RECENT_STEP = 20;
+  // 分批渲染: 数据一次拉回 (loadRecent), 前端默认只显示 5 条,
+  // 底部「展开更多」每批追加 5 条, 展开后出现「收起」回到 5 条;
+  // 重新拉数据 (刷新/放行后) 回到首批 5 条。
+  var RECENT_STEP = 5;
   var recentItems = [];
   var recentShown = RECENT_STEP;
   function renderRecent(){
@@ -533,6 +679,9 @@
     }).join("");
     if (n < total) {
       html += '<button class="small morebtn" id="btnMoreRecent">展开更多（还剩 ' + (total - n) + ' 条）</button>';
+      if (recentShown > RECENT_STEP) html += '<button class="small morebtn" id="btnLessRecent">收起，只留 ' + RECENT_STEP + ' 条</button>';
+    } else if (recentShown > RECENT_STEP) {
+      html += '<button class="small morebtn" id="btnLessRecent">收起，只留 ' + RECENT_STEP + ' 条</button>';
     } else {
       html += '<button class="small morebtn" id="btnMoreRecent" disabled>已显示全部 ' + total + ' 条</button>';
     }
@@ -555,6 +704,13 @@
     if (more && n < total) {
       more.addEventListener("click", function(){
         recentShown += RECENT_STEP;
+        renderRecent();
+      });
+    }
+    var less = $("btnLessRecent");
+    if (less) {
+      less.addEventListener("click", function(){
+        recentShown = RECENT_STEP;
         renderRecent();
       });
     }
@@ -586,6 +742,82 @@
     return api(cmd + " '" + b64encode(ta.value) + "'").then(function(r){
       if (String(r.stdout).indexOf("ok") === 0) { toast("已保存，秒生效"); loadStatus(); }
       else toast("保存失败");
+    });
+  }
+
+  // ---------- 云端规则 ----------
+  // sources-status 是 KV 文本: last_update / last_success / status /
+  // error / cloud_block / cloud_allow / cloud_block_wild /
+  // cloud_allow_wild / sources_ok / sources_fail, 外加每源一组
+  // src_N_kind / src_N_url / src_N_status / src_N_count / src_N_wild /
+  // src_N_error / src_N_via（primary|fallback）/ src_N_fallback_url。
+  function loadCloud(){
+    return api("sources-status").then(function(r){
+      var s = parseKV(r.stdout);
+      var sum = $("cloudSummary");
+      var wb = parseInt(s.cloud_block_wild || "0", 10), wa = parseInt(s.cloud_allow_wild || "0", 10);
+      var wildTxt = (wb > 0 || wa > 0) ? ' · 通配符 ' + wb + '/' + wa + ' 条' : '';
+      if (!s.last_update) {
+        sum.innerHTML = '<div class="empty">尚未更新过规则（首次安装需联网拉一次）。当前拦截 ' + (s.cloud_block || "0") + ' 条 · 放行 ' + (s.cloud_allow || "0") + ' 条' + wildTxt + '。</div>';
+      } else {
+        var stTxt = s.status === "ok" ? "成功" : (s.status === "fail" ? "失败（已保留旧规则）" : s.status);
+        var html = '<div class="listmeta">上次更新 ' + esc(s.last_update) + ' · ' + esc(stTxt) +
+          ' · 拦截 ' + esc(s.cloud_block || "0") + ' 条 · 放行 ' + esc(s.cloud_allow || "0") +
+          ' 条' + wildTxt + ' · 源 ' + esc(s.sources_ok || "0") + '/' + esc(s.sources_total || "0") + ' 成功</div>';
+        if (s.error) html += '<div class="listmeta">失败原因：' + esc(s.error) + '</div>';
+        sum.innerHTML = html;
+      }
+      var rows = [];
+      for (var n = 1; ; n++) {
+        var kind = s["src_" + n + "_kind"];
+        if (!kind) break;
+        var st = s["src_" + n + "_status"] || "?";
+        var viaTxt = s["src_" + n + "_via"] === "fallback" ? "（备路）" : "";
+        // 数量 pill 只放条数: 通配符总数已在上方摘要里 (127/8), 每行
+        // 再写一遍会把 pill 撑宽、挤得文件名断成两行。
+        var fullUrl = s["src_" + n + "_url"] || "";
+        var fileName = fullUrl.split("/").pop() || fullUrl;
+        rows.push('<div class="rowline"><div class="dom">' + esc((kind === "allow" ? "放行 · " : "拦截 · ") + fileName) + '</div>' +
+          '<div class="cnt">' + esc(String(s["src_" + n + "_count"] || "0")) + ' 条</div>' +
+          '<div class="st ' + (st === "ok" ? "ok" : "fail") + '">' + esc(st === "ok" ? "成功" + viaTxt : "失败") + '</div></div>');
+      }
+      $("cloudList").innerHTML = rows.length ? rows.join("") : '<div class="empty">暂无分源状态</div>';
+    });
+  }
+  function updateRules(){
+    var btn = $("btnUpdateRules");
+    btn.disabled = true;
+    toast("正在拉取规则，请稍候…");
+    return apiLong("update-rules", 180000).then(function(r){
+      btn.disabled = false;
+      if (String(r.stdout).indexOf("ok") === 0) toast("规则已更新");
+      else {
+        var m = String(r.stdout).match(/error:\s*([^\n\r]*)/);
+        toast(m && m[1] ? "更新失败：" + m[1].slice(0, 60) : "更新失败，已保留旧规则");
+      }
+      loadStatus(); loadCloud();
+    });
+  }
+  function clearCloud(){
+    var btn = $("btnClearCloud");
+    btn.disabled = true;
+    return api("clear-cloud").then(function(r){
+      btn.disabled = false;
+      if (String(r.stdout).indexOf("ok") === 0) toast("云端规则已清空（恢复空占位）");
+      else toast("清空失败");
+      loadStatus(); loadCloud();
+    });
+  }
+  // 清理 DNS 缓存: 改规则/加白后, 系统里还留着被拦域名的缓存结果
+  // (NXDOMAIN 也会被缓存), 点一下立即生效; 个别 App 需划掉重进。
+  function clearDnsCache(){
+    var btn = $("btnClearDns");
+    btn.disabled = true;
+    return api("clear-dns-cache").then(function(r){
+      btn.disabled = false;
+      if (String(r.stdout).indexOf("ok") === 0) toast("DNS 缓存已清理，个别 App 需重进一次");
+      else toast("清理失败：请开关一次飞行模式");
+      loadStatus();
     });
   }
 
@@ -626,6 +858,15 @@
   bindSwitch("swDns", "DNS_FILTER", true);
   bindSwitch("swSni", "SNI_FILTER", true);
   bindSwitch("swQuic", "QUIC_FILTER", true);
+  bindSwitch("swCloud", "CLOUD_RULES", false);
+  bindSwitch("swCloudAuto", "CLOUD_AUTO", false);
+  // v1.0.10 主题开关: bindSwitch 存完会回读 loadStatus, applyTheme 在里面应用
+  bindSwitch("swMonet", "MONET", false);
+  bindSwitch("swLiquid", "LIQUID_GLASS", false);
+  bindSwitch("swBlur", "BLUR", false);
+  $("btnThemeAuto").addEventListener("click", function(){ setThemeMode("auto"); });
+  $("btnThemeLight").addEventListener("click", function(){ setThemeMode("light"); });
+  $("btnThemeDark").addEventListener("click", function(){ setThemeMode("dark"); });
   $("swLog").addEventListener("change", function(ev){
     var v = ev.target.checked ? "1" : "0";
     loggingState = v === "1";
@@ -662,6 +903,9 @@
   function lgBuildMap(){
     try {
       if (!lgDock || !lgMapEl) return;
+      // v1.0.10: 液态玻璃关了就不建图 (ResizeObserver 触发时也一样),
+      // 否则尺寸一变 .lg-on 又会被加回来。
+      if (document.documentElement.getAttribute("data-liquid") === "off") return;
       var rect = lgDock.getBoundingClientRect();
       var w = Math.round(rect.width), h = Math.round(rect.height);
       if (w < 40 || h < 20) return;
@@ -709,6 +953,8 @@
   var lgInited = false, lgTimer = null, lgLastW = 0, lgLastH = 0;
   function lgInit(){
     if (lgInited || !lgSupported()) return;
+    // v1.0.10: 液态玻璃关了不初始化 (也不置 lgInited, 方便再打开时重跑)。
+    if (document.documentElement.getAttribute("data-liquid") === "off") return;
     lgInited = true;
     lgBuildMap();
     var onResize = function(){
@@ -741,7 +987,7 @@
     $("tabTools").className = "dock-tab" + (!ctrl ? " on" : "");
     if (!ctrl && !toolsLoaded) {
       toolsLoaded = true;
-      loadLog(); loadLists();
+      loadLog(); loadLists(); loadCloud();
     }
     window.scrollTo(0, 0);
   }
@@ -751,12 +997,16 @@
   $("btnRecent").addEventListener("click", function(){ loadRecent(); });
   $("btnSaveWhite").addEventListener("click", function(){ saveList("white"); });
   $("btnSaveBlock").addEventListener("click", function(){ saveList("block"); });
+  $("btnUpdateRules").addEventListener("click", function(){ updateRules(); });
+  $("btnCloudStatus").addEventListener("click", function(){ loadCloud(); });
+  $("btnClearCloud").addEventListener("click", function(){ clearCloud(); });
+  $("btnClearDns").addEventListener("click", function(){ clearDnsCache(); });
 
   // ---------- 启动：等桥 → 定位目录 → 探测形态 → 拉状态 ----------
   // 探测期间开关先禁用但不显示黄条；只有桥始终没出现（探测彻底失败）
   // 才显示黄条判死。探测不出 exec 形态不阻塞，execCmd 有兜底分支。
   function setControlsEnabled(en){
-    ["swEnabled", "swDns", "swSni", "swQuic", "swLog", "btnLog", "btnRecent", "btnSaveWhite", "btnSaveBlock", "tabControl", "tabTools"].forEach(function(id){
+    ["swEnabled", "swDns", "swSni", "swQuic", "swLog", "swCloud", "swCloudAuto", "swMonet", "swLiquid", "swBlur", "btnThemeAuto", "btnThemeLight", "btnThemeDark", "btnLog", "btnRecent", "btnSaveWhite", "btnSaveBlock", "btnUpdateRules", "btnCloudStatus", "btnClearCloud", "btnClearDns", "tabControl", "tabTools"].forEach(function(id){
       var el = $(id); if (el) el.disabled = !en;
     });
   }

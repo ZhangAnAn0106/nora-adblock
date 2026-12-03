@@ -1,26 +1,5 @@
-# 保险白名单 (白名单优先于拦截名单, 后缀匹配: 写 example.com 即放行其全部子域)
-# 预置易误伤的关键域名: 通信/支付/系统服务/游戏登录对局。误杀时把域名加到这里即可。
-#
-# 微信 / QQ 通信与支付
-wechat.com
-weixin.qq.com
-tenpay.com
-qpay.qq.com
-# 支付宝
-alipay.com
-alipayobjects.com
-# 一加 / OPPO 系统服务
-oneplus.com
-oppo.com
-coloros.com
-heytap.com
-# 系统更新与时间同步
-time.android.com
-time.google.com
-pool.ntp.org
-ntp.org
-# 和平精英登录与对局关键域 (仅登录/对局, 不含腾讯广告域)
-tmgp.qq.com
-pubgmhd.com
-igamecj.com
-game.qq.com
+# 云端管理，由 update-rules 写入，勿手动改
+# 本文件是空占位：首次安装后需联网拉一次规则（面板「云端规则」→ 立即更新，
+# 或开机后自动更新）才能生效。更新失败保留旧文件。
+# 手动加放行请改 user_whitelist.txt（模块升级不覆盖）；关键域另有本地
+# safety_whitelist.txt 保险丝兜底，断网也不误杀。

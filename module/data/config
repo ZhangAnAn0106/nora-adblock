@@ -6,8 +6,21 @@ SNI_FILTER=1
 QUIC_FILTER=1
 # 运行日志开关: 1=写 daemon.log 与 blocked.log 明细; 拦截计数(blocked_stats)不受此开关影响
 LOGGING=1
+# 云端规则更新（v1.0.6）：1=允许 update-rules 拉取 rule_sources.txt 里的 https 源
+# 并写入 blocklist.txt / whitelist.txt；0=不再拉取新规则，已下载的规则继续生效
+CLOUD_RULES=1
+# 自动更新：1=开机后及每隔 CLOUD_INTERVAL_HOURS 小时自动跑一次 update-rules
+CLOUD_AUTO=1
+CLOUD_INTERVAL_HOURS=24
 # BoxProxy 豁免: 核心以 root 运行(uid 0); 应用 uid 由包名运行时解析
 PROXY_UIDS=0
 PROXY_PACKAGES=com.boxproxy.box
 # 代理核心的流量标记（BoxProxy 共存豁免用）: 16777216, 33554432, 50331648
 PROXY_MARKS=16777216,33554432,50331648
+# 主题（v1.0.10，面板自带，只影响 WebUI 外观）: THEME_MODE=auto 跟随管理器 /
+# light 强制浅色 / dark 强制深色；MONET=1 用管理器动态取色，0=固定小米蓝；
+# LIQUID_GLASS=1 底栏折射开；BLUR=1 底栏模糊开
+THEME_MODE=auto
+MONET=1
+LIQUID_GLASS=1
+BLUR=1

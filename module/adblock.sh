@@ -2,12 +2,18 @@
 # 广告拦截 WebUI 后端： sh adblock.sh <命令> [参数]
 # 命令: status | recent | log | allow <域名> | get-userwhite | get-userblock
 #       save-userwhite <base64> | save-userblock <base64>
-#       set <ENABLED|DNS_FILTER|SNI_FILTER|QUIC_FILTER|LOGGING> <0|1> | start | stop
+#       set <ENABLED|DNS_FILTER|SNI_FILTER|QUIC_FILTER|LOGGING|CLOUD_RULES|CLOUD_AUTO|THEME_MODE|MONET|LIQUID_GLASS|BLUR> <值> | start | stop
+#       get-sources | save-sources <base64> | update-rules | sources-status | clear-cloud
+# 云端规则 (v1.0.7): update-rules 按 rule_sources.txt 拉 https 源, 解析后合并去重
+# 写 blocklist.txt / whitelist.txt (内置快照已移除, 仓库里只有空占位)。
+# 自建源主路走 jsDelivr, 失败时自动换算成 raw.githubusercontent.com 再试一次。
 # 计数数据源: $DATA/blocked_stats (与日志开关无关); daemon.log/blocked.log 受 LOGGING 管辖
 MODDIR=${0%/*}
 DATA=/data/adb/nora_adblock
 BIN="$MODDIR/nora-adblockd"
 CFG="$DATA/config"
+SOURCES="$DATA/rule_sources.txt"
+CLOUD_STATUS="$DATA/cloud_status.txt"
 
 cfg_get() {
   grep "^$1=" "$CFG" 2>/dev/null | head -1 | cut -d= -f2
@@ -173,6 +179,28 @@ status)
   echo "whitelist=$(count_domains "$DATA/whitelist.txt")"
   echo "user_rules=$(count_domains "$DATA/user_blocklist.txt")"
   echo "user_whitelist=$(count_domains "$DATA/user_whitelist.txt")"
+  echo "safety_whitelist=$(count_domains "$DATA/safety_whitelist.txt")"
+  # v1.0.6 云端规则: blocklist/whitelist 本身就是云端下载的名单,
+  # cloud_* 直接读它们的实际条数; cloud_updated 读上次更新时间。
+  echo "cloud_rules=$(count_domains "$DATA/blocklist.txt")"
+  echo "cloud_whitelist=$(count_domains "$DATA/whitelist.txt")"
+  echo "cloud_total=$(( $(count_domains "$DATA/blocklist.txt") + $(count_domains "$DATA/whitelist.txt") ))"
+  echo "cloud_block_wild=$(count_domains "$DATA/block_wildcard.txt")"
+  echo "cloud_allow_wild=$(count_domains "$DATA/allow_wildcard.txt")"
+  ce=$(cfg_get CLOUD_RULES)
+  echo "cloud_enabled=${ce:-1}"
+  ca=$(cfg_get CLOUD_AUTO)
+  echo "cloud_auto=${ca:-1}"
+  # v1.0.10 主题: 面板自带, 只影响 WebUI 外观, 不碰拦截
+  tm=$(cfg_get THEME_MODE)
+  echo "theme_mode=${tm:-auto}"
+  mn=$(cfg_get MONET)
+  echo "monet=${mn:-1}"
+  lg=$(cfg_get LIQUID_GLASS)
+  echo "liquid_glass=${lg:-1}"
+  bl=$(cfg_get BLUR)
+  echo "blur=${bl:-1}"
+  echo "cloud_updated=$(grep '^last_update=' "$CLOUD_STATUS" 2>/dev/null | cut -d= -f2-)"
   total=$(grep '^total=' "$DATA/blocked_stats" 2>/dev/null | cut -d= -f2)
   unique=$(grep '^unique=' "$DATA/blocked_stats" 2>/dev/null | cut -d= -f2)
   echo "today_total=${total:-0}"
@@ -241,10 +269,464 @@ save-userwhite|save-userblock)
     exit 1
   fi
   ;;
+get-sources)
+  if [ -f "$SOURCES" ]; then
+    cat "$SOURCES"
+  elif [ -f "$MODDIR/data/rule_sources.txt" ]; then
+    cat "$MODDIR/data/rule_sources.txt"
+  else
+    echo "error: no rule_sources.txt"
+    exit 1
+  fi
+  ;;
+save-sources)
+  tmp="$SOURCES.tmp"
+  if printf '%s' "$2" | base64 -d 2>/dev/null | tr -d '\r' > "$tmp" && [ "$(wc -c < "$tmp")" -lt 65536 ]; then
+    # 每行非空非注释行必须是 "block|allow https://..." (只认 https);
+    # 至少要有一条有效源, 否则拒绝保存 (空订阅源等于关掉云端更新)。
+    nsrc=$(grep -c -E '^(block|allow) https://[^[:space:]]+$' "$tmp" 2>/dev/null | tr -d ' ')
+    if [ "$nsrc" -ge 1 ] && ! grep -v -e '^[[:space:]]*$' -e '^[[:space:]]*#' "$tmp" | grep -vq -E '^(block|allow) https://[^[:space:]]+$'; then
+      mv "$tmp" "$SOURCES"
+      echo "ok"
+    else
+      rm -f "$tmp"
+      echo "error: bad sources (need 'block|allow https://...' lines only)"
+      exit 1
+    fi
+  else
+    rm -f "$tmp"
+    echo "error: decode failed"
+    exit 1
+  fi
+  ;;
+sources-status)
+  if [ -f "$CLOUD_STATUS" ]; then
+    cat "$CLOUD_STATUS"
+  else
+    echo "last_update="
+    echo "last_success="
+    echo "status=never"
+    echo "cloud_block=$(count_domains "$DATA/blocklist.txt")"
+    echo "cloud_allow=$(count_domains "$DATA/whitelist.txt")"
+    echo "cloud_block_wild=$(count_domains "$DATA/block_wildcard.txt")"
+    echo "cloud_allow_wild=$(count_domains "$DATA/allow_wildcard.txt")"
+    echo "sources_ok=0"
+    echo "sources_fail=0"
+  fi
+  ;;
+clear-cloud)
+  # 写回空占位 (不是删文件): 守护进程热重载为空名单即不拦截;
+  # 用户名单、备份与订阅源不动, 下次 update-rules 可重新拉取。
+  if [ -f "$MODDIR/data/blocklist.txt" ]; then
+    cp "$MODDIR/data/blocklist.txt" "$DATA/blocklist.txt"
+  else
+    printf '# 云端管理，由 update-rules 写入，勿手动改\n' > "$DATA/blocklist.txt"
+  fi
+  if [ -f "$MODDIR/data/whitelist.txt" ]; then
+    cp "$MODDIR/data/whitelist.txt" "$DATA/whitelist.txt"
+  else
+    printf '# 云端管理，由 update-rules 写入，勿手动改\n' > "$DATA/whitelist.txt"
+  fi
+  if [ -f "$MODDIR/data/block_wildcard.txt" ]; then
+    cp "$MODDIR/data/block_wildcard.txt" "$DATA/block_wildcard.txt"
+  else
+    printf '# 云端通配符规则，由 update-rules 写入，勿手动改\n' > "$DATA/block_wildcard.txt"
+  fi
+  if [ -f "$MODDIR/data/allow_wildcard.txt" ]; then
+    cp "$MODDIR/data/allow_wildcard.txt" "$DATA/allow_wildcard.txt"
+  else
+    printf '# 云端通配符规则，由 update-rules 写入，勿手动改\n' > "$DATA/allow_wildcard.txt"
+  fi
+  rm -f "$CLOUD_STATUS"
+  echo "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null) cloud cleared: lists reset to empty placeholders" >> "$DATA/daemon.log" 2>/dev/null
+  echo "ok"
+  ;;
+clear-dns-cache)
+  # 清理系统 DNS 缓存 (抖音加载慢引出): 改规则/加白后, 之前被拦的
+  # 域名可能还留在 netd 的缓存里 (NXDOMAIN 也会被缓存), 不清就得
+  # 等 TTL 过期才生效。ndc resolver flushdefaultif 刷默认网络
+  # (WiFi/流量) 的缓存; 守护进程本身不缓存 DNS, 不用重启。
+  # ndc 不可用或刷失败时直接报错 (别假装成功), 面板会提示改用
+  # 飞行模式开关一次 (换网也会清缓存)。
+  NDC=$(command -v ndc 2>/dev/null)
+  [ -z "$NDC" ] && [ -x /system/bin/ndc ] && NDC=/system/bin/ndc
+  if [ -z "$NDC" ]; then
+    echo "error: ndc not found"
+    exit 1
+  fi
+  if "$NDC" resolver flushdefaultif >/dev/null 2>&1; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null) dns cache flushed" >> "$DATA/daemon.log" 2>/dev/null
+    echo "ok"
+  else
+    echo "error: ndc flush failed"
+    exit 1
+  fi
+  ;;
+update-rules)
+  # 云端更新: 逐源下载 → 解析 AdGuard 语法 → 合并去重 → 原子写入
+  # blocklist.txt / whitelist.txt。任一合并结果低于阈值 (block <1000
+  # 或 allow <10) 即整体失败, 旧文件原样保留; 绝不碰 user_* 名单。
+  # v1.0.7 fallback: jsDelivr 主路下载失败或解析出 0 条时, 自动换算成
+  # raw.githubusercontent.com 再试一次 (1.0.6 真机上 raw 直连超时, 主路
+  # 改走 jsDelivr 后仍保留 raw 作备路, 双路都挂才判该源失败)。
+  # v1.0.9: 任何失败都要写 cloud_status.txt (以前提前退出时不写, 面板
+  # 一直显示 20:00 那条旧记录, 刷新也没反应, 根本看不出这次为什么失败)。
+  now=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)
+  now_ts=$(date '+%s' 2>/dev/null)
+  i=0; ok_n=0; fail_n=0; go_all=1
+  early_fail() {
+    # $1 = 原因文本。写一份只有总览、没有分源行的状态, 面板直接显示原因。
+    prev_ok=$(grep '^last_success=' "$CLOUD_STATUS" 2>/dev/null | cut -d= -f2-)
+    {
+      echo "last_update=$now"
+      echo "last_update_ts=$now_ts"
+      echo "last_success=${prev_ok}"
+      echo "status=fail"
+      echo "error=$1"
+      echo "cloud_block=$(count_domains "$DATA/blocklist.txt")"
+      echo "cloud_allow=$(count_domains "$DATA/whitelist.txt")"
+      echo "cloud_block_wild=$(count_domains "$DATA/block_wildcard.txt")"
+      echo "cloud_allow_wild=$(count_domains "$DATA/allow_wildcard.txt")"
+      echo "sources_total=$i"
+      echo "sources_ok=$ok_n"
+      echo "sources_fail=$fail_n"
+    } > "$CLOUD_STATUS.tmp" && mv "$CLOUD_STATUS.tmp" "$CLOUD_STATUS"
+    echo "$now cloud update failed: $1" >> "$DATA/daemon.log" 2>/dev/null
+    echo "error: $1"
+    exit 1
+  }
+  if [ "$(cfg_get CLOUD_RULES)" = "0" ]; then
+    early_fail "cloud disabled (CLOUD_RULES=0)"
+  fi
+  src="$SOURCES"
+  [ -f "$src" ] || src="$MODDIR/data/rule_sources.txt"
+  if [ ! -f "$src" ]; then
+    early_fail "no rule_sources.txt"
+  fi
+  # 锁: 拿不到时先看是不是死锁——锁里记着持有者 pid 与加锁时间,
+  # pid 已死或锁超过 10 分钟就当死锁清掉再拿; 否则才是真的在跑。
+  # (旧版死锁永不清: 一次被杀掉的更新会让之后每次更新都秒失败,
+  #  且不写状态, 面板永远停在旧记录上, 刷新也没反应。)
+  lockdir="$DATA/.cloud_update.lock"
+  if ! mkdir "$lockdir" 2>/dev/null; then
+    stale=0
+    holder=$(cat "$lockdir/holder" 2>/dev/null)
+    hpid=${holder%% *}; hts=${holder##* }
+    case "$hts" in ''|*[!0-9]*) hts=0 ;; esac
+    if [ -n "$now_ts" ] && [ "$((now_ts - hts))" -ge 600 ]; then stale=1; fi
+    case "$hpid" in ''|*[!0-9]*) stale=1 ;; *) kill -0 "$hpid" 2>/dev/null || stale=1 ;; esac
+    if [ "$stale" = "1" ]; then
+      echo "$now cloud update: clearing stale lock (holder=$holder)" >> "$DATA/daemon.log" 2>/dev/null
+      rm -rf "$lockdir"
+      mkdir "$lockdir" 2>/dev/null || early_fail "update already running"
+    else
+      early_fail "update already running"
+    fi
+  fi
+  echo "$$ $now_ts" > "$lockdir/holder"
+  trap 'rmdir "$lockdir" 2>/dev/null' EXIT INT TERM
+  tmpdir="$DATA/.cloud_tmp"
+  rm -rf "$tmpdir"
+  mkdir -p "$tmpdir" || early_fail "cannot create tmpdir"
+  : > "$tmpdir/block_all.txt"
+  : > "$tmpdir/allow_all.txt"
+  : > "$tmpdir/block_wild_all.txt"
+  : > "$tmpdir/allow_wild_all.txt"
+  : > "$tmpdir/src_status.txt"
+  fetch_url() {
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL --max-time 30 "$1" -o "$2" 2>/dev/null
+    elif command -v wget >/dev/null 2>&1; then
+      wget -q -T 30 -O "$2" "$1" 2>/dev/null
+    else
+      return 127
+    fi
+  }
+  # fallback_url: jsDelivr 主路的备路换算。仅认
+  # https://cdn.jsdelivr.net/gh/<owner>/<repo>@<branch>/<file> 形态,
+  # 换算成 https://raw.githubusercontent.com/<owner>/<repo>/<branch>/<file>;
+  # 非 jsDelivr 源无备路, 输出空。
+  fallback_url() {
+    printf '%s' "$1" | sed -n 's|^https://cdn.jsdelivr.net/gh/\([^/][^/]*\)/\([^/@][^@]*\)@\([^/][^/]*\)/\(.*\)$|https://raw.githubusercontent.com/\1/\2/\3/\4|p'
+  }
+  # 解析一个下载文件为纯域名 (每行一条, 输出到 $2, 不排序去重) 与通配
+  # 符 (含 * 的行, 输出到 $3, 也不排序去重): 单遍 awk 代替原来的 7 道
+  # 工序 (sed→grep→sed→awk→tr→sed→grep→sort), 每道工序都要把整个文件
+  # 扫一遍、还要多起一个进程; 手机上进程创建与管道开销大, 单遍能省
+  # 掉大半时间。去重只在合并时做一次 (LC_ALL=C sort -u), 每源条数是
+  # 解析出行数 (含重复), 合并后的总数仍是精确去重值。输出与旧版在三
+  # 份真实规则上逐行比对过, 完全一致。
+  # v1.0.13 通配符: 带 * 的行以前直接丢弃 (域名正则过不了), 现在归一
+  # 化后写 wild 文件, 由守护进程的 glob 匹配执行 (裸 *xxx* 是子串匹配,
+  # ||*域名^ 是子域通配)。含 / 的是正则规则 (如 @@/.*weixin.*/), 两边
+  # 都不收; 只有 *、没有字母数字的也不要。||*.域名^ 仍按旧版走纯域名
+  # (去 *. 后是普通域名, 后缀匹配已含子域)。
+  parse_rules_file() {
+    # v1.0.15: 优先用守护进程的 Go 解析器 (parse-rules): Go 解析 12 万
+    # 条只要几十毫秒, 手机上 toybox awk 要几秒, 是更新卡顿的最大头。
+    # Go 输出与 awk 逐行等价 (daemon/parsecmd_test.go 对真实规则文件
+    # 比对过); 二进制不在、太旧 (grep 不到 parse-rules 字串, 见下) 或
+    # 命令失败时回落 awk, 行为与旧版一致。两种路径都设置 PARSE_N /
+    # PARSE_NW (解析出的条数, 含重复, 与旧版 wc -l 语义一致) 与
+    # PARSE_GO (1=Go 解析, 0=awk 解析, 决定合并时能否省掉 sort -u)。
+    # 注意: 旧版二进制没有 parse-rules 子命令, 直接跑 "$BIN parse-rules"
+    # 会落进默认分支启动守护进程, 所以先 grep 字串确认二进制是新版。
+    if [ -x "$BIN" ] && grep -q "parse-rules" "$BIN" 2>/dev/null && out=$("$BIN" parse-rules "$1" "$2" "$3" 2>/dev/null); then
+      case "$out" in
+        plain=*)
+          parse_n=${out#plain=}; parse_n=${parse_n%% *}
+          parse_nw=${out##*wild=}
+          case "$parse_n$parse_nw" in ''|*[!0-9]*) ;;
+            *)
+              PARSE_N=$parse_n; PARSE_NW=$parse_nw; PARSE_GO=1; return 0 ;;
+          esac
+          ;;
+      esac
+    fi
+    PARSE_GO=0
+    # 先建空输出: awk 只在第一次 print 时建文件, 0 条时文件不存在会
+    # 让调用方的 wc -l 取到空值。
+    : > "$2"
+    : > "$3"
+    # AWK-PARSER-BEGIN (parsecmd_test.go 从这里抽 awk 程序做等价比对)
+    LC_ALL=C awk -v plain="$2" -v wild="$3" '
+      {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
+        if ($0 == "") next
+        if (substr($0, 1, 1) == "!" || substr($0, 1, 1) == "#") next
+        if (substr($0, 1, 4) == "@@||") $0 = substr($0, 5)
+        else if (substr($0, 1, 2) == "||") $0 = substr($0, 3)
+        else if (substr($0, 1, 1) == "|") $0 = substr($0, 2)
+        p = index($0, "^"); if (p) $0 = substr($0, 1, p - 1)
+        p = index($0, "$"); if (p) $0 = substr($0, 1, p - 1)
+        if ($1 == "0.0.0.0" || $1 == "127.0.0.1" || $1 == "::") d = $2
+        else if (NF == 1) d = $1
+        else next
+        if (d == "") next
+        d = tolower(d)
+        if (substr(d, length(d), 1) == ".") d = substr(d, 1, length(d) - 1)
+        if (substr(d, 1, 2) == "*.") d = substr(d, 3)
+        if (index(d, "/")) next
+        if (index(d, "*")) {
+          if (d ~ /[^a-z0-9.*-]/) next
+          if (d ~ /^\*+$/) next
+          lit = d; gsub(/\*/, "", lit)
+          if (lit == "" || lit !~ /[a-z0-9]/) next
+          if (length(d) > 253) next
+          print d > wild
+          next
+        }
+        if (d ~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/) print d > plain
+      }' "$1"
+    # AWK-PARSER-END
+    PARSE_N=$(wc -l < "$2" 2>/dev/null | tr -d ' ')
+    PARSE_NW=$(wc -l < "$3" 2>/dev/null | tr -d ' ')
+    case "$PARSE_N$PARSE_NW" in ''|*[!0-9]*) PARSE_N=0; PARSE_NW=0 ;; esac
+  }
+  # v1.0.15 并行预取: 两源的主路同时拉 (黑名单 2.7MB 与白名单 15KB
+  # 各自走自己的连接), 循环里直接用预取到的文件, 省一次往返+握手。
+  # 预取就是主路那一次尝试: 没取到文件 = 主路失败, 循环里直接走
+  # 备路, 不在同一个主路上重试 (别等两遍 30 秒)。索引 pi 与主循环
+  # 的 i 对齐 (都只数非空非 # 行)。
+  pi=0
+  while IFS= read -r pline || [ -n "$pline" ]; do
+    pline=$(printf '%s' "$pline" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/\r$//')
+    case "$pline" in ''|'#'*) continue ;; esac
+    pi=$((pi + 1))
+    pkind=${pline%% *}
+    purl=${pline#* }
+    case "$pkind" in block|allow) ;; *) continue ;; esac
+    case "$purl" in 'https://'*) ;; *) continue ;; esac
+    case "$purl" in *' '*) continue ;; esac
+    fetch_url "$purl" "$tmpdir/dl_$pi" &
+  done < "$src"
+  wait
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/\r$//')
+    case "$line" in ''|'#'*) continue ;; esac
+    kind=${line%% *}
+    url=${line#* }
+    i=$((i + 1))
+    case "$kind" in block|allow) ;; *) echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"; echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"; echo "src_${i}_status=fail" >> "$tmpdir/src_status.txt"; echo "src_${i}_count=0" >> "$tmpdir/src_status.txt"; echo "src_${i}_error=bad kind (want block|allow)" >> "$tmpdir/src_status.txt"; echo "src_${i}_via=primary" >> "$tmpdir/src_status.txt"; echo "src_${i}_fallback_url=" >> "$tmpdir/src_status.txt"; fail_n=$((fail_n + 1)); continue ;; esac
+    case "$url" in 'https://'*) ;; *) echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"; echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"; echo "src_${i}_status=fail" >> "$tmpdir/src_status.txt"; echo "src_${i}_count=0" >> "$tmpdir/src_status.txt"; echo "src_${i}_error=only https allowed" >> "$tmpdir/src_status.txt"; echo "src_${i}_via=primary" >> "$tmpdir/src_status.txt"; echo "src_${i}_fallback_url=" >> "$tmpdir/src_status.txt"; fail_n=$((fail_n + 1)); continue ;; esac
+    case "$url" in *' '*) echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"; echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"; echo "src_${i}_status=fail" >> "$tmpdir/src_status.txt"; echo "src_${i}_count=0" >> "$tmpdir/src_status.txt"; echo "src_${i}_error=bad url" >> "$tmpdir/src_status.txt"; echo "src_${i}_via=primary" >> "$tmpdir/src_status.txt"; echo "src_${i}_fallback_url=" >> "$tmpdir/src_status.txt"; fail_n=$((fail_n + 1)); continue ;; esac
+    # 主路先拉 (已在循环前并行预取, 这里只看文件在不在): 下载到且
+    # 解析出 >0 条才算主路拿到, 否则有备路就再试一次。
+    via=primary
+    fb_url=$(fallback_url "$url")
+    dl_ok=0
+    n=0
+    nw=0
+    if [ -s "$tmpdir/dl_$i" ]; then
+      parse_rules_file "$tmpdir/dl_$i" "$tmpdir/parsed_$i" "$tmpdir/parsed_$i.wild"
+      [ "$PARSE_GO" = "1" ] || go_all=0
+      n=$PARSE_N
+      nw=$PARSE_NW
+      [ "$n" -gt 0 ] && dl_ok=1
+    fi
+    if [ "$dl_ok" -eq 0 ] && [ -n "$fb_url" ]; then
+      if fetch_url "$fb_url" "$tmpdir/dl_${i}_fb"; then
+        parse_rules_file "$tmpdir/dl_${i}_fb" "$tmpdir/parsed_${i}_fb" "$tmpdir/parsed_${i}_fb.wild"
+        [ "$PARSE_GO" = "1" ] || go_all=0
+        nfb=$PARSE_N
+        nfbw=$PARSE_NW
+        if [ "$nfb" -gt 0 ]; then
+          cp "$tmpdir/parsed_${i}_fb" "$tmpdir/parsed_$i"
+          cp "$tmpdir/parsed_${i}_fb.wild" "$tmpdir/parsed_$i.wild"
+          n=$nfb
+          nw=$nfbw
+          via=fallback
+          dl_ok=1
+        fi
+      fi
+    fi
+    if [ "$dl_ok" -eq 0 ]; then
+      echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"
+      echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"
+      echo "src_${i}_status=fail" >> "$tmpdir/src_status.txt"
+      echo "src_${i}_count=0" >> "$tmpdir/src_status.txt"
+      echo "src_${i}_wild=0" >> "$tmpdir/src_status.txt"
+      if [ -n "$fb_url" ]; then
+        echo "src_${i}_error=download failed (primary+fallback)" >> "$tmpdir/src_status.txt"
+      else
+        echo "src_${i}_error=download failed" >> "$tmpdir/src_status.txt"
+      fi
+      echo "src_${i}_via=primary" >> "$tmpdir/src_status.txt"
+      echo "src_${i}_fallback_url=$fb_url" >> "$tmpdir/src_status.txt"
+      fail_n=$((fail_n + 1))
+      continue
+    fi
+    if [ "$kind" = "block" ]; then
+      cat "$tmpdir/parsed_$i" >> "$tmpdir/block_all.txt"
+      cat "$tmpdir/parsed_$i.wild" >> "$tmpdir/block_wild_all.txt"
+    else
+      cat "$tmpdir/parsed_$i" >> "$tmpdir/allow_all.txt"
+      cat "$tmpdir/parsed_$i.wild" >> "$tmpdir/allow_wild_all.txt"
+    fi
+    echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"
+    echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"
+    echo "src_${i}_status=ok" >> "$tmpdir/src_status.txt"
+    echo "src_${i}_count=$n" >> "$tmpdir/src_status.txt"
+    echo "src_${i}_wild=$nw" >> "$tmpdir/src_status.txt"
+    echo "src_${i}_error=" >> "$tmpdir/src_status.txt"
+    echo "src_${i}_via=$via" >> "$tmpdir/src_status.txt"
+    echo "src_${i}_fallback_url=$fb_url" >> "$tmpdir/src_status.txt"
+    ok_n=$((ok_n + 1))
+  done < "$src"
+  if [ "$go_all" = "1" ]; then
+    # 全部走 Go 解析: Go 内部已去重 (首次出现顺序), 合并只需拼接,
+    # 省掉 4 次 sort -u (12 万行在手机 sort 上也要几百毫秒)。
+    # 若以后 rule_sources.txt 出现两个同 kind 的源, 跨源重复由守护
+    # 进程的集合语义兜底 (只影响面板计数, 不影响拦截)。
+    cat "$tmpdir/block_all.txt" > "$tmpdir/block_merged.txt"
+    cat "$tmpdir/allow_all.txt" > "$tmpdir/allow_merged.txt"
+    cat "$tmpdir/block_wild_all.txt" > "$tmpdir/block_wild_merged.txt"
+    cat "$tmpdir/allow_wild_all.txt" > "$tmpdir/allow_wild_merged.txt"
+  else
+    LC_ALL=C sort -u "$tmpdir/block_all.txt" > "$tmpdir/block_merged.txt"
+    LC_ALL=C sort -u "$tmpdir/allow_all.txt" > "$tmpdir/allow_merged.txt"
+    LC_ALL=C sort -u "$tmpdir/block_wild_all.txt" > "$tmpdir/block_wild_merged.txt"
+    LC_ALL=C sort -u "$tmpdir/allow_wild_all.txt" > "$tmpdir/allow_wild_merged.txt"
+  fi
+  block_n=$(wc -l < "$tmpdir/block_merged.txt" 2>/dev/null | tr -d ' ')
+  allow_n=$(wc -l < "$tmpdir/allow_merged.txt" 2>/dev/null | tr -d ' ')
+  wild_block_n=$(wc -l < "$tmpdir/block_wild_merged.txt" 2>/dev/null | tr -d ' ')
+  wild_allow_n=$(wc -l < "$tmpdir/allow_wild_merged.txt" 2>/dev/null | tr -d ' ')
+  # 旧的成功时间 (失败时保留, 成功时更新)。
+  prev_ok=$(grep '^last_success=' "$CLOUD_STATUS" 2>/dev/null | cut -d= -f2-)
+  write_status() {
+    # $1 = ok|fail, $2 = error 文本
+    # ok 时用已算好的合并计数 (最终文件 = 3 行 # 注释 + 合并内容,
+    # count_domains 数的就是非 # 非空行, 两者逐行一致, 不必再 grep
+    # 重扫 4 个文件); fail 时文件没动, 用旧文件的实际计数。
+    if [ "$1" = "ok" ]; then
+      cb=$block_n; ca=$allow_n; cbw=$wild_block_n; caw=$wild_allow_n
+    else
+      cb=$(count_domains "$DATA/blocklist.txt")
+      ca=$(count_domains "$DATA/whitelist.txt")
+      cbw=$(count_domains "$DATA/block_wildcard.txt")
+      caw=$(count_domains "$DATA/allow_wildcard.txt")
+    fi
+    {
+      echo "last_update=$now"
+      echo "last_update_ts=$now_ts"
+      if [ "$1" = "ok" ]; then echo "last_success=$now"; else echo "last_success=${prev_ok}"; fi
+      echo "status=$1"
+      echo "error=$2"
+      echo "cloud_block=$cb"
+      echo "cloud_allow=$ca"
+      echo "cloud_block_wild=$cbw"
+      echo "cloud_allow_wild=$caw"
+      echo "sources_total=$i"
+      echo "sources_ok=$ok_n"
+      echo "sources_fail=$fail_n"
+      cat "$tmpdir/src_status.txt" 2>/dev/null
+    } > "$CLOUD_STATUS.tmp" && mv "$CLOUD_STATUS.tmp" "$CLOUD_STATUS"
+  }
+  # 阈值: 合并后 block <1000 或 allow <10 即整体失败 (自建黑 1.3 万+，
+  # 正常更新应远超阈值；低于阈值说明源坏了或下错了)。
+  fail_reason=""
+  if [ "$block_n" -lt 1000 ]; then
+    fail_reason="merged block rules too few ($block_n < 1000)"
+  elif [ "$allow_n" -lt 10 ]; then
+    fail_reason="merged allow rules too few ($allow_n < 10)"
+  fi
+  if [ -n "$fail_reason" ]; then
+    write_status fail "$fail_reason"
+    echo "$now cloud update failed: $fail_reason (old lists kept)" >> "$DATA/daemon.log" 2>/dev/null
+    rm -rf "$tmpdir"
+    rmdir "$lockdir" 2>/dev/null
+    echo "error: $fail_reason"
+    exit 1
+  fi
+  # 成功才写: 先备份旧文件, 再原子替换 (守护进程按 mtime 热重载)。
+  [ -f "$DATA/blocklist.txt" ] && cp "$DATA/blocklist.txt" "$DATA/blocklist.txt.bak"
+  [ -f "$DATA/whitelist.txt" ] && cp "$DATA/whitelist.txt" "$DATA/whitelist.txt.bak"
+  [ -f "$DATA/block_wildcard.txt" ] && cp "$DATA/block_wildcard.txt" "$DATA/block_wildcard.txt.bak"
+  [ -f "$DATA/allow_wildcard.txt" ] && cp "$DATA/allow_wildcard.txt" "$DATA/allow_wildcard.txt.bak"
+  {
+    echo "# 云端规则（update-rules 生成，勿手动改）"
+    echo "# 更新时间：$now"
+    echo "# 来源：rule_sources.txt（自建 ad-dns-rules，走 jsDelivr、备路 raw）"
+    cat "$tmpdir/block_merged.txt"
+  } > "$DATA/blocklist.txt.tmp" && mv "$DATA/blocklist.txt.tmp" "$DATA/blocklist.txt"
+  {
+    echo "# 云端规则（update-rules 生成，勿手动改）"
+    echo "# 更新时间：$now"
+    echo "# 来源：rule_sources.txt（自建 ad-dns-rules 白名单，走 jsDelivr、备路 raw）"
+    cat "$tmpdir/allow_merged.txt"
+  } > "$DATA/whitelist.txt.tmp" && mv "$DATA/whitelist.txt.tmp" "$DATA/whitelist.txt"
+  {
+    echo "# 云端通配符规则（update-rules 生成，勿手动改）"
+    echo "# 更新时间：$now"
+    cat "$tmpdir/block_wild_merged.txt"
+  } > "$DATA/block_wildcard.txt.tmp" && mv "$DATA/block_wildcard.txt.tmp" "$DATA/block_wildcard.txt"
+  {
+    echo "# 云端通配符规则（update-rules 生成，勿手动改）"
+    echo "# 更新时间：$now"
+    cat "$tmpdir/allow_wild_merged.txt"
+  } > "$DATA/allow_wildcard.txt.tmp" && mv "$DATA/allow_wildcard.txt.tmp" "$DATA/allow_wildcard.txt"
+  write_status ok ""
+  echo "$now cloud update ok: block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n sources_ok=$ok_n sources_fail=$fail_n" >> "$DATA/daemon.log" 2>/dev/null
+  rm -rf "$tmpdir"
+  rmdir "$lockdir" 2>/dev/null
+  echo "ok block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n"
+  ;;
 set)
   key="$2"; val="$3"
-  case "$key" in ENABLED|DNS_FILTER|SNI_FILTER|QUIC_FILTER|LOGGING) ;; *) echo "error: bad key"; exit 1 ;; esac
-  case "$val" in 0|1) ;; *) echo "error: bad value"; exit 1 ;; esac
+  case "$key" in
+    ENABLED|DNS_FILTER|SNI_FILTER|QUIC_FILTER|LOGGING|CLOUD_RULES|CLOUD_AUTO|MONET|LIQUID_GLASS|BLUR)
+      case "$val" in 0|1) ;; *) echo "error: bad value"; exit 1 ;; esac
+      ;;
+    THEME_MODE)
+      case "$val" in auto|light|dark) ;; *) echo "error: bad value"; exit 1 ;; esac
+      ;;
+    CLOUD_INTERVAL_HOURS)
+      case "$val" in ''|*[!0-9]*) echo "error: bad value"; exit 1 ;; esac
+      if [ "$val" -lt 1 ] || [ "$val" -gt 720 ]; then echo "error: bad value"; exit 1; fi
+      ;;
+    *) echo "error: bad key"; exit 1 ;;
+  esac
   cfg_set "$key" "$val"
   if [ "$key" = "ENABLED" ]; then
     # 总开关低频, 仍走停-等-拉-验: 保证旧守护退干净、新守护真的在跑,
@@ -260,10 +742,10 @@ set)
       exit 1
     fi
   fi
-  # 其余开关 (DNS_FILTER/SNI_FILTER/QUIC_FILTER/LOGGING) 只写配置
+  # 其余开关 (DNS_FILTER/SNI_FILTER/QUIC_FILTER/LOGGING/CLOUD_*) 只写配置
   # 立即返回 ok: 守护进程约 2 秒的快周期会感知并热生效 (过滤开关原地
-  # 重下规则, 不重启守护)。v1.0.7 每次拨开关都同步重启守护, 面板卡几秒,
-  # 且旧守护退出超过等待上限还会被误判成保存失败 (配置其实已经写入)。
+  # 重下规则, 不重启守护)。CLOUD_RULES 立即影响 update-rules 是否可跑,
+  # CLOUD_AUTO / CLOUD_INTERVAL_HOURS 由 service.sh 每小时检查时读取。
   echo "ok"
   ;;
 start)

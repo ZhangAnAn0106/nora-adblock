@@ -12,11 +12,21 @@ type Config struct {
 	Enabled    bool
 	DNSFilter  bool
 	SNIFilter  bool
-	Logging    bool     // LOGGING: gates daemon.log + blocked.log writes; counts are independent
-	QUICFilter bool     // QUIC_FILTER: drop UDP 443 so QUIC apps fall back to TCP (then DNS/SNI rules apply)
-	ProxyUIDs  []int    // static uids from PROXY_UIDS (0 = root, the proxy core)
-	ProxyPkgs  []string // packages whose uid is resolved at runtime (BoxProxy app)
-	ProxyMarks []uint32 // fwmarks used by the proxy core (coexistence exemptions)
+	Logging    bool // LOGGING: gates daemon.log + blocked.log writes; counts are independent
+	QUICFilter bool // QUIC_FILTER: drop UDP 443 so QUIC apps fall back to TCP (then DNS/SNI rules apply)
+	// Cloud rules (v1.0.6): the daemon itself never downloads anything —
+	// adblock.sh update-rules fetches the https sources in rule_sources.txt
+	// into blocklist.txt / whitelist.txt, and the daemon only hot-reloads
+	// those files like any other list. CLOUD_RULES gates update-rules
+	// (manual + automatic); CLOUD_AUTO / CLOUD_INTERVAL_HOURS are
+	// consumed by service.sh. Parsed here so the config stays whole and
+	// the startup log can prove which cloud posture is live.
+	CloudRules         bool     // CLOUD_RULES: allow update-rules to refresh blocklist/whitelist
+	CloudAuto          bool     // CLOUD_AUTO: service.sh auto-runs update-rules
+	CloudIntervalHours int      // CLOUD_INTERVAL_HOURS: auto-update interval, hours
+	ProxyUIDs          []int    // static uids from PROXY_UIDS (0 = root, the proxy core)
+	ProxyPkgs          []string // packages whose uid is resolved at runtime (BoxProxy app)
+	ProxyMarks         []uint32 // fwmarks used by the proxy core (coexistence exemptions)
 }
 
 // DefaultConfig carries the BoxProxy coexistence defaults: the proxy core
@@ -24,14 +34,17 @@ type Config struct {
 // 33554432 (0x2000000), 50331648 (0x3000000).
 func DefaultConfig() Config {
 	return Config{
-		Enabled:    true,
-		DNSFilter:  true,
-		SNIFilter:  true,
-		Logging:    true,
-		QUICFilter: true,
-		ProxyUIDs:  []int{0},
-		ProxyPkgs:  []string{"com.boxproxy.box"},
-		ProxyMarks: []uint32{16777216, 33554432, 50331648},
+		Enabled:            true,
+		DNSFilter:          true,
+		SNIFilter:          true,
+		Logging:            true,
+		QUICFilter:         true,
+		CloudRules:         true,
+		CloudAuto:          true,
+		CloudIntervalHours: 24,
+		ProxyUIDs:          []int{0},
+		ProxyPkgs:          []string{"com.boxproxy.box"},
+		ProxyMarks:         []uint32{16777216, 33554432, 50331648},
 	}
 }
 
@@ -64,6 +77,14 @@ func loadConfig(path string) Config {
 			cfg.Logging = v == "1"
 		case "QUIC_FILTER":
 			cfg.QUICFilter = v == "1"
+		case "CLOUD_RULES":
+			cfg.CloudRules = v == "1"
+		case "CLOUD_AUTO":
+			cfg.CloudAuto = v == "1"
+		case "CLOUD_INTERVAL_HOURS":
+			if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 720 {
+				cfg.CloudIntervalHours = n
+			}
 		case "PROXY_UIDS":
 			cfg.ProxyUIDs = parseIntList(v)
 		case "PROXY_PACKAGES":

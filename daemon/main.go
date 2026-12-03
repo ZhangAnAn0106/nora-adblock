@@ -20,7 +20,7 @@ import (
 // daemonVersion is stamped into the startup log line so daemon.log alone
 // proves which binary is actually running on the device (a cover-install
 // without reboot keeps the old process alive — this is how you tell).
-const daemonVersion = "1.0.5"
+const daemonVersion = "1.1.0"
 
 const defaultDataDir = "/data/adb/nora_adblock"
 
@@ -429,8 +429,9 @@ func (d *daemon) slowTick(dir string) {
 	}
 	filtersChanged := d.syncSwitches(nc)
 	if d.lists.ReloadIfChanged() {
-		bc, wc, _, _ := d.lists.Counts()
-		logf("lists reloaded: rules=%d whitelist=%d", bc, wc)
+		bc, wc, _, _, sc := d.lists.Counts()
+		wb, ww := d.lists.WildCounts()
+		logf("lists reloaded: rules=%d whitelist=%d safety=%d wild_block=%d wild_allow=%d", bc, wc, sc, wb, ww)
 	}
 	// follow BoxProxy installs/uninstalls while running
 	presenceChanged := false
@@ -450,7 +451,7 @@ func (d *daemon) slowTick(dir string) {
 			logf("proxy uid exemptions refreshed: %v", uids)
 		}
 	}
-	bc, wc, _, _ := d.lists.Counts()
+	bc, wc, _, _, _ := d.lists.Counts()
 	d.blog.flush(bc, wc)
 }
 
@@ -503,8 +504,9 @@ func run() int {
 	uids := d.refreshExempt()
 	applyRules(cfg, uids, present)
 	defer clearRules()
-	bc, wc, _, _ := d.lists.Counts()
-	logf("started: version=%s rules=%d whitelist=%d exempt_uids=%v marks=%v dns=%v sni=%v quic=%v logging=%v boxproxy=%s exemptions=%s", daemonVersion, bc, wc, uids, cfg.ProxyMarks, cfg.DNSFilter, cfg.SNIFilter, cfg.QUICFilter, cfg.Logging, boxProxyWord(present), exemptionsWord(present))
+	bc, wc, _, _, sc := d.lists.Counts()
+	wb, ww := d.lists.WildCounts()
+	logf("started: version=%s rules=%d whitelist=%d safety=%d wild_block=%d wild_allow=%d exempt_uids=%v marks=%v dns=%v sni=%v quic=%v logging=%v cloud_rules=%v cloud_auto=%v cloud_interval_h=%d boxproxy=%s exemptions=%s", daemonVersion, bc, wc, sc, wb, ww, uids, cfg.ProxyMarks, cfg.DNSFilter, cfg.SNIFilter, cfg.QUICFilter, cfg.Logging, cfg.CloudRules, cfg.CloudAuto, cfg.CloudIntervalHours, boxProxyWord(present), exemptionsWord(present))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	// Both queues are opened unconditionally: whether packets reach them
@@ -578,7 +580,7 @@ func run() int {
 	for _, q := range queues {
 		q.Close()
 	}
-	bc, wc, _, _ = d.lists.Counts()
+	bc, wc, _, _, _ = d.lists.Counts()
 	d.blog.flush(bc, wc)
 	return 0
 }
@@ -623,6 +625,10 @@ func main() {
 		os.Exit(stop())
 	case "--status":
 		os.Exit(status())
+	case "parse-rules":
+		// Batch rule parser for adblock.sh update-rules (v1.0.15). A pure
+		// batch command: never touches the daemon state, pidfile or logs.
+		os.Exit(parseRulesCmd(os.Args[2:]))
 	default:
 		os.Exit(run())
 	}
