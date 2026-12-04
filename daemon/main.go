@@ -20,7 +20,7 @@ import (
 // daemonVersion is stamped into the startup log line so daemon.log alone
 // proves which binary is actually running on the device (a cover-install
 // without reboot keeps the old process alive — this is how you tell).
-const daemonVersion = "1.2.3"
+const daemonVersion = "1.2.4"
 
 const defaultDataDir = "/data/adb/nora_adblock"
 
