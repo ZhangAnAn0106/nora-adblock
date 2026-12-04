@@ -273,12 +273,6 @@
     <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></span><div class="t"><b>模糊效果</b><span>底栏的背景模糊；关了底栏就是实色</span></div><input type="checkbox" id="swBlur"></label>
     <p class="hint">强制浅色/深色只影响本面板。悬浮底栏就是下面那个页签栏，已经有了；导航栏角标、返回手势、界面缩放、模块描述行数是管理器本身的功能，模块面板加不了。</p>
   </div>
-  <div class="sect">运行日志</div>
-  <div class="card">
-    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></span><div class="t"><b>运行日志</b><span>记录启动、名单加载与异常；关闭不影响拦截与计数</span></div><input type="checkbox" id="swLog"></label>
-    <div class="cardhead" style="margin-top:12px"><b>最近日志</b><span class="logsize" id="logSize"></span><button class="small" id="btnLog">刷新</button></div>
-    <div class="logview" id="logView">读取中…</div>
-    <p class="hint">日志文件单个上限 512 KB，超出自动轮转、只留一个备份，不会越长越大。</p>
   </div>
   <div class="sect">云端规则</div>
   <div class="card">
@@ -307,6 +301,12 @@
     <textarea id="taBlock" placeholder="一行一个域名，如 ads.example.com（拦截其全部子域）" spellcheck="false"></textarea>
     <p class="hint">保存后守护进程自动热重载，秒生效，不用重启。模块升级不会覆盖这两个名单。</p>
   </div>
+  <div class="sect">运行日志</div>
+  <div class="card">
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></span><div class="t"><b>运行日志</b><span>记录启动、名单加载与异常；关闭不影响拦截与计数</span></div><input type="checkbox" id="swLog"></label>
+    <div class="cardhead" style="margin-top:12px"><b>最近日志</b><span class="logsize" id="logSize"></span><button class="small" id="btnLog">刷新</button></div>
+    <div class="logview" id="logView">读取中…</div>
+    <p class="hint">日志文件单个上限 512 KB，超出自动轮转、只留一个备份，不会越长越大。</p>
 
   </div>
 </main>
