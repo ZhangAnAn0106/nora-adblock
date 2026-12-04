@@ -20,7 +20,7 @@ import (
 // daemonVersion is stamped into the startup log line so daemon.log alone
 // proves which binary is actually running on the device (a cover-install
 // without reboot keeps the old process alive — this is how you tell).
-const daemonVersion = "1.1.0"
+const daemonVersion = "1.2.0"
 
 const defaultDataDir = "/data/adb/nora_adblock"
 
@@ -39,12 +39,20 @@ var loggingOn atomic.Bool
 
 func init() { loggingOn.Store(true) }
 
+var logMu sync.Mutex
+
 func logf(format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
 	fmt.Fprintf(os.Stderr, "nora-adblockd: %s\n", msg)
 	if !loggingOn.Load() {
 		return
 	}
+	// Serialise file writes + rotation: logf is called from the
+	// maintenance goroutine, the queue error handlers and the packet
+	// hooks concurrently, and an unlocked rotate could rename the
+	// file under another writer and lose lines.
+	logMu.Lock()
+	defer logMu.Unlock()
 	path := filepath.Join(dataDir(), "daemon.log")
 	rotateIfLarge(path, maxLogBytes)
 	if f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
@@ -72,11 +80,39 @@ func iptablesBins() []string {
 func applyRules(cfg Config, uids []int, boxProxyPresent bool) {
 	for _, bin := range iptablesBins() {
 		for _, args := range setupCommands(cfg, uids, boxProxyPresent) {
-			_ = runCmd(bin, args) // -N may fail when chain exists; flush follows anyway
+			// -N fails (harmlessly) when the chain already exists; any
+			// other failure used to be swallowed silently, so a
+			// missing NFQUEUE / connbytes kernel module left the
+			// daemon reporting "started" while nothing was filtered.
+			if err := runCmd(bin, args); err != nil {
+				isNewChain := len(args) >= 5 && args[3] == "-N"
+				if !isNewChain {
+					logf("iptables %s %v failed: %v", bin, args, err)
+				}
+			}
 		}
 		if runCmd(bin, hookCheckCommand()) != nil {
 			_ = runCmd(bin, hookCommand())
 		}
+		verifyRules(bin, cfg)
+	}
+}
+
+// verifyRules checks the chain actually carries the queue rules the
+// config asked for, and logs a warning (once per call site) when it
+// does not — e.g. the NFQUEUE target is missing from the kernel.
+func verifyRules(bin string, cfg Config) {
+	if !cfg.DNSFilter && !cfg.SNIFilter {
+		return
+	}
+	out, err := exec.Command(bin, "-w", "-t", "mangle", "-S", ChainName).Output()
+	if err != nil {
+		logf("iptables %s: cannot list %s: %v", bin, ChainName, err)
+		return
+	}
+	s := string(out)
+	if cfg.DNSFilter && !strings.Contains(s, "NFQUEUE") {
+		logf("iptables %s: DNS filter on but no NFQUEUE rule in %s — kernel NFQUEUE support may be missing", bin, ChainName)
 	}
 }
 
@@ -122,14 +158,27 @@ func (f *flowTable) put(key string, blocked bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.m) > 20000 {
-		now := time.Now()
-		for k, e := range f.m {
-			if now.After(e.exp) {
-				delete(f.m, k)
-			}
-		}
+		f.cleanupLocked(time.Now())
 	}
 	f.m[key] = flowEntry{blocked: blocked, exp: time.Now().Add(120 * time.Second)}
+}
+
+// cleanupLocked drops expired entries; f.mu must be held.
+func (f *flowTable) cleanupLocked(now time.Time) {
+	for k, e := range f.m {
+		if now.After(e.exp) {
+			delete(f.m, k)
+		}
+	}
+}
+
+// cleanupExpired drops expired entries (called from the slow tick, so
+// stale flows do not sit in memory until the table happens to pass
+// 20000 entries or the key is looked up again).
+func (f *flowTable) cleanupExpired() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cleanupLocked(time.Now())
 }
 
 // ---------- daemon core ----------
@@ -238,11 +287,28 @@ func (d *daemon) handleDNS(nf *nfqueue.Nfqueue) nfqueue.HookFunc {
 		if pi.tcp {
 			msg = stripTCPFrame(msg)
 		}
-		name, ok := parseDNSQueryName(msg)
-		if ok && d.lists.Blocked(name) {
-			d.blog.record(name)
-			verdict(nf, a, false)
-			return 0
+		names, ok := parseDNSQueryNames(msg)
+		if ok {
+			for _, name := range names {
+				if d.lists.Blocked(name) {
+					d.blog.record(name)
+					// Fast fail (v1.2.0): answer NXDOMAIN instead of
+					// dropping, so the app fails instantly rather
+					// than waiting out a ~5s resolver timeout.
+					// If the response cannot be built, or the
+					// kernel refuses the modified verdict, fall
+					// back to the old Drop behaviour.
+					if a.PacketID != nil {
+						if resp, ok := buildNXDOMAINResponse(*a.Payload, pi); ok {
+							if err := nf.SetVerdictModPacket(*a.PacketID, nfqueue.NfAccept, resp); err == nil {
+								return 0
+							}
+						}
+					}
+					verdict(nf, a, false)
+					return 0
+				}
+			}
 		}
 		verdict(nf, a, true)
 		return 0
@@ -451,6 +517,7 @@ func (d *daemon) slowTick(dir string) {
 			logf("proxy uid exemptions refreshed: %v", uids)
 		}
 	}
+	d.flows.cleanupExpired()
 	bc, wc, _, _, _ := d.lists.Counts()
 	d.blog.flush(bc, wc)
 }
@@ -501,6 +568,9 @@ func run() int {
 		logf("boxproxy detection changed: %s -> %s (exemptions %s)", boxProxyWord(prev), boxProxyWord(present), exemptionsWord(present))
 	}
 	writeBoxProxyState(dir, present)
+	if bins := iptablesBins(); len(bins) < 2 {
+		logf("warning: only %v iptables binary found — the missing address family is NOT filtered", bins)
+	}
 	uids := d.refreshExempt()
 	applyRules(cfg, uids, present)
 	defer clearRules()

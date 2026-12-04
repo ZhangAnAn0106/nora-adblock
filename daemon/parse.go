@@ -55,10 +55,6 @@ func parsePacket(p []byte) (pktInfo, bool) {
 		}
 		pi.family = 6
 		pi.proto = p[6]
-		// No extension-header walking: anything but plain TCP/UDP is accepted upstream.
-		if pi.proto != protoTCP && pi.proto != protoUDP {
-			return pi, false
-		}
 		pi.src = net.IP(p[8:24])
 		pi.dst = net.IP(p[24:40])
 		plen := int(binary.BigEndian.Uint16(p[4:6]))
@@ -66,7 +62,39 @@ func parsePacket(p []byte) (pktInfo, bool) {
 		if plen > 0 && plen < len(body) {
 			body = body[:plen]
 		}
-		return parseTransport(&pi, body)
+		// Walk IPv6 extension headers (Hop-by-Hop / Routing / Dest
+		// Options / AH) to reach TCP/UDP. Fragment (44) and ESP (50)
+		// cannot be parsed reliably here: fail open, as before.
+		off := 0
+		proto := pi.proto
+		for proto != protoTCP && proto != protoUDP {
+			switch proto {
+			case 0, 43, 60: // Hop-by-Hop, Routing, Destination Options
+				if off+2 > len(body) {
+					return pi, false
+				}
+				hlen := (int(body[off+1]) + 1) * 8
+				if hlen < 8 || off+hlen > len(body) {
+					return pi, false
+				}
+				proto = body[off]
+				off += hlen
+			case 51: // Authentication Header: (len+2)*4
+				if off+2 > len(body) {
+					return pi, false
+				}
+				hlen := (int(body[off+1]) + 2) * 4
+				if hlen < 8 || off+hlen > len(body) {
+					return pi, false
+				}
+				proto = body[off]
+				off += hlen
+			default:
+				return pi, false
+			}
+		}
+		pi.proto = proto
+		return parseTransport(&pi, body[off:])
 	}
 	return pi, false
 }
@@ -102,41 +130,63 @@ func parseTransport(pi *pktInfo, t []byte) (pktInfo, bool) {
 // parseDNSQueryName extracts the first QNAME from a DNS message.
 // For TCP transport the 2-byte length prefix must already be stripped by the caller.
 func parseDNSQueryName(msg []byte) (string, bool) {
-	if len(msg) < 12 {
+	names, ok := parseDNSQueryNames(msg)
+	if !ok || len(names) == 0 {
 		return "", false
+	}
+	return names[0], true
+}
+
+// parseDNSQueryNames extracts every QNAME in a DNS message (QDCOUNT
+// questions). A multi-question query used to be filtered on the first
+// question only, so a blocked domain in question 2+ slipped through.
+func parseDNSQueryNames(msg []byte) ([]string, bool) {
+	if len(msg) < 12 {
+		return nil, false
 	}
 	qd := int(binary.BigEndian.Uint16(msg[4:6]))
-	if qd < 1 {
-		return "", false
+	if qd < 1 || qd > 16 {
+		return nil, false
 	}
 	off := 12
-	var labels []string
-	for {
-		if off >= len(msg) {
-			return "", false
+	var names []string
+	for qi := 0; qi < qd; qi++ {
+		var labels []string
+		for {
+			if off >= len(msg) {
+				return nil, false
+			}
+			l := int(msg[off])
+			off++
+			if l == 0 {
+				break
+			}
+			if l > 63 || off+l > len(msg) {
+				return nil, false // compression pointers / truncation are not valid here
+			}
+			labels = append(labels, string(msg[off:off+l]))
+			off += l
+			if len(labels) > 32 {
+				return nil, false
+			}
 		}
-		l := int(msg[off])
-		off++
-		if l == 0 {
-			break
+		if len(labels) == 0 {
+			return nil, false
 		}
-		if l > 63 || off+l > len(msg) {
-			return "", false // compression pointers / truncation are not valid here
+		name := strings.ToLower(strings.Join(labels, "."))
+		if !validParsedName(name) {
+			return nil, false
 		}
-		labels = append(labels, string(msg[off:off+l]))
-		off += l
-		if len(labels) > 32 {
-			return "", false
+		names = append(names, name)
+		// Skip QTYPE (2) + QCLASS (2) before the next question.
+		if qi+1 < qd {
+			if off+4 > len(msg) {
+				return nil, false
+			}
+			off += 4
 		}
 	}
-	if len(labels) == 0 {
-		return "", false
-	}
-	name := strings.ToLower(strings.Join(labels, "."))
-	if !validParsedName(name) {
-		return "", false
-	}
-	return name, true
+	return names, true
 }
 
 // validParsedName sanity-checks a name extracted from a packet before it
@@ -160,11 +210,14 @@ func validParsedName(name string) bool {
 }
 
 // stripTCPFrame removes the RFC 7766 2-byte length prefix of DNS-over-TCP.
+// A pipelined stream (more than one message in the packet) used to be
+// returned whole, so its first label was the length prefix and the
+// query slipped through; now the first complete frame is returned.
 func stripTCPFrame(b []byte) []byte {
 	if len(b) >= 2 {
 		n := int(binary.BigEndian.Uint16(b[0:2]))
-		if n == len(b)-2 {
-			return b[2:]
+		if n > 0 && n <= len(b)-2 {
+			return b[2 : 2+n]
 		}
 	}
 	return b

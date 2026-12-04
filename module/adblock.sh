@@ -19,11 +19,34 @@ cfg_get() {
   grep "^$1=" "$CFG" 2>/dev/null | head -1 | cut -d= -f2
 }
 
+# Config writes used to share one "$CFG.tmp" file with no lock: two
+# panel writes racing each other could clobber the temp file and lose
+# one switch. Now each write uses its own temp file and a mkdir lock
+# (with a dead-holder stale check, same pattern as the cloud lock).
+cfg_lock() {
+  lock="$CFG.lock"
+  i=0
+  while ! mkdir "$lock" 2>/dev/null; do
+    holder=$(cat "$lock/holder" 2>/dev/null)
+    case "$holder" in ''|*[!0-9]*) rm -rf "$lock" 2>/dev/null; continue ;; *) kill -0 "$holder" 2>/dev/null || { rm -rf "$lock" 2>/dev/null; continue; } ;; esac
+    i=$((i + 1))
+    [ "$i" -ge 50 ] && return 1
+    sleep 0.1
+  done
+  echo "$$" > "$lock/holder"
+  return 0
+}
+cfg_unlock() {
+  rm -rf "$CFG.lock" 2>/dev/null
+}
+
 cfg_set() {
-  tmp="$CFG.tmp"
+  cfg_lock || true
+  tmp="$CFG.tmp.$$"
   grep -v "^$1=" "$CFG" 2>/dev/null > "$tmp"
   echo "$1=$2" >> "$tmp"
   mv "$tmp" "$CFG"
+  cfg_unlock
 }
 
 count_domains() {
@@ -259,10 +282,33 @@ get-userblock)
   ;;
 save-userwhite|save-userblock)
   if [ "$1" = "save-userwhite" ]; then target="$DATA/user_whitelist.txt"; else target="$DATA/user_blocklist.txt"; fi
-  tmp="$target.tmp"
+  tmp="$target.tmp.$$"
   if printf '%s' "$2" | base64 -d > "$tmp" 2>/dev/null && [ "$(wc -c < "$tmp")" -lt 262144 ] && { [ -s "$tmp" ] || [ -z "$2" ]; }; then
-    mv "$tmp" "$target"
-    echo "ok"
+    # Validate every line (plain domain, ||domain^ / @@||domain^, or
+    # a hosts line, optionally with a trailing comment) — the old
+    # code saved any decoded bytes unchecked, so a bad line only
+    # failed silently later in the daemon's loader.
+    if LC_ALL=C awk '
+      { gsub(/^[ \t]+|[ \t]+$/, "", $0); if ($0 == "" || substr($0,1,1) == "#" || substr($0,1,1) == "!") next
+        if (substr($0,1,4) == "@@||") $0 = substr($0,5)
+        else if (substr($0,1,2) == "||") $0 = substr($0,3)
+        else if (substr($0,1,1) == "|") $0 = substr($0,2)
+        p = index($0, "^"); if (p) $0 = substr($0, 1, p - 1)
+        if ($1 == "0.0.0.0" || $1 == "127.0.0.1" || $1 == "::") d = $2
+        else if (NF == 1) d = $1
+        else exit 1
+        if (d == "") exit 1
+        d = tolower(d)
+        if (substr(d, length(d), 1) == ".") d = substr(d, 1, length(d) - 1)
+        if (d !~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/) exit 1
+      }' "$tmp" 2>/dev/null; then
+      mv "$tmp" "$target"
+      echo "ok"
+    else
+      rm -f "$tmp"
+      echo "error: bad domain in list"
+      exit 1
+    fi
   else
     rm -f "$tmp"
     echo "error: decode failed"
@@ -424,7 +470,7 @@ update-rules)
     fi
   fi
   echo "$$ $now_ts" > "$lockdir/holder"
-  trap 'rmdir "$lockdir" 2>/dev/null' EXIT INT TERM
+  trap 'rm -rf "$lockdir" 2>/dev/null' EXIT INT TERM
   tmpdir="$DATA/.cloud_tmp"
   rm -rf "$tmpdir"
   mkdir -p "$tmpdir" || early_fail "cannot create tmpdir"
@@ -675,7 +721,7 @@ update-rules)
     write_status fail "$fail_reason"
     echo "$now cloud update failed: $fail_reason (old lists kept)" >> "$DATA/daemon.log" 2>/dev/null
     rm -rf "$tmpdir"
-    rmdir "$lockdir" 2>/dev/null
+    rm -rf "$lockdir" 2>/dev/null
     echo "error: $fail_reason"
     exit 1
   fi
@@ -709,7 +755,7 @@ update-rules)
   write_status ok ""
   echo "$now cloud update ok: block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n sources_ok=$ok_n sources_fail=$fail_n" >> "$DATA/daemon.log" 2>/dev/null
   rm -rf "$tmpdir"
-  rmdir "$lockdir" 2>/dev/null
+  rm -rf "$lockdir" 2>/dev/null
   echo "ok block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n"
   ;;
 set)

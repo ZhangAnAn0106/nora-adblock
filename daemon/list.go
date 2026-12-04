@@ -244,7 +244,11 @@ func parseAdGuardDomain(line string) (string, bool) {
 		s = s[:i]
 	}
 	s = strings.TrimSpace(s)
-	if fields := strings.Fields(s); len(fields) == 2 && (fields[0] == "0.0.0.0" || fields[0] == "127.0.0.1" || fields[0] == "::") {
+	// Hosts lines may carry a trailing comment ("0.0.0.0 domain # note"):
+	// take fields[1] regardless of extra fields, matching the awk parser
+	// (which uses $2 unconditionally). A plain domain with trailing
+	// fields is still rejected, as before.
+	if fields := strings.Fields(s); len(fields) >= 2 && (fields[0] == "0.0.0.0" || fields[0] == "127.0.0.1" || fields[0] == "::") {
 		s = fields[1]
 	} else if len(fields) != 1 {
 		return "", false
@@ -280,8 +284,10 @@ func loadDomainFile(path string) (*DomainSet, error) {
 			}
 			continue
 		}
-		// tolerate "0.0.0.0 domain" hosts-style lines
-		if fields := strings.Fields(line); len(fields) == 2 && (fields[0] == "0.0.0.0" || fields[0] == "127.0.0.1" || fields[0] == "::") {
+		// tolerate "0.0.0.0 domain" hosts-style lines, including a
+		// trailing comment ("0.0.0.0 domain # note") — see
+		// parseAdGuardDomain above; the awk parser keeps those too.
+		if fields := strings.Fields(line); len(fields) >= 2 && (fields[0] == "0.0.0.0" || fields[0] == "127.0.0.1" || fields[0] == "::") {
 			line = fields[1]
 		} else if len(fields) != 1 {
 			continue

@@ -41,7 +41,10 @@ func TestMirrorRuleLine(t *testing.T) {
 		{"0.0.0.0 ads.example.com", "ads.example.com", false},
 		{"127.0.0.1 ads.example.com", "ads.example.com", false},
 		{":: ads.example.com", "ads.example.com", false},
-		{"0.0.0.0 ads.example.com extra", "", false},
+		// Hosts line with trailing fields: awk takes $2 unconditionally,
+		// so Go must keep it too (1.1.1 fix — was dropped before).
+		{"0.0.0.0 ads.example.com extra", "ads.example.com", false},
+		{"0.0.0.0 ads.example.com # note", "ads.example.com", false},
 		{"1.2.3.4 ads.example.com", "", false},
 		{"ads.example.com extra", "", false},
 		// regex lines are skipped by both outputs

@@ -40,23 +40,41 @@ cloud_check() {
     sh "$MODDIR/adblock.sh" update-rules >/dev/null 2>&1 &
   fi
 }
+# 看护循环是轮询式的, 绝不在 wait 上卡住: 旧版在拉起守护进程后
+# wait "$dpid" 一直等到守护进程退出, 循环根本走不到后面的
+# cloud_check, 所以重启后自动更新一直等不到守护进程死的那一天。
+# 现在只轮询 --status, 死了再重拉, 每小时的云端检查每次循环都跑得到。
+# last_dpid 只在进程已死时才 wait 一次收尸 (不阻塞)。
+last_dpid=""
+was_running=0
 while true; do
   if grep -q '^ENABLED=1' "$DATA/config" 2>/dev/null; then
-    if ! "$BIN" --status 2>/dev/null | grep -q '^running'; then
+    if "$BIN" --status 2>/dev/null | grep -q '^running'; then
+      fail=0
+      was_running=1
+    else
+      if [ -n "$last_dpid" ]; then
+        wait "$last_dpid" 2>/dev/null
+        last_dpid=""
+      fi
+      if [ "$was_running" = "1" ]; then
+        fail=$((fail + 1))
+        was_running=0
+      fi
       # daemon.log 由守护进程自己写(受 LOGGING 开关与轮转管辖), 这里不再重定向
       "$BIN" --start >/dev/null 2>&1 &
-      dpid=$!
+      last_dpid=$!
       sleep 5
-      if kill -0 "$dpid" 2>/dev/null; then
+      if "$BIN" --status 2>/dev/null | grep -q '^running'; then
         fail=0
-        wait "$dpid" 2>/dev/null
-        # 正常运行后退出（被停/崩溃）计一次失败，走退避
-        fail=$((fail + 1))
+        was_running=1
       else
         fail=$((fail + 1))
+        was_running=0
       fi
     fi
   else
+    was_running=0
     # 关状态收敛：config 已是 ENABLED=0 却还有守护在跑（面板关开关时
     # --stop 超时、或守护被别的路径拉起来过），看护负责停掉它。停的
     # 逻辑不另写一份：直接调 adblock.sh 的 stop（内含等退、强杀兜底
@@ -64,6 +82,11 @@ while true; do
     # 的维护周期里感知 ENABLED=0 自退，这里是第二重保险。
     if "$BIN" --status 2>/dev/null | grep -q '^running'; then
       sh "$MODDIR/adblock.sh" stop >/dev/null 2>&1
+    fi
+    # 停干净后再收尸 (进程已死时 wait 立即返回, 不阻塞)。
+    if [ -n "$last_dpid" ] && ! "$BIN" --status 2>/dev/null | grep -q '^running'; then
+      wait "$last_dpid" 2>/dev/null
+      last_dpid=""
     fi
   fi
   s=5

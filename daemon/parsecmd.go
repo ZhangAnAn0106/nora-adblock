@@ -52,10 +52,13 @@ func mirrorRuleLine(line string) (string, bool, bool) {
 	}
 	// Hosts-style ("0.0.0.0 domain") or a single field; anything else
 	// (e.g. two fields with a non-hosts first field) is skipped.
+	// A hosts line may carry a trailing comment ("0.0.0.0 domain #
+	// note"): take fields[1] regardless of extra fields, matching
+	// the awk parser (which uses $2 unconditionally).
 	fields := strings.Fields(s)
 	var d string
 	switch {
-	case len(fields) == 2 && (fields[0] == "0.0.0.0" || fields[0] == "127.0.0.1" || fields[0] == "::"):
+	case len(fields) >= 2 && (fields[0] == "0.0.0.0" || fields[0] == "127.0.0.1" || fields[0] == "::"):
 		d = fields[1]
 	case len(fields) == 1:
 		d = fields[0]

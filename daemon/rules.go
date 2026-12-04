@@ -83,9 +83,12 @@ func setupCommands(cfg Config, exemptUIDs []int, boxProxyPresent bool) [][]strin
 		add("-p", "udp", "--dport", "53", "-j", "NFQUEUE", "--queue-num", strconv.Itoa(QueueDNS), "--queue-bypass")
 		add("-p", "tcp", "--dport", "53", "-j", "NFQUEUE", "--queue-num", strconv.Itoa(QueueDNS), "--queue-bypass")
 	}
-	// 6) SNI / Host filtering: only the first packets of a TCP flow
+	// 6) SNI / Host filtering: only the first packets of a TCP flow.
+	// Besides the standard ports, Cloudflare-style HTTPS alt ports
+	// (2053/2083/2087/2096) are queued too — a TLS ClientHello on
+	// any other port used to bypass SNI filtering entirely.
 	if cfg.SNIFilter {
-		for _, port := range []string{"443", "8443", "80"} {
+		for _, port := range []string{"443", "8443", "80", "2053", "2083", "2087", "2096"} {
 			add("-p", "tcp", "--dport", port,
 				"-m", "connbytes", "--connbytes", "1:8", "--connbytes-dir", "original", "--connbytes-mode", "packets",
 				"-j", "NFQUEUE", "--queue-num", strconv.Itoa(QueueSNI), "--queue-bypass")

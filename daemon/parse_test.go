@@ -156,6 +156,73 @@ func TestParsePacket(t *testing.T) {
 	}
 }
 
+func TestParseDNSQueryNamesMultiQuestion(t *testing.T) {
+	msg := buildDNSQuery("ads.example.com")
+	// Append a second question: QNAME tracker.example.net + QTYPE/QCLASS.
+	second := []byte{}
+	for _, part := range []string{"tracker", "example", "net"} {
+		second = append(second, byte(len(part)))
+		second = append(second, part...)
+	}
+	second = append(second, 0, 0, 1, 0, 1)
+	// QDCOUNT = 2, and the first question's QTYPE/QCLASS are already
+	// in msg; append the second QNAME directly after them.
+	msg2 := append(append([]byte{}, msg...), second...)
+	binary.BigEndian.PutUint16(msg2[4:6], 2)
+	names, ok := parseDNSQueryNames(msg2)
+	if !ok || len(names) != 2 || names[0] != "ads.example.com" || names[1] != "tracker.example.net" {
+		t.Fatalf("multi-question: names=%v ok=%v", names, ok)
+	}
+}
+
+func TestStripTCPFramePipelined(t *testing.T) {
+	raw := buildDNSQuery("ads.example.com")
+	raw2 := buildDNSQuery("tracker.example.net")
+	framed := make([]byte, 2)
+	binary.BigEndian.PutUint16(framed, uint16(len(raw)))
+	framed = append(framed, raw...)
+	framed2 := make([]byte, 2)
+	binary.BigEndian.PutUint16(framed2, uint16(len(raw2)))
+	framed = append(framed, framed2...)
+	framed = append(framed, raw2...)
+	got, ok := parseDNSQueryName(stripTCPFrame(framed))
+	if !ok || got != "ads.example.com" {
+		t.Fatalf("pipelined tcp: got=%q ok=%v", got, ok)
+	}
+}
+
+func buildIPv6PacketWithExt(t *testing.T) []byte {
+	t.Helper()
+	dns := buildDNSQuery("ads.example.com")
+	udp := make([]byte, 8)
+	binary.BigEndian.PutUint16(udp[0:2], 53000)
+	binary.BigEndian.PutUint16(udp[2:4], 53)
+	binary.BigEndian.PutUint16(udp[4:6], uint16(8+len(dns)))
+	udp = append(udp, dns...)
+	// Hop-by-Hop extension header: next=UDP(17), hdrlen=0 (8 bytes).
+	ext := []byte{17, 0, 0, 0, 0, 0, 0, 0}
+	payload := append(ext, udp...)
+	pkt := make([]byte, 40)
+	pkt[0] = 0x60
+	binary.BigEndian.PutUint16(pkt[4:6], uint16(len(payload)))
+	pkt[6] = 0 // next header = Hop-by-Hop
+	pkt[7] = 64
+	copy(pkt[8:24], net.ParseIP("2001:db8::2").To16())
+	copy(pkt[24:40], net.ParseIP("2001:db8::1").To16())
+	return append(pkt, payload...)
+}
+
+func TestParsePacketIPv6ExtHeader(t *testing.T) {
+	p := buildIPv6PacketWithExt(t)
+	pi, ok := parsePacket(p)
+	if !ok || !pi.udp || pi.dstPort != 53 {
+		t.Fatalf("ipv6 ext packet: %+v ok=%v", pi, ok)
+	}
+	if name, ok := parseDNSQueryName(pi.payload); !ok || name != "ads.example.com" {
+		t.Fatalf("payload name=%q ok=%v", name, ok)
+	}
+}
+
 // Forged-name regression: wire labels carrying spaces/newlines must be
 // rejected by the parsers, so a crafted packet cannot inject extra
 // lines into the stats files (which use a "domain count time" format).
