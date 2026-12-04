@@ -423,7 +423,7 @@ update-rules)
   # 一直显示 20:00 那条旧记录, 刷新也没反应, 根本看不出这次为什么失败)。
   now=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)
   now_ts=$(date '+%s' 2>/dev/null)
-  i=0; ok_n=0; fail_n=0; go_all=1
+  i=0; ok_n=0; fail_n=0; go_all=1; parse_summary=""
   early_fail() {
     # $1 = 原因文本。写一份只有总览、没有分源行的状态, 面板直接显示原因。
     prev_ok=$(grep '^last_success=' "$CLOUD_STATUS" 2>/dev/null | cut -d= -f2-)
@@ -521,6 +521,11 @@ update-rules)
     # PARSE_GO (1=Go 解析, 0=awk 解析, 决定合并时能否省掉 sort -u)。
     # 注意: 旧版二进制没有 parse-rules 子命令, 直接跑 "$BIN parse-rules"
     # 会落进默认分支启动守护进程, 所以先 grep 字串确认二进制是新版。
+    # 计时 (PARSE_SECS, 秒级): Go 是 0 秒级、awk 是秒级, 写进本次更新
+    # 的 src_status 与 daemon.log, 下次更新一眼就能看出手机上走的
+    # 是哪条解析路线、花了多久, 不再静默回落。
+    PARSE_SECS=0
+    parse_start=$(date +%s 2>/dev/null); parse_start=${parse_start:-0}
     if [ -x "$BIN" ] && grep -q "parse-rules" "$BIN" 2>/dev/null && out=$("$BIN" parse-rules "$1" "$2" "$3" 2>/dev/null); then
       case "$out" in
         plain=*)
@@ -528,7 +533,9 @@ update-rules)
           parse_nw=${out##*wild=}
           case "$parse_n$parse_nw" in ''|*[!0-9]*) ;;
             *)
-              PARSE_N=$parse_n; PARSE_NW=$parse_nw; PARSE_GO=1; return 0 ;;
+              PARSE_N=$parse_n; PARSE_NW=$parse_nw; PARSE_GO=1
+              _now=$(date +%s 2>/dev/null); _now=${_now:-0}; PARSE_SECS=$((_now - parse_start)); [ "$PARSE_SECS" -lt 0 ] && PARSE_SECS=0
+              return 0 ;;
           esac
           ;;
       esac
@@ -572,6 +579,7 @@ update-rules)
     PARSE_N=$(wc -l < "$2" 2>/dev/null | tr -d ' ')
     PARSE_NW=$(wc -l < "$3" 2>/dev/null | tr -d ' ')
     case "$PARSE_N$PARSE_NW" in ''|*[!0-9]*) PARSE_N=0; PARSE_NW=0 ;; esac
+    _now=$(date +%s 2>/dev/null); _now=${_now:-0}; PARSE_SECS=$((_now - parse_start)); [ "$PARSE_SECS" -lt 0 ] && PARSE_SECS=0
   }
   # v1.0.15 并行预取: 两源的主路同时拉 (黑名单 2.7MB 与白名单 15KB
   # 各自走自己的连接), 循环里直接用预取到的文件, 省一次往返+握手。
@@ -653,25 +661,31 @@ update-rules)
       cat "$tmpdir/parsed_$i" >> "$tmpdir/allow_all.txt"
       cat "$tmpdir/parsed_$i.wild" >> "$tmpdir/allow_wild_all.txt"
     fi
+    if [ "$PARSE_GO" = "1" ]; then src_parse=go; else src_parse=awk; fi
+    src_parse_secs=$PARSE_SECS
+    parse_summary="$parse_summary$kind:$src_parse:${src_parse_secs}s "
     echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"
     echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"
     echo "src_${i}_status=ok" >> "$tmpdir/src_status.txt"
     echo "src_${i}_count=$n" >> "$tmpdir/src_status.txt"
     echo "src_${i}_wild=$nw" >> "$tmpdir/src_status.txt"
+    echo "src_${i}_parse=$src_parse" >> "$tmpdir/src_status.txt"
+    echo "src_${i}_parse_secs=$src_parse_secs" >> "$tmpdir/src_status.txt"
     echo "src_${i}_error=" >> "$tmpdir/src_status.txt"
     echo "src_${i}_via=$via" >> "$tmpdir/src_status.txt"
     echo "src_${i}_fallback_url=$fb_url" >> "$tmpdir/src_status.txt"
     ok_n=$((ok_n + 1))
   done < "$src"
   if [ "$go_all" = "1" ]; then
-    # 全部走 Go 解析: Go 内部已去重 (首次出现顺序), 合并只需拼接,
-    # 省掉 4 次 sort -u (12 万行在手机 sort 上也要几百毫秒)。
-    # 若以后 rule_sources.txt 出现两个同 kind 的源, 跨源重复由守护
-    # 进程的集合语义兜底 (只影响面板计数, 不影响拦截)。
-    cat "$tmpdir/block_all.txt" > "$tmpdir/block_merged.txt"
-    cat "$tmpdir/allow_all.txt" > "$tmpdir/allow_merged.txt"
-    cat "$tmpdir/block_wild_all.txt" > "$tmpdir/block_wild_merged.txt"
-    cat "$tmpdir/allow_wild_all.txt" > "$tmpdir/allow_wild_merged.txt"
+    # 全部走 Go 解析: Go 内部已去重 (首次出现顺序), 合并只需改名,
+    # 省掉 4 次 sort -u (12 万行在手机 sort 上也要几百毫秒) 与 4 次
+    # 全量 cat 拷贝 (改名是同目录 rename, 零拷贝)。若以后
+    # rule_sources.txt 出现两个同 kind 的源, 跨源重复由守护进程的
+    # 集合语义兜底 (只影响面板计数, 不影响拦截)。
+    mv "$tmpdir/block_all.txt" "$tmpdir/block_merged.txt"
+    mv "$tmpdir/allow_all.txt" "$tmpdir/allow_merged.txt"
+    mv "$tmpdir/block_wild_all.txt" "$tmpdir/block_wild_merged.txt"
+    mv "$tmpdir/allow_wild_all.txt" "$tmpdir/allow_wild_merged.txt"
   else
     LC_ALL=C sort -u "$tmpdir/block_all.txt" > "$tmpdir/block_merged.txt"
     LC_ALL=C sort -u "$tmpdir/allow_all.txt" > "$tmpdir/allow_merged.txt"
@@ -757,7 +771,7 @@ update-rules)
     cat "$tmpdir/allow_wild_merged.txt"
   } > "$DATA/allow_wildcard.txt.tmp" && mv "$DATA/allow_wildcard.txt.tmp" "$DATA/allow_wildcard.txt"
   write_status ok ""
-  echo "$now cloud update ok: block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n sources_ok=$ok_n sources_fail=$fail_n" >> "$DATA/daemon.log" 2>/dev/null
+  echo "$now cloud update ok: block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n sources_ok=$ok_n sources_fail=$fail_n parse=[$parse_summary]" >> "$DATA/daemon.log" 2>/dev/null
   rm -rf "$tmpdir"
   rm -rf "$lockdir" 2>/dev/null
   echo "ok block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n"
