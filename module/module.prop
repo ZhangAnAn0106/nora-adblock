@@ -1,7 +1,7 @@
 id=nora_adblock
 name=广告拦截（自研 NFQUEUE）
-version=1.2.1
-versionCode=21
+version=1.2.2
+versionCode=22
 author=桉桉
 description=拦截广告域名：DNS 与 HTTPS 域名双层过滤，云端规则自动更新，与 BoxProxy 透明代理共存。
-updateJson=https://raw.githubusercontent.com/ZhangAnAn0106/nora-adblock/main/update.json
+updateJson=https://cdn.jsdelivr.net/gh/ZhangAnAn0106/nora-adblock@main/update.json

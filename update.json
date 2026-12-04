@@ -1,6 +1,6 @@
 {
-  "version": "1.2.1",
-  "versionCode": 21,
-  "zipUrl": "https://github.com/ZhangAnAn0106/nora-adblock/releases/download/v1.2.1/nora-adblock-1.2.1.zip",
-  "changelog": "https://raw.githubusercontent.com/ZhangAnAn0106/nora-adblock/main/CHANGELOG-1.2.1.md"
+  "version": "1.2.2",
+  "versionCode": 22,
+  "zipUrl": "https://github.com/ZhangAnAn0106/nora-adblock/releases/download/v1.2.2/nora-adblock-1.2.2.zip",
+  "changelog": "https://cdn.jsdelivr.net/gh/ZhangAnAn0106/nora-adblock@main/CHANGELOG-1.2.2.md"
 }
