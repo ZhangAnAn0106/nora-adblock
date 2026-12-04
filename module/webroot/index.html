@@ -141,6 +141,7 @@
   .cardhead{display:flex;align-items:center;justify-content:space-between;margin:10px 0 4px}
   .cardhead b{font-size:15.5px;font-weight:650}
   .btnrow{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+  .btnrow.grid2{display:grid;grid-template-columns:1fr 1fr}
   /* 悬浮液态玻璃底栏 (三层):
      1) 折射层 (仅 Chromium, JS 特性检测后加 .lg-on): canvas 按底栏实际
         尺寸生成的圆角矩形 SDF 位移图 → 内联 SVG feDisplacementMap,
@@ -275,10 +276,9 @@
   </div>
   <div class="sect">云端规则</div>
   <div class="card">
-    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg></span><div class="t"><b>云端更新</b><span>允许拉取订阅源更新规则；关闭后不再拉取，已下载的规则继续生效</span></div><input type="checkbox" id="swCloud"></label>
-    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></span><div class="t"><b>自动更新</b><span>开机后及每隔 24 小时自动拉取一次（空规则时开机后尽快补拉）</span></div><input type="checkbox" id="swCloudAuto"></label>
-    <p class="hint">订阅源已固定：只用自建 ad-dns-rules（拦截 + 放行）。更新失败保留旧名单；用户名单与安全白名单不受影响。</p>
-    <div class="btnrow">
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg></span><div class="t"><b>云端更新</b></div><input type="checkbox" id="swCloud"></label>
+    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg></span><div class="t"><b>自动更新</b></div><input type="checkbox" id="swCloudAuto"></label>
+    <div class="btnrow grid2">
       <button class="primary" id="btnUpdateRules">立即更新</button>
       <button id="btnCloudStatus">刷新状态</button>
       <button class="danger" id="btnClearCloud">清空云端规则</button>
@@ -287,7 +287,6 @@
     <div class="cardhead"><b>更新状态</b></div>
     <div id="cloudSummary"><div class="empty">读取中…</div></div>
     <div id="cloudList"></div>
-    <p class="hint">「清空云端规则」把拦截 / 放行名单写回空占位（不断网、不误杀），下次更新可重新拉取。「清理 DNS 缓存」刷掉系统里缓存的解析结果，改规则 / 加白后点一下立即生效，不用等缓存过期；个别 App（如抖音）需划掉重进一次。</p>
   </div>
   <div class="sect">我的名单</div>
   <div class="card">
@@ -752,7 +751,7 @@
   // error / cloud_block / cloud_allow / cloud_block_wild /
   // cloud_allow_wild / sources_ok / sources_fail, 外加每源一组
   // src_N_kind / src_N_url / src_N_status / src_N_count / src_N_wild /
-  // src_N_error / src_N_via（primary|fallback）/ src_N_fallback_url。
+  // src_N_error / src_N_via（primary|quantil|fastly|relay|fallback）/ src_N_fallback_url。
   function loadCloud(){
     return api("sources-status").then(function(r){
       var s = parseKV(r.stdout);
@@ -774,7 +773,8 @@
         var kind = s["src_" + n + "_kind"];
         if (!kind) break;
         var st = s["src_" + n + "_status"] || "?";
-        var viaTxt = s["src_" + n + "_via"] === "fallback" ? "（备路）" : "";
+        var via = s["src_" + n + "_via"] || "";
+        var viaTxt = via === "fallback" ? "（备路）" : via === "relay" ? "（中转）" : (via === "quantil" || via === "fastly") ? "（国内镜像）" : "";
         // 数量 pill 只放条数: 通配符总数已在上方摘要里 (127/8), 每行
         // 再写一遍会把 pill 撑宽、挤得文件名断成两行。
         var fullUrl = s["src_" + n + "_url"] || "";

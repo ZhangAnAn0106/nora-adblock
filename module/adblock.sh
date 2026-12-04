@@ -6,7 +6,8 @@
 #       get-sources | save-sources <base64> | update-rules | sources-status | clear-cloud
 # 云端规则 (v1.0.7): update-rules 按 rule_sources.txt 拉 https 源, 解析后合并去重
 # 写 blocklist.txt / whitelist.txt (内置快照已移除, 仓库里只有空占位)。
-# 自建源主路走 jsDelivr, 失败时自动换算成 raw.githubusercontent.com 再试一次。
+# 自建源主路走 jsDelivr, 失败时按顺序试国内镜像 (quantil/fastly)、
+# Cloudflare 中转、备路 raw; 更新前先探本机代理, 代理可用时下载走代理。
 # 计数数据源: $DATA/blocked_stats (与日志开关无关); daemon.log/blocked.log 受 LOGGING 管辖
 MODDIR=${0%/*}
 DATA=/data/adb/nora_adblock
@@ -419,6 +420,9 @@ update-rules)
   # v1.0.7 fallback: jsDelivr 主路下载失败或解析出 0 条时, 自动换算成
   # raw.githubusercontent.com 再试一次 (1.0.6 真机上 raw 直连超时, 主路
   # 改走 jsDelivr 后仍保留 raw 作备路, 双路都挂才判该源失败)。
+  # v1.2.11 稳定路线: 主路失败后先试 Cloudflare 中转 (relay_url),
+  # 再试 raw; 另外更新前先探本机代理, 代理可用时全部下载走代理
+  # (见预取前的探测), 流量和 WiFi 下都下不到时多两条活路。
   # v1.0.9: 任何失败都要写 cloud_status.txt (以前提前退出时不写, 面板
   # 一直显示 20:00 那条旧记录, 刷新也没反应, 根本看不出这次为什么失败)。
   now=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)
@@ -498,6 +502,25 @@ update-rules)
   # 非 jsDelivr 源无备路, 输出空。
   fallback_url() {
     printf '%s' "$1" | sed -n 's|^https://cdn.jsdelivr.net/gh/\([^/][^/]*\)/\([^/@][^@]*\)@\([^/][^/]*\)/\(.*\)$|https://raw.githubusercontent.com/\1/\2/\3/\4|p'
+  }
+  # relay_url: jsDelivr 主路的中转换算。仅认
+  # https://cdn.jsdelivr.net/gh/<owner>/<repo>@<branch>/<file> 形态,
+  # 且文件只认 blacklist.txt / whitelist.txt, 换算成 Cloudflare 中转
+  # https://nora-adblock-update.wazjy041006.workers.dev/rules/<file>
+  # (与 update.json 同一个 Worker, 同样回 Cache-Control: no-store,
+  # 中转在边缘拉取, 不受手机直连 raw 常被拦的影响); 其余输出空。
+  # 注意: 这里 sed 定界符用 # 而不用 |, 因为文件名分支要写 \| 交替;
+  # 定界符是 | 时 \| 会被当成转义的定界符 (字面 |), 交替就失效了。
+  relay_url() {
+    printf '%s' "$1" | sed -n 's#^https://cdn.jsdelivr.net/gh/\([^/][^/]*\)/\([^/@][^@]*\)@\([^/][^/]*\)/\(blacklist\.txt\|whitelist\.txt\)$#https://nora-adblock-update.wazjy041006.workers.dev/rules/\4#p'
+  }
+  # cdn_url <host> <url>: jsDelivr 主路换个 CDN 出口 (同内容、不同
+  # 节点)。仅认 https://cdn.jsdelivr.net/gh/ 开头的地址, 换算成
+  # https://<host>/gh/...; quantil (网宿, 国内节点) 与 fastly 都是
+  # jsDelivr 自家的出口, 内容与主路完全一致, 不用经过第三方; 其余
+  # 地址输出空。
+  cdn_url() {
+    printf '%s' "$2" | sed -n "s#^https://cdn\.jsdelivr\.net/gh/#https://$1/gh/#p"
   }
   # 解析一个下载文件为纯域名 (每行一条, 输出到 $2, 不排序去重) 与通配
   # 符 (含 * 的行, 输出到 $3, 也不排序去重): 单遍 awk 代替原来的 7 道
@@ -581,6 +604,24 @@ update-rules)
     case "$PARSE_N$PARSE_NW" in ''|*[!0-9]*) PARSE_N=0; PARSE_NW=0 ;; esac
     _now=$(date +%s 2>/dev/null); _now=${_now:-0}; PARSE_SECS=$((_now - parse_start)); [ "$PARSE_SECS" -lt 0 ] && PARSE_SECS=0
   }
+  # v1.2.11 稳定路线之代理探测: 先探本机代理 (Box/Mihomo 默认
+  # 127.0.0.1:7890) 是否真的能用。探测只认一次真实的代理往返:
+  # 经代理拉 jsDelivr 首页, 5 秒超时, 拿到任何 HTTP 返回码 (含 3xx
+  # 跳转) 都算可用; 返回码为空或 000 (连不上 / 超时) 算不可用。
+  # 只看端口通不通会误判 (端口上挂着别的服务也算通), 所以必须走
+  # 一次完整往返。代理可用时之后所有下载都走代理 (curl 与 wget 都
+  # 认 http_proxy/https_proxy 环境变量): 经代理下载时域名由代理那
+  # 边解析, 能绕过手机上私人 DNS 不通导致两个源都下不到的问题;
+  # 代理不可用就直连, 行为与旧版一致。
+  PROXY_ON=0
+  PROXY_STATE=direct
+  if command -v curl >/dev/null 2>&1; then
+    probe_code=$(curl -s -o /dev/null -m 5 --proxy http://127.0.0.1:7890 -w "%{http_code}" https://cdn.jsdelivr.net/ 2>/dev/null)
+    case "$probe_code" in ''|000) ;; *) PROXY_ON=1; PROXY_STATE=proxy ;; esac
+  fi
+  if [ "$PROXY_ON" = "1" ]; then
+    export http_proxy="http://127.0.0.1:7890" https_proxy="http://127.0.0.1:7890" HTTP_PROXY="http://127.0.0.1:7890" HTTPS_PROXY="http://127.0.0.1:7890"
+  fi
   # v1.0.15 并行预取: 两源的主路同时拉 (黑名单 2.7MB 与白名单 15KB
   # 各自走自己的连接), 循环里直接用预取到的文件, 省一次往返+握手。
   # 预取就是主路那一次尝试: 没取到文件 = 主路失败, 循环里直接走
@@ -599,19 +640,42 @@ update-rules)
     fetch_url "$purl" "$tmpdir/dl_$pi" &
   done < "$src"
   wait
+  # try_alt <url> <tag> <via名>: 依次试一个备选下载地址。下载到且
+  # 解析出 >0 条才算拿到, 成功时把解析结果搬到 parsed_$i, 设
+  # n/nw/via/dl_ok; 失败返回 1, 调用方继续试下一个。tag 只用来给
+  # 临时文件起名 (dl_${i}_<tag> / parsed_${i}_<tag>), 与 via 名一致。
+  try_alt() {
+    _alt_url=$1; _alt_tag=$2; _alt_via=$3
+    [ -n "$_alt_url" ] || return 1
+    fetch_url "$_alt_url" "$tmpdir/dl_${i}_${_alt_tag}" || return 1
+    parse_rules_file "$tmpdir/dl_${i}_${_alt_tag}" "$tmpdir/parsed_${i}_${_alt_tag}" "$tmpdir/parsed_${i}_${_alt_tag}.wild"
+    [ "$PARSE_GO" = "1" ] || go_all=0
+    _alt_n=$PARSE_N; _alt_nw=$PARSE_NW
+    [ "$_alt_n" -gt 0 ] || return 1
+    cp "$tmpdir/parsed_${i}_${_alt_tag}" "$tmpdir/parsed_$i"
+    cp "$tmpdir/parsed_${i}_${_alt_tag}.wild" "$tmpdir/parsed_$i.wild"
+    n=$_alt_n; nw=$_alt_nw; via=$_alt_via; dl_ok=1
+    return 0
+  }
   while IFS= read -r line || [ -n "$line" ]; do
     line=$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/\r$//')
     case "$line" in ''|'#'*) continue ;; esac
     kind=${line%% *}
     url=${line#* }
     i=$((i + 1))
-    case "$kind" in block|allow) ;; *) echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"; echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"; echo "src_${i}_status=fail" >> "$tmpdir/src_status.txt"; echo "src_${i}_count=0" >> "$tmpdir/src_status.txt"; echo "src_${i}_error=bad kind (want block|allow)" >> "$tmpdir/src_status.txt"; echo "src_${i}_via=primary" >> "$tmpdir/src_status.txt"; echo "src_${i}_fallback_url=" >> "$tmpdir/src_status.txt"; fail_n=$((fail_n + 1)); continue ;; esac
-    case "$url" in 'https://'*) ;; *) echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"; echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"; echo "src_${i}_status=fail" >> "$tmpdir/src_status.txt"; echo "src_${i}_count=0" >> "$tmpdir/src_status.txt"; echo "src_${i}_error=only https allowed" >> "$tmpdir/src_status.txt"; echo "src_${i}_via=primary" >> "$tmpdir/src_status.txt"; echo "src_${i}_fallback_url=" >> "$tmpdir/src_status.txt"; fail_n=$((fail_n + 1)); continue ;; esac
-    case "$url" in *' '*) echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"; echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"; echo "src_${i}_status=fail" >> "$tmpdir/src_status.txt"; echo "src_${i}_count=0" >> "$tmpdir/src_status.txt"; echo "src_${i}_error=bad url" >> "$tmpdir/src_status.txt"; echo "src_${i}_via=primary" >> "$tmpdir/src_status.txt"; echo "src_${i}_fallback_url=" >> "$tmpdir/src_status.txt"; fail_n=$((fail_n + 1)); continue ;; esac
+    case "$kind" in block|allow) ;; *) echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"; echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"; echo "src_${i}_status=fail" >> "$tmpdir/src_status.txt"; echo "src_${i}_count=0" >> "$tmpdir/src_status.txt"; echo "src_${i}_error=bad kind (want block|allow)" >> "$tmpdir/src_status.txt"; echo "src_${i}_via=primary" >> "$tmpdir/src_status.txt"; echo "src_${i}_fallback_url=" >> "$tmpdir/src_status.txt"; echo "src_${i}_relay_url=" >> "$tmpdir/src_status.txt"; fail_n=$((fail_n + 1)); continue ;; esac
+    case "$url" in 'https://'*) ;; *) echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"; echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"; echo "src_${i}_status=fail" >> "$tmpdir/src_status.txt"; echo "src_${i}_count=0" >> "$tmpdir/src_status.txt"; echo "src_${i}_error=only https allowed" >> "$tmpdir/src_status.txt"; echo "src_${i}_via=primary" >> "$tmpdir/src_status.txt"; echo "src_${i}_fallback_url=" >> "$tmpdir/src_status.txt"; echo "src_${i}_relay_url=" >> "$tmpdir/src_status.txt"; fail_n=$((fail_n + 1)); continue ;; esac
+    case "$url" in *' '*) echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"; echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"; echo "src_${i}_status=fail" >> "$tmpdir/src_status.txt"; echo "src_${i}_count=0" >> "$tmpdir/src_status.txt"; echo "src_${i}_error=bad url" >> "$tmpdir/src_status.txt"; echo "src_${i}_via=primary" >> "$tmpdir/src_status.txt"; echo "src_${i}_fallback_url=" >> "$tmpdir/src_status.txt"; echo "src_${i}_relay_url=" >> "$tmpdir/src_status.txt"; fail_n=$((fail_n + 1)); continue ;; esac
     # 主路先拉 (已在循环前并行预取, 这里只看文件在不在): 下载到且
-    # 解析出 >0 条才算主路拿到, 否则有备路就再试一次。
+    # 解析出 >0 条才算主路拿到, 否则按顺序试备选: 国内镜像
+    # (quantil/fastly, jsDelivr 自家出口, 国内节点快) → 中转
+    # (Cloudflare 边缘拉取, 不受手机直连 raw 常被拦的影响) →
+    # 备路 raw 最后。一条通了就停。
     via=primary
     fb_url=$(fallback_url "$url")
+    relay_url=$(relay_url "$url")
+    quantil_url=$(cdn_url quantil.jsdelivr.net "$url")
+    fastly_url=$(cdn_url fastly.jsdelivr.net "$url")
     dl_ok=0
     n=0
     nw=0
@@ -622,35 +686,27 @@ update-rules)
       nw=$PARSE_NW
       [ "$n" -gt 0 ] && dl_ok=1
     fi
-    if [ "$dl_ok" -eq 0 ] && [ -n "$fb_url" ]; then
-      if fetch_url "$fb_url" "$tmpdir/dl_${i}_fb"; then
-        parse_rules_file "$tmpdir/dl_${i}_fb" "$tmpdir/parsed_${i}_fb" "$tmpdir/parsed_${i}_fb.wild"
-        [ "$PARSE_GO" = "1" ] || go_all=0
-        nfb=$PARSE_N
-        nfbw=$PARSE_NW
-        if [ "$nfb" -gt 0 ]; then
-          cp "$tmpdir/parsed_${i}_fb" "$tmpdir/parsed_$i"
-          cp "$tmpdir/parsed_${i}_fb.wild" "$tmpdir/parsed_$i.wild"
-          n=$nfb
-          nw=$nfbw
-          via=fallback
-          dl_ok=1
-        fi
-      fi
-    fi
+    if [ "$dl_ok" -eq 0 ]; then try_alt "$quantil_url" quantil quantil; fi
+    if [ "$dl_ok" -eq 0 ]; then try_alt "$fastly_url" fastly fastly; fi
+    if [ "$dl_ok" -eq 0 ]; then try_alt "$relay_url" relay relay; fi
+    if [ "$dl_ok" -eq 0 ]; then try_alt "$fb_url" fb fallback; fi
     if [ "$dl_ok" -eq 0 ]; then
       echo "src_${i}_kind=$kind" >> "$tmpdir/src_status.txt"
       echo "src_${i}_url=$url" >> "$tmpdir/src_status.txt"
       echo "src_${i}_status=fail" >> "$tmpdir/src_status.txt"
       echo "src_${i}_count=0" >> "$tmpdir/src_status.txt"
       echo "src_${i}_wild=0" >> "$tmpdir/src_status.txt"
-      if [ -n "$fb_url" ]; then
+      if [ -n "$relay_url" ]; then
+        echo "src_${i}_error=download failed (primary+mirror+relay+fallback)" >> "$tmpdir/src_status.txt"
+      elif [ -n "$fb_url" ]; then
         echo "src_${i}_error=download failed (primary+fallback)" >> "$tmpdir/src_status.txt"
       else
         echo "src_${i}_error=download failed" >> "$tmpdir/src_status.txt"
       fi
       echo "src_${i}_via=primary" >> "$tmpdir/src_status.txt"
       echo "src_${i}_fallback_url=$fb_url" >> "$tmpdir/src_status.txt"
+      echo "src_${i}_relay_url=$relay_url" >> "$tmpdir/src_status.txt"
+      echo "src_${i}_mirror_urls=$quantil_url $fastly_url" >> "$tmpdir/src_status.txt"
       fail_n=$((fail_n + 1))
       continue
     fi
@@ -674,6 +730,8 @@ update-rules)
     echo "src_${i}_error=" >> "$tmpdir/src_status.txt"
     echo "src_${i}_via=$via" >> "$tmpdir/src_status.txt"
     echo "src_${i}_fallback_url=$fb_url" >> "$tmpdir/src_status.txt"
+    echo "src_${i}_relay_url=$relay_url" >> "$tmpdir/src_status.txt"
+    echo "src_${i}_mirror_urls=$quantil_url $fastly_url" >> "$tmpdir/src_status.txt"
     ok_n=$((ok_n + 1))
   done < "$src"
   if [ "$go_all" = "1" ]; then
@@ -724,6 +782,7 @@ update-rules)
       echo "sources_total=$i"
       echo "sources_ok=$ok_n"
       echo "sources_fail=$fail_n"
+      echo "proxy=$PROXY_STATE"
       cat "$tmpdir/src_status.txt" 2>/dev/null
     } > "$CLOUD_STATUS.tmp" && mv "$CLOUD_STATUS.tmp" "$CLOUD_STATUS"
   }
@@ -737,7 +796,7 @@ update-rules)
   fi
   if [ -n "$fail_reason" ]; then
     write_status fail "$fail_reason"
-    echo "$now cloud update failed: $fail_reason (old lists kept)" >> "$DATA/daemon.log" 2>/dev/null
+    echo "$now cloud update failed: $fail_reason (old lists kept) route=$PROXY_STATE" >> "$DATA/daemon.log" 2>/dev/null
     rm -rf "$tmpdir"
     rm -rf "$lockdir" 2>/dev/null
     echo "error: $fail_reason"
@@ -751,13 +810,13 @@ update-rules)
   {
     echo "# 云端规则（update-rules 生成，勿手动改）"
     echo "# 更新时间：$now"
-    echo "# 来源：rule_sources.txt（自建 ad-dns-rules，走 jsDelivr、备路 raw）"
+    echo "# 来源：rule_sources.txt（自建 ad-dns-rules，走 jsDelivr、国内镜像、中转、备路 raw）"
     cat "$tmpdir/block_merged.txt"
   } > "$DATA/blocklist.txt.tmp" && mv "$DATA/blocklist.txt.tmp" "$DATA/blocklist.txt"
   {
     echo "# 云端规则（update-rules 生成，勿手动改）"
     echo "# 更新时间：$now"
-    echo "# 来源：rule_sources.txt（自建 ad-dns-rules 白名单，走 jsDelivr、备路 raw）"
+    echo "# 来源：rule_sources.txt（自建 ad-dns-rules 白名单，走 jsDelivr、国内镜像、中转、备路 raw）"
     cat "$tmpdir/allow_merged.txt"
   } > "$DATA/whitelist.txt.tmp" && mv "$DATA/whitelist.txt.tmp" "$DATA/whitelist.txt"
   {
@@ -771,7 +830,7 @@ update-rules)
     cat "$tmpdir/allow_wild_merged.txt"
   } > "$DATA/allow_wildcard.txt.tmp" && mv "$DATA/allow_wildcard.txt.tmp" "$DATA/allow_wildcard.txt"
   write_status ok ""
-  echo "$now cloud update ok: block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n sources_ok=$ok_n sources_fail=$fail_n parse=[$parse_summary]" >> "$DATA/daemon.log" 2>/dev/null
+  echo "$now cloud update ok: block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n sources_ok=$ok_n sources_fail=$fail_n parse=[$parse_summary] route=$PROXY_STATE" >> "$DATA/daemon.log" 2>/dev/null
   rm -rf "$tmpdir"
   rm -rf "$lockdir" 2>/dev/null
   echo "ok block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n"
