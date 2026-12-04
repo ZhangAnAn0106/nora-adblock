@@ -468,7 +468,9 @@
     if (hostForm !== null) return Promise.resolve(true);
     if (!hasBridge()) return Promise.resolve(false);
     return new Promise(function(resolve){
-      var cmd = "sh '" + modDir + "/adblock.sh' status";
+      // 探测只测 exec 形态，不取数据：用 echo ok，不跑 status。
+      // status 要数 12 万行规则文件，一次几百毫秒，白白拖慢首屏。
+      var cmd = "echo ok";
       var done = false;
       var t2 = null, tEnd = null;
       var cb3 = "__adblock_probe3_" + Date.now() + "_" + Math.floor(Math.random()*1000000);
@@ -973,7 +975,11 @@
       window.addEventListener("orientationchange", onResize);
     }
   }
-  lgInit();
+  // 首屏先画出来，液态玻璃位移图延后建：lgBuildMap 是逐像素 SDF，
+  // 同步跑会堵住首次渲染几百毫秒；延后建不改变外观，只是不挡首屏。
+  // applyTheme 里调 lgInit 时若还没建也会补建一次（只建一次）。
+  if (window.requestAnimationFrame) requestAnimationFrame(function(){ setTimeout(lgInit, 30); });
+  else setTimeout(lgInit, 30);
 
   // ---------- 分页（悬浮玻璃底栏页签） ----------
   // 切页只切显示：不刷新、不重拉第一页数据，开关与列表状态保持。

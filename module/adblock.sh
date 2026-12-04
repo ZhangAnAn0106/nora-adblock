@@ -198,16 +198,20 @@ status)
   echo "logging=${lv:-1}"
   echo "daemon_log_bytes=$(file_bytes "$DATA/daemon.log")"
   echo "blocked_log_bytes=$(file_bytes "$DATA/blocked.log")"
-  echo "rules=$(count_domains "$DATA/blocklist.txt")"
-  echo "whitelist=$(count_domains "$DATA/whitelist.txt")"
+  # 规则条数每文件只数一次再复用：原来 blocklist/whitelist 各数了 3 遍，
+  # 12 万行文件每遍 grep 一次，是 status 慢的主要原因之一。
+  _bl=$(count_domains "$DATA/blocklist.txt")
+  _wl=$(count_domains "$DATA/whitelist.txt")
+  echo "rules=$_bl"
+  echo "whitelist=$_wl"
   echo "user_rules=$(count_domains "$DATA/user_blocklist.txt")"
   echo "user_whitelist=$(count_domains "$DATA/user_whitelist.txt")"
   echo "safety_whitelist=$(count_domains "$DATA/safety_whitelist.txt")"
   # v1.0.6 云端规则: blocklist/whitelist 本身就是云端下载的名单,
   # cloud_* 直接读它们的实际条数; cloud_updated 读上次更新时间。
-  echo "cloud_rules=$(count_domains "$DATA/blocklist.txt")"
-  echo "cloud_whitelist=$(count_domains "$DATA/whitelist.txt")"
-  echo "cloud_total=$(( $(count_domains "$DATA/blocklist.txt") + $(count_domains "$DATA/whitelist.txt") ))"
+  echo "cloud_rules=$_bl"
+  echo "cloud_whitelist=$_wl"
+  echo "cloud_total=$(( _bl + _wl ))"
   echo "cloud_block_wild=$(count_domains "$DATA/block_wildcard.txt")"
   echo "cloud_allow_wild=$(count_domains "$DATA/allow_wildcard.txt")"
   ce=$(cfg_get CLOUD_RULES)
