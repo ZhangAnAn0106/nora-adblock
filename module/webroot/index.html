@@ -774,7 +774,7 @@
         if (!kind) break;
         var st = s["src_" + n + "_status"] || "?";
         var via = s["src_" + n + "_via"] || "";
-        var viaTxt = via === "fallback" ? "（备路）" : via === "relay" ? "（中转）" : (via === "quantil" || via === "fastly") ? "（国内镜像）" : "";
+        var viaTxt = via === "primary" ? "（主路）" : via === "fallback" ? "（备路）" : via === "relay" ? "（中转）" : (via === "quantil" || via === "fastly") ? "（国内镜像）" : "";
         // 数量 pill 只放条数: 通配符总数已在上方摘要里 (127/8), 每行
         // 再写一遍会把 pill 撑宽、挤得文件名断成两行。
         var fullUrl = s["src_" + n + "_url"] || "";
