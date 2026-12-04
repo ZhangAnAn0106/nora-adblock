@@ -104,6 +104,55 @@ if [ "$BP_STATE" = "present" ]; then BP_EXEMPT=on; else BP_EXEMPT=off; fi
 } > "$DATA/boxproxy.state"
 chmod 644 "$DATA/boxproxy.state" 2>/dev/null
 
+
+# v1.2.3: 安装时检测 root 方案: KernelSU / APatch / Magisk。
+# Magisk 本身没有面板入口, 面板要靠 KSU WebUI 才能打开, 因此 Magisk 下
+# 自动安装随包附带的 KSU WebUI (io.github.a13e300.ksuwebui, 5ec1cff v1.0)。
+# 检测结果写 $DATA/root_manager, 供以后参考 (不是用户配置)。
+ROOT_MGR=unknown
+if [ "$KSU" = "true" ]; then
+  ROOT_MGR=kernelsu
+elif [ "$APATCH" = "true" ]; then
+  ROOT_MGR=apatch
+elif [ -n "$MAGISK_VER_CODE" ] || [ -n "$MAGISK_VER" ]; then
+  ROOT_MGR=magisk
+elif [ -d /data/adb/ksu ]; then
+  ROOT_MGR=kernelsu
+elif [ -d /data/adb/apatch ]; then
+  ROOT_MGR=apatch
+elif command -v magisk >/dev/null 2>&1; then
+  ROOT_MGR=magisk
+fi
+echo "manager=$ROOT_MGR" > "$DATA/root_manager"
+chmod 644 "$DATA/root_manager" 2>/dev/null
+
+WEBUI_PKG=io.github.a13e300.ksuwebui
+WEBUI_OK=0
+if [ "$ROOT_MGR" = "magisk" ]; then
+  if pm list packages 2>/dev/null | grep -q "$WEBUI_PKG"; then
+    WEBUI_OK=1
+  elif [ -f "$MODPATH/webui.apk" ]; then
+    ui_print "- Magisk 没有自带面板入口，正在安装 KSU WebUI…"
+    APK_TMP="${TMPDIR:-/data/local/tmp}/webui.apk"
+    cp "$MODPATH/webui.apk" "$APK_TMP" 2>/dev/null
+    pm install "$APK_TMP" >/dev/null 2>&1
+    rm -f "$APK_TMP"
+    if pm list packages 2>/dev/null | grep -q "$WEBUI_PKG"; then
+      WEBUI_OK=1
+    fi
+  fi
+  if [ "$WEBUI_OK" = "1" ]; then
+    ui_print "- 面板可用：打开 KSU WebUI，点本模块即可打开面板；或在 Magisk 里点模块的 Action 按钮"
+  else
+    ui_print "- KSU WebUI 未装上：面板打不开，模块本身不受影响"
+    ui_print "  请手动安装 KSU WebUI 再打开面板：https://github.com/5ec1cff/KsuWebUIStandalone/releases"
+  fi
+elif [ "$ROOT_MGR" = "kernelsu" ] || [ "$ROOT_MGR" = "apatch" ]; then
+  ui_print "- 检测到 $ROOT_MGR：面板在管理器模块页直接打开"
+else
+  ui_print "- 未识别 root 方案：面板请在 KernelSU / APatch 管理器里打开，Magisk 需另装 KSU WebUI"
+fi
+
 chmod 755 "$MODPATH/nora-adblockd" "$MODPATH/adblock.sh" "$MODPATH/service.sh" "$MODPATH/uninstall.sh" 2>/dev/null
 chmod 644 "$DATA/config" "$DATA/blocklist.txt" "$DATA/whitelist.txt" "$DATA/block_wildcard.txt" "$DATA/allow_wildcard.txt" "$DATA/safety_whitelist.txt" "$DATA/rule_sources.txt" "$DATA/user_blocklist.txt" "$DATA/user_whitelist.txt" 2>/dev/null
 
