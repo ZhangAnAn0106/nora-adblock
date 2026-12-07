@@ -8,6 +8,36 @@
 
 ## 版本记录
 
+- **1.3.2**：修 1.3.1 的 REJECT 未生效：QUIC 与 DoH IP 兜底的 REJECT 从 mangle
+  表搬到新建的 filter 表链 `NORA_ADBLOCK_REJ`（内核 xt_REJECT 只注册 filter
+  表，mangle 里装不上）；`verifyRules` 同时校验两条链，装不上写 `rules.env`，
+  面板显示“规则未生效”。DoT 命中删伪造 RST、直接丢弃；`QUIC_MODE=2` 脚本
+  拒绝写入、面板置灰，状态新增 `quic_mode_effective`；配置补 6 个新键；`doh-check`
+  校验 CIDR（v4 ≥ /24、v6 ≥ /64）；队列丢包取 `$6+$7`；工具页新增命中排行、
+  DoH 观察榜、端点表编辑、自检、诊断导出。注意：若内核缺 connmark 支持
+  （NFQA_CT），filter 链里 SNI 放行的豁免不生效，白名单域名可能被 DoH CIDR
+  再拒一次，届时把 `DOH_FILTER` 降级为只按域名拦（1.3.3 再做自动降级）。
+- **1.3.1**：DoT 853 改成 `DOT_FILTER` 门控（默认关，命中回 RST 而不是 DROP，开启前
+  面板自检系统私人 DNS 防断网）；DoH 两张表（`doh_hosts.txt` 域名 + `doh_nets.txt`
+  IP 兜底，默认关，`DOH_WATCH` 默认开只记录不拦）；QUIC 从 DROP 改成 REJECT
+  （`QUIC_MODE` 三态：0 不管、1 拒绝、2 解析 Initial 需 1.4.0），加包名豁免
+  `QUIC_EXEMPT_PACKAGES`；SNI 重组改成 seq 感知（重传不再拼错，缺口直接放行）。
+- **1.3.0**：缺陷修复（20 项）。致命两项：pid 文件改写 pid + starttime 两字段，
+  停守护前先校验 cmdline 确属本模块，不再误杀无关进程；用户名单校验按目标文件
+  区分语义（拦截名单拒绝 `@@||` 例外行），优先级改成我的放行 > 安全白名单 >
+  我的拦截 > 云端放行 > 云端拦截；安全白名单收窄到 15 个具体主机，不再整域放行。
+  SNI 端口单源（443/8443/80/2053/2083/2087/2096/853），去掉 connbytes 1:8，
+  ClientHello 分片重组后再判；DoT 853 进 SNI 队列，TCP 53 被拦回 RST（不再等 5 秒）；
+  判决失败记数并在面板提示；状态计数走 counts.env 缓存；开机 post-fs-data 尽早装链
+  + 链自愈；升级停旧守护；卸载备份用户名单；队列 4096 槽 + 丢包计数。面板：名单
+  分块保存（大名单不再 E2BIG 失败）、放行按钮域名校验、busy 状态、计数行、版本提示。
+- **1.2.13**：脚本先行版（二进制仍是 1.2.12 的）。pid 判活加 cmdline 校验；名单保存
+  分块上传；云端下载限 8MB、写盘逐项校验 + 写后回读；配置锁失败报错、ENABLED
+  失败回滚；每小时检查撞上更新中时只记 busy 不覆盖上轮结果；卸载循环删跳转 8 次
+  并备份名单；`pm list packages` 改精确匹配。
+- **1.2.12**：BoxProxy 豁免改成只认“在跑”：模块版读 `/data/adb/box/run/box.pid`
+  再验进程，软件版扫 /proc 找 `com.boxproxy.box/files/box/` 核心进程；只装着、
+  没开的不再豁免。升级后首次开机会重写 `boxproxy.state`。
 - **1.1.0**：自 1.0.5 后的公开版，汇总 1.0.6–1.0.16 的全部改动。规则
   全部走云端（只拉自建 ad-dns-rules，anti-AD 已并入自建库，拦截约
   12 万条），支持通配符拦截；云端更新改走守护进程的 Go 解析器（12 万
@@ -162,30 +192,38 @@
 
 ## 原理
 
-守护进程 `nora-adblockd`（Go 纯静态编译，无 cgo）通过 NFQUEUE 收包，两层按域名过滤：
+守护进程 `nora-adblockd`（Go 纯静态编译，无 cgo）通过 NFQUEUE 收包，按域名分三层判定：
 
 1. **DNS 拦截**：mangle OUTPUT 自建链 `NORA_ADBLOCK` 把 53 端口（UDP/TCP）的查询送队列 0，
    解析查询域名，命中名单直接 DROP，未命中放行。
-2. **SNI 拦截**：TCP 443/8443/80 只收连接前 8 个包（connbytes），解析 TLS ClientHello 的
-   SNI / HTTP Host 头，命中 DROP；解析不出（分片、非 TLS、ECH 等）一律放行，绝不因不确定误拦。
-   已判定的流在内存表里记 120 秒，后续包按结论直行。
+2. **SNI / Host 拦截**：同一条 mangle 链把 443 / 8443 / 80 / 2053 / 2083 / 2087 / 2096
+   的包送队列 1，解析 TLS ClientHello 的 SNI 或 HTTP Host 头，命中 DROP；ClientHello 被分片时
+   按 TCP 序号重组再判（1.3.0 起不再有 connbytes“前 8 个包”上限；缺口、乱序、超长直接放行）。
+   解析不出（非 TLS、ECH 等）一律放行，绝不因不确定误拦。已判定的流记 120 秒，后续包按结论直行。
+3. **QUIC 与 DoH IP 兜底**：filter 表自建链 `NORA_ADBLOCK_REJ` 对 UDP/443（`QUIC_MODE=1`）
+   和 `doh_nets.txt` 里的 TCP/443 CIDR 做 REJECT，内核回 ICMP 端口不可达，App 立即回落 TCP。
+   853（DoT）在 `DOT_FILTER=1` 时同样进队列 1，按 `doh_hosts.txt` 判定，命中丢弃；
+   它由自己的开关控制，与 `SNI_FILTER` 无关。
 
 全部队列带 `--queue-bypass`：守护进程万一挂了，流量自动直通，**不断网**。
-iptables 只动自建链 `NORA_ADBLOCK`，启停都负责清干净，不碰别人的链。
+iptables 只动两条自建链 `NORA_ADBLOCK`（mangle）与 `NORA_ADBLOCK_REJ`（filter），
+启停都负责清干净，不碰别人的链。
 
 ## 与 BoxProxy 共存
 
 本模块可与 BoxProxy（包名 `com.boxproxy.box`）同时使用，互不干扰：
 
-- 本模块只处理自建链 `NORA_ADBLOCK`，不碰其它软件的规则；
-- 检测到 BoxProxy 已安装时，自动豁免其流量：代理核心（以 root 身份运行）的出站
+- 本模块只处理 `NORA_ADBLOCK`（mangle）与 `NORA_ADBLOCK_REJ`（filter），不碰其它软件的规则；
+- 检测到 BoxProxy 核心在跑时，自动豁免其流量：代理核心（以 root 身份运行）的出站
   连接与 DNS、带代理标记的数据包、以及 BoxProxy 应用自身的流量都不进过滤队列，
-  代理分流不受影响；
+  代理分流不受影响。1.2.12 起只认“在跑”：模块版读 `/data/adb/box/run/box.pid`
+  再验进程，软件版扫 /proc 找核心进程；只装着、没开的不再豁免；
 - **豁免按需启用（v1.0.3 起）**：安装时检测一次，守护进程启动与运行中持续复查；
   没装 BoxProxy 的设备上不下发任何代理豁免。回环与 uid 0 是通用安全豁免
   （防系统与 root 流量被误伤），始终保留；
 - 普通 App 的流量先过本模块过滤、再进 BoxProxy 分流。豁免参数可在
   `/data/adb/nora_adblock/config` 里调整（`PROXY_UIDS` / `PROXY_PACKAGES` / `PROXY_MARKS`）。
+  注意：`PROXY_UIDS` 只作默认值，实际豁免的 uid 以 `PROXY_PACKAGES` 解析结果为准。
 
 ## 名单与优先级
 
@@ -193,12 +231,15 @@ iptables 只动自建链 `NORA_ADBLOCK`，启停都负责清干净，不碰别�
 
 1. `user_whitelist.txt`（我的放行，WebUI 可编辑）
 2. `safety_whitelist.txt`（本地安全白名单保险丝：微信/QQ 通信与支付、支付宝、
-   一加/OPPO 系统服务、系统更新与时间同步、和平精英登录与对局关键域，约 18 个；
+   一加/OPPO 系统服务、系统更新与时间同步、和平精英登录与对局关键域，15 个具体主机；
    不从云端拉取，断网也不误杀；这不是规则集，只是保险丝）
-3. `whitelist.txt`（云端放行：自建 ad-dns-rules 白名单，由 update-rules 写入）
-4. `user_blocklist.txt`（我的拦截，WebUI 可编辑）
-5. `blocklist.txt`（云端拦截：只用自建 ad-dns-rules 黑名单，去重后约 1.3 万条，
+3. `user_blocklist.txt`（我的拦截，WebUI 可编辑；1.3.0 起高于云端放行——
+   云端误放行的广告域，用户自己还能拦回来）
+4. `whitelist.txt`（云端放行精确规则：自建 ad-dns-rules 白名单，由 update-rules 写入）
+5. `allow_wildcard.txt`（云端放行通配符）
+6. `blocklist.txt`（云端拦截精确规则：只用自建 ad-dns-rules 黑名单，去重后约 12.6 万条，
    由 update-rules 写入）
+7. `block_wildcard.txt`（云端拦截通配符）
 
 - 云端来源（`rule_sources.txt`，默认 2 个，只认 https）：自建规则
   `https://cdn.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-rules@main/blacklist.txt`
@@ -245,9 +286,18 @@ iptables 只动自建链 `NORA_ADBLOCK`，启停都负责清干净，不碰别�
 
 ## v1 边界
 
-- **QUIC（UDP 443）**：1.0.5 起默认丢弃 UDP 443 迫使 App 回落 TCP 再按域名拦
-  （`QUIC_FILTER=0` 可关）；不做 QUIC 载荷解密解析。个别只走 QUIC、无 TCP 回落的
-  服务可能受影响，关掉 QUIC 拦截即可恢复。
+- **QUIC（UDP 443）**：1.3.2 起默认拒绝（REJECT 在 filter 表链
+  `NORA_ADBLOCK_REJ`，内核回 ICMP 端口不可达，App 立刻回落 TCP 再按域名
+  拦，不再等握手超时；1.3.1 的 REJECT 写在 mangle 表、内核拒装，等于没开）；`QUIC_MODE=0` 可关，`=2` 是解析
+  Initial 只拦被拦域（需 1.4.0，1.3.1 会钳制回 1）。个别只走 QUIC、无 TCP
+  回落的服务可能受影响：关掉 QUIC 拦截，或把包名写进 `QUIC_EXEMPT_PACKAGES`
+  豁免。旧 `QUIC_FILTER=0` 仍可用（无 QUIC_MODE 时映射到模式 0）。
+- **DoT（853）/ DoH**：默认都关。DoT 拦截只拦已知的解析器域名，开启前面板会
+  自检系统私人 DNS，命中就拒绝开启（私人 DNS 是 fail-closed，拦了就是断网）。
+  DoT 命中直接丢弃连接（不伪造 RST，等客户端超时）。
+  DoH 拦截拦 `doh_hosts.txt` 里的端点域名与 `doh_nets.txt` 里的 IP；某 App
+  开了 DoH 拦截后无法联网，先关 DoH 拦截再查。`doh_nets.txt` 只收 v4 /24–/32、
+  v6 /64–/128，过宽的行会被守护忽略并在 `daemon.log` 里告警。
 - SNI 只看连接首包里的 ClientHello；用了 ECH 的连接看不到域名，只能靠 DNS 层拦。
 - 首次安装需联网拉一次规则才能生效；断网 / 更新失败时不拦截也不误杀（空名单 +
   queue-bypass + 安全白名单保险丝），不会断网。
@@ -271,7 +321,7 @@ iptables 只动自建链 `NORA_ADBLOCK`，启停都负责清干净，不碰别�
 - 作者：**桉桉**。本仓库（github.com/ZhangAnAn0106/nora-adblock）为唯一首发渠道，提交记录即原创凭证。
 - 本模块代码可自由使用、修改与分享，但须保留作者署名；禁止换名盗发，禁止商业转售。
 - 云端拦截名单只用作者自建 ad-dns-rules；仓库内不再存放快照，规则由 update-rules 从云端拉取。
-- 可直接刷入的安装包见本仓库 Releases 页（「广告拦截-x.y.z.zip」）；仓库内不含编译好的守护进程二进制，
+- 可直接刷入的安装包见本仓库 Releases 页（`nora-adblock-x.y.z.zip`）；仓库内不含编译好的守护进程二进制，
   自行编译：`cd daemon && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o ../module/nora-adblockd .`，
   然后把 module/ 目录按模块结构打包为 zip 即可刷入。
 

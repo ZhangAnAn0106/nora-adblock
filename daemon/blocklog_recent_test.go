@@ -15,9 +15,9 @@ func TestStatsRoundTripWithTimestamps(t *testing.T) {
 	base := time.Now().Unix()
 
 	b := newBlockLog(dir)
-	b.record("ads.example.com")
-	b.record("ads.example.com")
-	b.record("tracker.example.net")
+	b.record("ads.example.com", 0)
+	b.record("ads.example.com", 0)
+	b.record("tracker.example.net", 0)
 	// pin deterministic last-seen times (record() stamps "now" for both)
 	b.lastSeen["ads.example.com"] = base - 600
 	b.lastSeen["tracker.example.net"] = base - 60
@@ -49,7 +49,7 @@ func TestStatsRoundTripWithTimestamps(t *testing.T) {
 func TestStatsWriteThroughOnFirstRecord(t *testing.T) {
 	dir := t.TempDir()
 	b := newBlockLog(dir)
-	b.record("instant-ads.example.com")
+	b.record("instant-ads.example.com", 0)
 	raw, err := os.ReadFile(filepath.Join(dir, statsFileName))
 	if err != nil {
 		t.Fatalf("record must write blocked_stats immediately, file missing: %v", err)
@@ -96,10 +96,10 @@ func TestStatsFileSortedByRecent(t *testing.T) {
 
 	b := newBlockLog(dir)
 	for i := 0; i < 5; i++ {
-		b.record("frequent.example.com") // highest count, oldest hit
+		b.record("frequent.example.com", 0) // highest count, oldest hit
 	}
-	b.record("mid.example.com")
-	b.record("newest.example.com") // lowest count, most recent hit
+	b.record("mid.example.com", 0)
+	b.record("newest.example.com", 0) // lowest count, most recent hit
 	b.lastSeen["frequent.example.com"] = base - 3600
 	b.lastSeen["mid.example.com"] = base - 600
 	b.lastSeen["newest.example.com"] = base - 10

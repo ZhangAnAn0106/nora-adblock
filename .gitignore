@@ -1,3 +1,22 @@
-module/nora-adblockd
+# 构建产物（make 生成，不入库）—— 发布包请走 Releases，不要提交 zip
+module/bin/
+daemon/nora-adblock
+daemon/nora-adblockd
 *.zip
-module/webui.apk
+*.apk
+
+# 本地运行期文件（真机 /data/adb/nora_adblock 下才有）
+*.state
+*.env.local
+daemon.log
+blocked.log
+block_observe.tsv
+blocked_stats
+
+# 编辑器与系统
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/

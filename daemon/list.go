@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -300,13 +302,15 @@ func loadDomainFile(path string) (*DomainSet, error) {
 // ListManager owns the list files in the data dir and hot-reloads each
 // on mtime change. Decision priority (highest first):
 //
-//	user_whitelist.txt > safety_whitelist.txt (local fuse, ~20 key
-//	domains: payments / system services / Peace Elite login — never
+//	user_whitelist.txt > safety_whitelist.txt (local fuse, ~15 key
+//	hosts: payments / OTA / time sync / Peace Elite login — never
 //	downloaded, so a dead network can never false-block them) >
+//	user_blocklist.txt (an explicit user block beats a cloud allow:
+//	a cloud-allowlisted ad domain must still be blockable) >
 //	whitelist.txt (cloud allow rules) >
 //	allow_wildcard.txt (cloud allow wildcards, same level as the cloud
 //	allow rules) >
-//	user_blocklist.txt > blocklist.txt (cloud block rules) >
+//	blocklist.txt (cloud block rules) >
 //	block_wildcard.txt (cloud block wildcards, same level as the cloud
 //	block rules)
 //
@@ -317,6 +321,9 @@ func loadDomainFile(path string) (*DomainSet, error) {
 // v1.0.13: update-rules also writes block_wildcard.txt /
 // allow_wildcard.txt (the "*" rules from the same sources, glob
 // matched); before that, wildcard lines were silently dropped.
+// v1.3.0: user_blocklist.txt moved above the cloud whitelist (it used
+// to sit below it, so a cloud-allowlisted domain could never be
+// blocked by the user).
 type ListManager struct {
 	mu          sync.RWMutex
 	dir         string
@@ -325,9 +332,19 @@ type ListManager struct {
 	userBlock   *DomainSet
 	userWhite   *DomainSet
 	safetyWhite *DomainSet
+	dohHosts    *DomainSet // doh_hosts.txt: DoH/HTTPDNS/DoT endpoints (opt-in, DOH_FILTER)
 	blockWild   *WildcardSet
 	whiteWild   *WildcardSet
 	mods        map[string]time.Time
+	// tempAllow (1.3.4 N3): domain -> expiry unix, from temp_allow.tsv
+	// (written by adblock.sh temp-allow). A temporary user whitelist:
+	// it wins over the cloud blocklist, never over an explicit user
+	// block — the panel only offers it for domains the user just saw
+	// blocked, so the two cannot disagree in practice. Expiry is
+	// enforced at decision time as well as on reload, so a 10-minute
+	// allow stops within one tick of expiring even if the file is
+	// never touched again. Never persisted to user_whitelist.txt.
+	tempAllow    map[string]int64
 }
 
 func NewListManager(dir string) *ListManager {
@@ -338,15 +355,17 @@ func NewListManager(dir string) *ListManager {
 		userBlock:   NewDomainSet(),
 		userWhite:   NewDomainSet(),
 		safetyWhite: NewDomainSet(),
+		dohHosts:    NewDomainSet(),
 		blockWild:   NewWildcardSet(),
 		whiteWild:   NewWildcardSet(),
 		mods:        make(map[string]time.Time),
+		tempAllow:   make(map[string]int64),
 	}
 }
 
 func (lm *ListManager) path(name string) string { return filepath.Join(lm.dir, name) }
 
-var listFiles = []string{"blocklist.txt", "whitelist.txt", "user_blocklist.txt", "user_whitelist.txt", "safety_whitelist.txt"}
+var listFiles = []string{"blocklist.txt", "whitelist.txt", "user_blocklist.txt", "user_whitelist.txt", "safety_whitelist.txt", "doh_hosts.txt"}
 var wildFiles = []string{"block_wildcard.txt", "allow_wildcard.txt"}
 
 func (lm *ListManager) setFor(name string, ds *DomainSet) {
@@ -361,6 +380,8 @@ func (lm *ListManager) setFor(name string, ds *DomainSet) {
 		lm.userWhite = ds
 	case "safety_whitelist.txt":
 		lm.safetyWhite = ds
+	case "doh_hosts.txt":
+		lm.dohHosts = ds
 	}
 }
 
@@ -373,10 +394,75 @@ func (lm *ListManager) setWildFor(name string, ws *WildcardSet) {
 	}
 }
 
+// reloadTempAllow re-reads temp_allow.tsv on every call and sweeps
+// expired entries in the same pass (expiry is time-based, not mtime-based:
+// a 10-minute allow must stop applying even if nothing rewrites the
+// file). A deleted file clears the map.
+func (lm *ListManager) reloadTempAllow() {
+	p := lm.path("temp_allow.tsv")
+	_, err := os.Stat(p)
+	now := time.Now().Unix()
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	for d, exp := range lm.tempAllow {
+		if exp <= now {
+			delete(lm.tempAllow, d)
+		}
+	}
+	if err != nil {
+		lm.tempAllow = make(map[string]int64)
+		return
+	}
+	// 不要用 mtime 做唯一变更信号：tmpfs/ext4 粗粒度时间戳下，同一秒内
+	// 先写未来时间再改写为过期时间，mtime 相同，旧的早退会让过期条目
+	// 永远留着（TestTempAllowExpiry 实测失败）。这个文件很小（临时放行
+	// 条目通常个位数），每次 ReloadIfChanged 重读，开销可忽略且不会漏。
+	f, err := os.Open(p)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	next := make(map[string]int64)
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		fields := strings.Fields(strings.TrimSpace(sc.Text()))
+		if len(fields) != 2 {
+			continue
+		}
+		exp, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || exp <= now {
+			continue
+		}
+		if d := normalizeDomain(fields[0]); d != "" {
+			next[d] = exp
+		}
+	}
+	lm.tempAllow = next
+}
+
+// tempAllowedLocked reports whether name (or any parent domain) has a
+// live temp allow. Caller must hold lm.mu (read or write).
+func (lm *ListManager) tempAllowedLocked(name string) bool {
+	name = normalizeDomain(name)
+	now := time.Now().Unix()
+	for {
+		if exp, ok := lm.tempAllow[name]; ok && exp > now {
+			return true
+		}
+		i := strings.IndexByte(name, '.')
+		if i < 0 {
+			return false
+		}
+		name = name[i+1:]
+	}
+}
+
 // ReloadIfChanged re-reads any list whose file changed. A file that
 // disappeared after being loaded reloads as empty, without touching
 // the other lists.
 func (lm *ListManager) ReloadIfChanged() bool {
+	lm.reloadTempAllow()
 	changed := false
 	reload := func(name string, wild bool) {
 		p := lm.path(name)
@@ -429,15 +515,23 @@ func (lm *ListManager) ReloadIfChanged() bool {
 	return changed
 }
 
-// Blocked applies the priority ladder.
+// Blocked applies the priority ladder: temp allow (N3, time-boxed) >
+// user whitelist > safety whitelist > user blocklist > cloud whitelist
+// (exact, then wildcard) > cloud blocklist (exact, then wildcard).
 func (lm *ListManager) Blocked(name string) bool {
 	lm.mu.RLock()
 	defer lm.mu.RUnlock()
+	if lm.tempAllowedLocked(name) {
+		return false
+	}
 	if lm.userWhite.Match(name) {
 		return false
 	}
 	if lm.safetyWhite.Match(name) {
 		return false
+	}
+	if lm.userBlock.Match(name) {
+		return true
 	}
 	if lm.white.Match(name) {
 		return false
@@ -445,13 +539,51 @@ func (lm *ListManager) Blocked(name string) bool {
 	if lm.whiteWild.Match(name) {
 		return false
 	}
-	if lm.userBlock.Match(name) {
-		return true
-	}
 	if lm.block.Match(name) {
 		return true
 	}
 	return lm.blockWild.Match(name)
+}
+
+// BlockedDoH reports whether name is a DoH/HTTPDNS/DoT endpoint the user
+// asked to block (DOH_FILTER). The whitelists still win: a user or safety
+// whitelist entry must be able to rescue an endpoint, otherwise blocking
+// DoH could hard-break an app with no way back from the panel.
+func (lm *ListManager) BlockedDoH(name string) bool {
+	lm.mu.RLock()
+	defer lm.mu.RUnlock()
+	if lm.userWhite.Match(name) || lm.safetyWhite.Match(name) {
+		return false
+	}
+	return lm.dohHosts.Match(name)
+}
+
+// MatchDoH is BlockedDoH without the whitelist check: DOH_WATCH uses it
+// to report "this endpoint was seen", including ones the user whitelisted
+// (the diagnostics page should show reality, not the effective decision).
+func (lm *ListManager) MatchDoH(name string) bool {
+	lm.mu.RLock()
+	defer lm.mu.RUnlock()
+	return lm.dohHosts.Match(name)
+}
+
+// DohCounts returns the number of DoH endpoints loaded.
+func (lm *ListManager) DohCounts() int {
+	lm.mu.RLock()
+	defer lm.mu.RUnlock()
+	return lm.dohHosts.Len()
+}
+
+// writeCounts persists the list sizes for adblock.sh status, so the
+// panel no longer greps 120k lines 7 times per refresh (see §11).
+// Called after every hot-reload and once after the initial load in
+// run(); run() removes a stale file at startup.
+func (lm *ListManager) writeCounts(dir string) {
+	bc, wc, ub, uw, sc := lm.Counts()
+	wb, wa := lm.WildCounts()
+	body := fmt.Sprintf("block=%d\nallow=%d\nuser_block=%d\nuser_white=%d\nsafety=%d\nwild_block=%d\nwild_allow=%d\ndoh=%d\nupdated=%d\n",
+		bc, wc, ub, uw, sc, wb, wa, lm.DohCounts(), time.Now().Unix())
+	_ = os.WriteFile(filepath.Join(dir, "counts.env"), []byte(body), 0644)
 }
 
 // Counts returns (cloud block, cloud white, user block, user white,

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -55,8 +56,10 @@ func TestListPriorityAndReload(t *testing.T) {
 	dir := t.TempDir()
 	writeList(t, dir, "blocklist.txt", "# anti-AD snapshot\nqq.com\nads.example.com\n")
 	writeList(t, dir, "whitelist.txt", "tmgp.qq.com\nexample.com\n")
-	writeList(t, dir, "user_blocklist.txt", "example.com\nuserblocked.net\n")
+	writeList(t, dir, "user_blocklist.txt", "example.com\nuserblocked.net\nkeep.example.com\n")
 	writeList(t, dir, "user_whitelist.txt", "ads.example.com\n")
+	// safety whitelist beats the user blocklist (same host in both)
+	writeList(t, dir, "safety_whitelist.txt", "keep.example.com\n")
 
 	lm := NewListManager(dir)
 	if !lm.ReloadIfChanged() {
@@ -66,8 +69,13 @@ func TestListPriorityAndReload(t *testing.T) {
 		// user whitelist beats built-in blocklist
 		"ads.example.com": false,
 		"x.ads.example.com": false,
-		// built-in whitelist beats user blocklist (example.com is in both)
-		"www.example.com": false,
+		// v1.3.0: user blocklist beats cloud whitelist (example.com
+		// is in both) — the old assertion (false) flipped to true
+		"www.example.com": true,
+		"example.com":     true,
+		// safety whitelist still beats the user blocklist
+		"keep.example.com":     false,
+		"sub.keep.example.com": false,
 		// built-in whitelist protects game domains under a blocked parent
 		"tmgp.qq.com":     false,
 		"login.tmgp.qq.com": false,
@@ -97,5 +105,32 @@ func TestListPriorityAndReload(t *testing.T) {
 	// no change -> no reload
 	if lm.ReloadIfChanged() {
 		t.Error("unchanged files reported as changed")
+	}
+}
+
+func TestWriteCounts(t *testing.T) {
+	dir := t.TempDir()
+	writeList(t, dir, "blocklist.txt", "a.com\nb.com\n")
+	writeList(t, dir, "whitelist.txt", "c.com\n")
+	writeList(t, dir, "user_blocklist.txt", "d.com\n")
+	writeList(t, dir, "user_whitelist.txt", "e.com\n")
+	writeList(t, dir, "safety_whitelist.txt", "f.com\ng.com\n")
+	writeList(t, dir, "block_wildcard.txt", "*ads*\n")
+	writeList(t, dir, "allow_wildcard.txt", "*cdn*\n")
+	lm := NewListManager(dir)
+	lm.ReloadIfChanged()
+	lm.writeCounts(dir)
+	b, err := os.ReadFile(filepath.Join(dir, "counts.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	for _, want := range []string{
+		"block=2\n", "allow=1\n", "user_block=1\n", "user_white=1\n",
+		"safety=2\n", "wild_block=1\n", "wild_allow=1\n", "updated=",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("counts.env missing %q in %q", want, s)
+		}
 	}
 }

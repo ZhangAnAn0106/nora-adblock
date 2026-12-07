@@ -14,6 +14,7 @@ type pktInfo struct {
 	dst     net.IP
 	srcPort uint16
 	dstPort uint16
+	seq     uint32 // TCP sequence number of the first payload byte (0 for UDP)
 	payload []byte // L4 payload (after TCP/UDP header)
 	tcp     bool
 	udp     bool
@@ -117,6 +118,9 @@ func parseTransport(pi *pktInfo, t []byte) (pktInfo, bool) {
 		pi.tcp = true
 		pi.srcPort = binary.BigEndian.Uint16(t[0:2])
 		pi.dstPort = binary.BigEndian.Uint16(t[2:4])
+		// seq is the sequence number of the first byte in pi.payload;
+		// the probe buffer uses it to drop retransmitted bytes.
+		pi.seq = binary.BigEndian.Uint32(t[4:8])
 		doff := int(t[12]>>4) * 4
 		if doff < 20 || len(t) < doff {
 			return *pi, false

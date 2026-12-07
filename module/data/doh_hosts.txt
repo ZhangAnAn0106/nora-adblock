@@ -1,0 +1,19 @@
+# DoH / HTTPDNS / DoT 端点表（本地维护，不进云端：云端被投毒一次就能断网）
+# 一行一个域名，# 注释。发行前逐条 `dig +short <域名>` 确认仍在使用。
+# 命中后：DNS 层直接 NXDOMAIN/拒绝；SNI 层（443/853）按连接拒绝。
+# 2026-12-06：15 条逐条 dig 均可解析（沙盒解析器回合成地址，无一 NXDOMAIN）。
+doh.pub
+dns.alidns.com
+doh.alidns.com
+httpdns-api.aliyun.com
+httpdns.qq.com
+httpdns.meituan.com
+dns.google
+dns.google.com
+cloudflare-dns.com
+mozilla.cloudflare-dns.com
+doh.opendns.com
+dns.adguard-dns.com
+dns.quad9.net
+doh.360.cn
+dot.pub

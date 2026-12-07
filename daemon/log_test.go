@@ -67,9 +67,9 @@ func TestCountsPersistAcrossRestart(t *testing.T) {
 	setLogging(t, true)
 
 	b := newBlockLog(dir)
-	b.record("ads.example.com")
-	b.record("ads.example.com")
-	b.record("tracker.example.net")
+	b.record("ads.example.com", 0)
+	b.record("ads.example.com", 0)
+	b.record("tracker.example.net", 0)
 	b.flush(100, 5)
 
 	if _, err := os.Stat(filepath.Join(dir, statsFileName)); err != nil {
@@ -95,8 +95,8 @@ func TestCountsContinueWithLoggingOff(t *testing.T) {
 	setLogging(t, false)
 
 	b := newBlockLog(dir)
-	b.record("ads.example.com")
-	b.record("ads.example.com")
+	b.record("ads.example.com", 0)
+	b.record("ads.example.com", 0)
 	b.flush(100, 5)
 
 	// counts file is the panel's data source: written regardless of LOGGING
@@ -133,10 +133,10 @@ func TestDomainCapEvictsLeastHit(t *testing.T) {
 	dir := t.TempDir()
 	b := newBlockLog(dir)
 	for i := 0; i < 5; i++ {
-		b.record("keep.example.com")
+		b.record("keep.example.com", 0)
 	}
 	for i := 0; i < 600; i++ {
-		b.record(fmt.Sprintf("d%d.example.com", i))
+		b.record(fmt.Sprintf("d%d.example.com", i), 0)
 	}
 	_, _, unique := b.snapshot()
 	if unique > maxCountDomains {

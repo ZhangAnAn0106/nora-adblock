@@ -8,16 +8,18 @@ if [ "$KSU" = "true" ] || [ -d /data/adb/ksu ] || [ "$APATCH" = "true" ] || [ -d
   exit 0
 fi
 
-if ! pm list packages 2>/dev/null | grep -q "$WEBUI_PKG"; then
+if ! pm list packages 2>/dev/null | grep -qF "$WEBUI_PKG"; then
   if [ -f "$MODDIR/webui.apk" ]; then
-    APK_TMP="${TMPDIR:-/data/local/tmp}/webui.apk"
+    APK_DIR="${TMPDIR:-/data/local/tmp}"
+    mkdir -p "$APK_DIR" 2>/dev/null
+    APK_TMP="$APK_DIR/webui.apk"
     cp "$MODDIR/webui.apk" "$APK_TMP" 2>/dev/null
     pm install "$APK_TMP" >/dev/null 2>&1
     rm -f "$APK_TMP"
   fi
 fi
 
-if pm list packages 2>/dev/null | grep -q "$WEBUI_PKG"; then
+if pm list packages 2>/dev/null | grep -qF "$WEBUI_PKG"; then
   /system/bin/am start -n io.github.a13e300.ksuwebui/.WebUIActivity --es id nora_adblock >/dev/null 2>&1
   echo "正在打开面板…"
 else

@@ -8,8 +8,9 @@ import (
 // v1.0.8: filter switches are hot-swapped by re-applying rules built
 // from the new config. For every DNS/SNI/QUIC combination the generated
 // rule set must match the switches exactly — in particular, turning
-// QUIC off must leave no UDP 443 DROP behind, and turning DNS or SNI
-// off must leave no NFQUEUE routing for it.
+// QUIC off must leave no UDP 443 REJECT behind, and turning DNS or SNI
+// off must leave no NFQUEUE routing for it. (1.3.1: QUIC is driven by
+// QUIC_MODE now — 1 = REJECT, 0 = nothing — not by QUIC_FILTER.)
 func TestSetupCommandsFollowFilterSwitches(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -29,7 +30,11 @@ func TestSetupCommandsFollowFilterSwitches(t *testing.T) {
 			cfg := DefaultConfig()
 			cfg.DNSFilter = tc.dns
 			cfg.SNIFilter = tc.sni
-			cfg.QUICFilter = tc.quic
+			if tc.quic {
+				cfg.QUICMode = 1
+			} else {
+				cfg.QUICMode = 0
+			}
 			lines := joinCmds(setupCommands(cfg, []int{0}, false))
 
 			if got := indexOf(lines, "-p udp --dport 53 -j NFQUEUE") >= 0; got != tc.dns {
@@ -44,8 +49,12 @@ func TestSetupCommandsFollowFilterSwitches(t *testing.T) {
 			if got := indexOf(lines, "-p tcp --dport 80") >= 0; got != tc.sni {
 				t.Errorf("tcp 80 Host queue rule present=%v, want %v", got, tc.sni)
 			}
-			if got := indexOf(lines, "-p udp --dport 443 -j DROP") >= 0; got != tc.quic {
-				t.Errorf("QUIC DROP rule present=%v, want %v", got, tc.quic)
+			rej := joinCmds(rejectCommands(cfg, []int{0}, false, false))
+			if got := indexOf(rej, "-p udp --dport 443 -j REJECT") >= 0; got != tc.quic {
+				t.Errorf("QUIC REJECT rule present=%v, want %v", got, tc.quic)
+			}
+			if indexOf(lines, "REJECT") >= 0 {
+				t.Errorf("mangle chain must not carry REJECT rules: %v", lines)
 			}
 			// the chain is always rebuilt from scratch (-N then -F), so a
 			// re-apply can never leave rules from the previous config behind

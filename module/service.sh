@@ -4,6 +4,8 @@
 MODDIR=${0%/*}
 DATA=/data/adb/nora_adblock
 BIN="$MODDIR/nora-adblockd"
+# 升级包可能是 0664；service.sh 会直接调用 --status，先补执行位。
+[ -f "$BIN" ] && [ ! -x "$BIN" ] && chmod 755 "$BIN" 2>/dev/null
 
 until [ "$(getprop sys.boot_completed)" = "1" ]; do
   sleep 2
@@ -17,6 +19,19 @@ last_cloud_check=0
 # 首次安装还没拉到规则, 尽快补拉一次); 或距上次成功更新超过
 # CLOUD_INTERVAL_HOURS 小时。更新失败不重试刷屏, 不影响拦截。
 cloud_check() {
+  # §10：先探锁，别起第二个更新。update-rules 本身要跑 20-60 秒，
+  # 这期间每小时检查到点又起一个，第二个拿不到锁就 early_fail，
+  # 会把第一个正在写的状态覆盖成「失败」并清掉 last_success。
+  # 锁里有活着的持有者时本轮直接跳过；锁里没 pid 或 pid 已死时，
+  # 交给 update-rules 自己判死锁。
+  lockdir="$DATA/.cloud_update.lock"
+  if [ -d "$lockdir" ]; then
+    hpid=$(cut -d' ' -f1 < "$lockdir/holder" 2>/dev/null)
+    case "$hpid" in
+      ''|*[!0-9]*) : ;;
+      *) kill -0 "$hpid" 2>/dev/null && return 0 ;;
+    esac
+  fi
   [ "$(grep '^CLOUD_AUTO=' "$DATA/config" 2>/dev/null | head -1 | cut -d= -f2)" = "0" ] && return 0
   [ "$(grep '^CLOUD_RULES=' "$DATA/config" 2>/dev/null | head -1 | cut -d= -f2)" = "0" ] && return 0
   rules_n=$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$DATA/blocklist.txt" 2>/dev/null | wc -l | tr -d ' ')
@@ -44,28 +59,22 @@ cloud_check() {
 # wait "$dpid" 一直等到守护进程退出, 循环根本走不到后面的
 # cloud_check, 所以重启后自动更新一直等不到守护进程死的那一天。
 # 现在只轮询 --status, 死了再重拉, 每小时的云端检查每次循环都跑得到。
-# last_dpid 只在进程已死时才 wait 一次收尸 (不阻塞)。
-last_dpid=""
 was_running=0
 while true; do
   if grep -q '^ENABLED=1' "$DATA/config" 2>/dev/null; then
-    if "$BIN" --status 2>/dev/null | grep -q '^running'; then
+    # ensure 先校验 pidfile 版本与 /proc/<pid>/exe，旧进程会被强停。
+    if sh "$MODDIR/adblock.sh" ensure >/dev/null 2>&1; then
       fail=0
       was_running=1
     else
-      if [ -n "$last_dpid" ]; then
-        wait "$last_dpid" 2>/dev/null
-        last_dpid=""
-      fi
       if [ "$was_running" = "1" ]; then
         fail=$((fail + 1))
         was_running=0
       fi
       # daemon.log 由守护进程自己写(受 LOGGING 开关与轮转管辖), 这里不再重定向
-      "$BIN" --start >/dev/null 2>&1 &
-      last_dpid=$!
+      sh "$MODDIR/adblock.sh" ensure >/dev/null 2>&1
       sleep 5
-      if "$BIN" --status 2>/dev/null | grep -q '^running'; then
+      if sh "$MODDIR/adblock.sh" ensure >/dev/null 2>&1; then
         fail=0
         was_running=1
       else
@@ -82,11 +91,6 @@ while true; do
     # 的维护周期里感知 ENABLED=0 自退，这里是第二重保险。
     if "$BIN" --status 2>/dev/null | grep -q '^running'; then
       sh "$MODDIR/adblock.sh" stop >/dev/null 2>&1
-    fi
-    # 停干净后再收尸 (进程已死时 wait 立即返回, 不阻塞)。
-    if [ -n "$last_dpid" ] && ! "$BIN" --status 2>/dev/null | grep -q '^running'; then
-      wait "$last_dpid" 2>/dev/null
-      last_dpid=""
     fi
   fi
   s=5

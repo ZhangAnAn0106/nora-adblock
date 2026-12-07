@@ -48,18 +48,42 @@ type blockLog struct {
 	// last flush's header counts, reused by record-triggered write-through
 	// flushes (the daemon's tick refreshes them with live list counts).
 	lastRules, lastWhite int
+	// observe (1.3.4 N1): hour-bucketed domain+uid aggregation, flushed
+	// to block_observe.tsv every 5 minutes by the slow tick. Off until
+	// setObserve enables it (tests default off; the daemon enables it
+	// from BLOCK_OBSERVE*). The counts above are unaffected.
+	observeOn        bool
+	observeKeepDays  int
+	observeUID       bool
+	observe          map[string]int // "hour\tdomain\tuid" -> count
+	lastObserveFlush time.Time
 }
 
 func newBlockLog(dir string) *blockLog {
 	b := &blockLog{
-		dir:      dir,
-		day:      today(),
-		counts:   make(map[string]int),
-		lastSeen: make(map[string]int64),
-		pending:  make(map[string]int),
+		dir:             dir,
+		day:             today(),
+		counts:          make(map[string]int),
+		lastSeen:        make(map[string]int64),
+		pending:         make(map[string]int),
+		observeKeepDays: 7,
+		observe:         make(map[string]int),
 	}
 	b.loadStats()
 	return b
+}
+
+// setObserve enables/disables the N1 aggregation. keepDays is clamped
+// to 1..90 (0 or out of range keeps the previous value); recordUID off
+// stores uid 0 so the file carries no per-app attribution.
+func (b *blockLog) setObserve(on bool, keepDays int, recordUID bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.observeOn = on
+	if keepDays >= 1 && keepDays <= 90 {
+		b.observeKeepDays = keepDays
+	}
+	b.observeUID = recordUID
 }
 
 func today() string { return time.Now().Format("2006-01-02") }
@@ -106,7 +130,7 @@ func (b *blockLog) loadStats() {
 	}
 }
 
-func (b *blockLog) record(domain string) {
+func (b *blockLog) record(domain string, uid uint32) {
 	b.mu.Lock()
 	if d := today(); d != b.day {
 		b.day = d
@@ -122,6 +146,13 @@ func (b *blockLog) record(domain string) {
 	b.lastSeen[domain] = time.Now().Unix()
 	b.pending[domain]++
 	b.total++
+	if b.observeOn {
+		u := uid
+		if !b.observeUID {
+			u = 0
+		}
+		b.observe[observeKey(time.Now(), domain, uint32(u))]++
+	}
 	due := b.lastFlush.IsZero() || time.Since(b.lastFlush) >= statsFlushInterval
 	rules, white := b.lastRules, b.lastWhite
 	b.mu.Unlock()
@@ -231,6 +262,108 @@ func (b *blockLog) flush(blockRules, whiteRules int) {
 			fmt.Fprintf(f, "%s %s %d\n", ts, d, pending[d])
 		}
 		f.Close()
+	}
+}
+
+// observeKey builds the "epoch\thour\tdomain\tuid" bucket key.
+//
+// 1.4.0: the epoch (Unix hour) is the ONLY thing the panel buckets by.
+// Android has no /etc/localtime that Go can read, so time.Local very
+// often falls back to UTC inside the daemon while the WebView runs in
+// the phone's zone — the two sides then disagree by 8 hours and every
+// row lands outside the 24-hour window, which is exactly the empty
+// chart seen on device (axis + baseline, zero bars, while the hit list
+// showed live counts). Storing the absolute hour makes the panel
+// immune to the daemon's TZ; the human-readable hour stays for logs.
+func observeKey(t time.Time, domain string, uid uint32) string {
+	return strconv.FormatInt(t.Unix()/3600, 10) + "\t" +
+		t.Format("2006-01-02 15") + "\t" + domain + "\t" +
+		strconv.FormatUint(uint64(uid), 10)
+}
+
+// flushObserve merges the in-memory hour/domain/uid deltas into
+// block_observe.tsv ("hour\tdomain\tuid\tcount", tab-separated) and
+// prunes buckets older than observeKeepDays. The first call after
+// enabling is a no-op when nothing was recorded; a second call with no
+// new records leaves the file byte-identical. Atomic via tmp+rename;
+// the panel reads it through `get-observe`, never directly.
+func (b *blockLog) flushObserve() {
+	b.mu.Lock()
+	if !b.observeOn {
+		b.mu.Unlock()
+		return
+	}
+	delta := b.observe
+	b.observe = make(map[string]int)
+	keepDays := b.observeKeepDays
+	b.lastObserveFlush = time.Now()
+	b.mu.Unlock()
+	if len(delta) == 0 {
+		return
+	}
+	path := filepath.Join(b.dir, "block_observe.tsv")
+	merged := make(map[string]int)
+	if f, err := os.Open(path); err == nil {
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			fields := strings.Split(sc.Text(), "\t")
+			var key, cnt string
+			switch len(fields) {
+			case 5: // epoch hour domain uid count (1.4.0)
+				key, cnt = strings.Join(fields[:4], "\t"), fields[4]
+			case 4: // legacy hour domain uid count — 用本地时区补 epoch
+				ep := "0"
+				if t, err := time.ParseInLocation("2006-01-02 15", fields[0], time.Local); err == nil {
+					ep = strconv.FormatInt(t.Unix()/3600, 10)
+				}
+				key, cnt = ep+"\t"+strings.Join(fields[:3], "\t"), fields[3]
+			default:
+				continue
+			}
+			if n, err := strconv.Atoi(cnt); err == nil && n > 0 {
+				merged[key] += n
+			}
+		}
+		f.Close()
+	}
+	for k, n := range delta {
+		merged[k] += n
+	}
+	// 按 epoch 裁剪（TZ 无关）；epoch 缺失的旧行退回小时字符串比较。
+	cutoffEpoch := time.Now().AddDate(0, 0, -keepDays).Unix() / 3600
+	cutoffHour := time.Now().AddDate(0, 0, -keepDays).Format("2006-01-02 15")
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		parts := strings.SplitN(k, "\t", 3)
+		if ep, err := strconv.ParseInt(parts[0], 10, 64); err == nil && ep > 0 {
+			if ep < cutoffEpoch {
+				continue
+			}
+		} else if len(parts) >= 2 && parts[1] < cutoffHour {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var sb strings.Builder
+	for _, k := range keys {
+		fmt.Fprintf(&sb, "%s\t%d\n", k, merged[k])
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(sb.String()), 0644); err == nil {
+		_ = os.Rename(tmp, path)
+	}
+}
+
+// flushObserveIfDue is the slow tick's 5-minute trigger. The zero
+// lastObserveFlush means "never": the first slow tick flushes.
+func (b *blockLog) flushObserveIfDue() {
+	b.mu.Lock()
+	due := b.observeOn && time.Since(b.lastObserveFlush) >= 5*time.Minute
+	b.mu.Unlock()
+	if due {
+		b.flushObserve()
 	}
 }
 

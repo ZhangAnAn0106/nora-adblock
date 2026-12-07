@@ -50,22 +50,120 @@ func TestSetupCommandsExemptionsFirst(t *testing.T) {
 			t.Errorf("exemption %q comes after first NFQUEUE rule", want)
 		}
 	}
-	// DNS + SNI queues present, all with bypass
+	// DNS + SNI queues present, all with bypass. 853 is NOT here by
+	// default anymore (1.3.1: DOT_FILTER gates it, off by default) —
+	// the DOT-gated case is covered in TestSNIPortsMatchRules.
 	for _, want := range []string{
 		"--dport 53 -j NFQUEUE --queue-num 0 --queue-bypass",
 		"--dport 443",
 		"--dport 8443",
 		"--dport 80",
 		"--queue-num 1 --queue-bypass",
-		"--connbytes 1:8",
 	} {
 		if indexOf(lines, want) < 0 {
 			t.Errorf("missing rule fragment %q", want)
 		}
 	}
+	if indexOf(lines, "--dport 853") >= 0 {
+		t.Error("853 rule emitted although DOT_FILTER is off")
+	}
+	// no connbytes cap anymore (§7): every packet on SNI ports is
+	// queued until the daemon decides it
+	if i := indexOf(lines, "connbytes"); i >= 0 {
+		t.Errorf("connbytes rule still emitted: %q", lines[i])
+	}
 	// chain name is ours only
 	if !strings.Contains(lines[0], "-N "+ChainName) {
 		t.Errorf("first command should create %s, got %q", ChainName, lines[0])
+	}
+}
+
+// TestSNIPortsMatchRules is the single-source-of-truth guard for §6:
+// the --dport set of the SNI queue rules must equal sniPorts exactly,
+// and every sniPorts entry must be recognised by the hook's isSNIPort.
+// 1.3.1: 853 (DoT) is NOT in sniPorts anymore — it is queued only when
+// DOT_FILTER=1 (fail-closed private DNS must not be queued by default),
+// so the default rule set has exactly sniPorts and the DOT-gated set
+// has sniPorts + 853.
+// 1.3.3: 853 no longer depends on SNI_FILTER either — SNI off + DOT on
+// queues 853 alone, and SNI off + DOH on queues 443 alone.
+func TestSNIPortsMatchRules(t *testing.T) {
+	cfg := DefaultConfig()
+	lines := joinCmds(setupCommands(cfg, []int{0}, true))
+	var got []uint16
+	for _, l := range lines {
+		if !strings.Contains(l, "--queue-num 1") {
+			continue
+		}
+		fields := strings.Fields(l)
+		for i, f := range fields {
+			if f == "--dport" && i+1 < len(fields) {
+				n, err := strconv.Atoi(fields[i+1])
+				if err != nil {
+					t.Fatalf("bad dport in %q", l)
+				}
+				got = append(got, uint16(n))
+			}
+		}
+	}
+	if len(got) != len(sniPorts) {
+		t.Fatalf("SNI queue rules: dports %v, want sniPorts %v", got, sniPorts)
+	}
+	for i, p := range sniPorts {
+		if got[i] != p {
+			t.Fatalf("SNI queue rule %d: dport %d, want %d (sniPorts %v)", i, got[i], p, sniPorts)
+		}
+		if !isSNIPort(p) {
+			t.Fatalf("sniPorts entry %d not recognised by isSNIPort", p)
+		}
+	}
+	// 853 (DoT) is opt-in only: not an SNI port, not queued by default.
+	if isSNIPort(853) {
+		t.Error("853 (DoT) must NOT be an SNI port anymore (DOT_FILTER gates it)")
+	}
+	if indexOf(lines, "--dport 853") >= 0 {
+		t.Error("853 queued although DOT_FILTER is off")
+	}
+	if dotPort != 853 {
+		t.Errorf("dotPort=%d, want 853", dotPort)
+	}
+	// every queued SNI port must also be a port the hook inspects
+	for _, p := range []uint16{443, 8443, 80, 2053, 2083, 2087, 2096} {
+		if !isSNIPort(p) {
+			t.Errorf("port %d queued but not recognised by isSNIPort", p)
+		}
+	}
+	// DOT_FILTER on: exactly one extra queue-1 rule, for 853.
+	cfg.DOTFilter = true
+	lines = joinCmds(setupCommands(cfg, []int{0}, true))
+	var gotDot []uint16
+	for _, l := range lines {
+		if !strings.Contains(l, "--queue-num 1") {
+			continue
+		}
+		fields := strings.Fields(l)
+		for i, f := range fields {
+			if f == "--dport" && i+1 < len(fields) {
+				n, _ := strconv.Atoi(fields[i+1])
+				gotDot = append(gotDot, uint16(n))
+			}
+		}
+	}
+	if len(gotDot) != len(sniPorts)+1 || gotDot[len(gotDot)-1] != 853 {
+		t.Fatalf("DOT_FILTER on: SNI queue dports %v, want sniPorts + 853", gotDot)
+	}
+	// DOT_FILTER on but SNI off: 853 is still queued (1.3.3: DoT is
+	// independent of SNI_FILTER; the handler decides by doh_hosts.txt),
+	// and no SNI port is queued.
+	cfg.SNIFilter = false
+	lines = joinCmds(setupCommands(cfg, []int{0}, true))
+	if indexOf(lines, "--dport 853") < 0 {
+		t.Error("853 not queued although DOT_FILTER is on (SNI off)")
+	}
+	for _, p := range sniPorts {
+		if indexOf(lines, "--dport "+strconv.Itoa(int(p))) >= 0 {
+			t.Errorf("SNI port %d queued although SNI_FILTER is off", p)
+		}
 	}
 }
 
@@ -158,31 +256,56 @@ func TestDaemonExemptionBoxProxyAbsent(t *testing.T) {
 	}
 }
 
-func TestSetupCommandsQUICFilter(t *testing.T) {
-	// default config: QUIC on — UDP 443 DROP present, after exemptions
+func TestSetupCommandsQUICMode(t *testing.T) {
+	// default config: QUIC_MODE=1 — UDP 443 REJECT present, after exemptions.
+	// REJECT (not DROP) so the client gets an ICMP port-unreachable and
+	// falls back to TCP immediately instead of waiting out its own
+	// handshake timeout.
 	cfg := DefaultConfig()
-	if !cfg.QUICFilter {
-		t.Fatal("QUIC_FILTER must default to on")
+	if cfg.QUICMode != 1 {
+		t.Fatalf("QUIC_MODE must default to 1, got %d", cfg.QUICMode)
 	}
 	lines := joinCmds(setupCommands(cfg, []int{0, 10234}, true))
-	i := indexOf(lines, "-p udp --dport 443 -j DROP")
+	if indexOf(lines, "REJECT") >= 0 {
+		t.Error("mangle chain must not carry REJECT rules")
+	}
+	rej := joinCmds(rejectCommands(cfg, []int{0, 10234}, true, false))
+	i := indexOf(rej, "-p udp --dport 443 -j REJECT")
 	if i < 0 {
-		t.Fatal("QUIC DROP rule missing although QUIC_FILTER is on")
+		t.Fatal("QUIC REJECT rule missing although QUIC_MODE is 1")
 	}
-	if e := indexOf(lines, "--uid-owner 0 -j RETURN"); e < 0 || e > i {
-		t.Error("QUIC DROP rule must come after the uid exemptions")
+	if e := indexOf(rej, "--uid-owner 0 -j RETURN"); e < 0 || e > i {
+		t.Error("QUIC REJECT rule must come after the uid exemptions")
 	}
-	if e := indexOf(lines, "-o lo -j RETURN"); e < 0 || e > i {
-		t.Error("QUIC DROP rule must come after the loopback exemption")
+	if e := indexOf(rej, "-o lo -j RETURN"); e < 0 || e > i {
+		t.Error("QUIC REJECT rule must come after the loopback exemption")
 	}
-	// QUIC off: no UDP 443 DROP at all
-	cfg.QUICFilter = false
+	// no --reject-with: the default is family-correct on both stacks,
+	// a literal value would break on the other one.
+	for _, l := range rej {
+		if strings.Contains(l, "--reject-with") {
+			t.Errorf("REJECT must not pin --reject-with: %q", l)
+		}
+	}
+	// QUIC off: no UDP 443 rule at all
+	cfg.QUICMode = 0
 	lines = joinCmds(setupCommands(cfg, []int{0}, true))
-	if i := indexOf(lines, "--dport 443 -j DROP"); i >= 0 {
-		t.Errorf("UDP 443 DROP emitted although QUIC_FILTER is off: %q", lines[i])
-	}
 	if i := indexOf(lines, "-p udp --dport 443"); i >= 0 {
-		t.Errorf("any UDP 443 rule emitted although QUIC_FILTER is off: %q", lines[i])
+		t.Errorf("any UDP 443 rule emitted although QUIC_MODE is 0: %q", lines[i])
+	}
+	// QUIC_MODE=2 has no rule generator until the 1.4.0 Initial parser
+	// lands (loadConfig clamps 2 to 1); a directly built config must
+	// not silently emit a queue rule for a handler that does not exist.
+	cfg.QUICMode = 2
+	lines = joinCmds(setupCommands(cfg, []int{0}, true))
+	if i := indexOf(lines, "-p udp --dport 443"); i >= 0 {
+		t.Errorf("UDP 443 rule emitted for QUIC_MODE=2 (no handler yet): %q", lines[i])
+	}
+	// v6 family: the same REJECT, no literal reject-with either.
+	cfg.QUICMode = 1
+	lines = joinCmds(rejectCommands(cfg, []int{0}, true, true))
+	if i := indexOf(lines, "-p udp --dport 443 -j REJECT"); i < 0 {
+		t.Error("QUIC REJECT rule missing for the v6 family")
 	}
 }
 
@@ -213,9 +336,11 @@ func TestSetupCommandsConnMarkFastPath(t *testing.T) {
 			t.Errorf("exemption %q must precede connmark rules (at %d, allow at %d)", want, i, ia)
 		}
 	}
-	// connmark rules precede QUIC DROP and the first NFQUEUE rule
-	if q := indexOf(lines, "-p udp --dport 443 -j DROP"); q < 0 || ib > q {
-		t.Error("connmark rules must precede the QUIC DROP rule")
+	// connmark rules precede the first NFQUEUE rule; the QUIC REJECT
+	// itself lives in the filter chain now, and the filter chain's own
+	// connmark-allow RETURN precedes it (covered in reject_test.go).
+	if q := indexOf(joinCmds(rejectCommands(cfg, []int{0, 10234}, true, false)), "-p udp --dport 443 -j REJECT"); q < 0 {
+		t.Error("QUIC REJECT rule missing from the filter chain")
 	}
 	if n := indexOf(lines, "NFQUEUE"); n < 0 || ib > n {
 		t.Error("connmark rules must precede the first NFQUEUE rule")

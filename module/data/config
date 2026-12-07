@@ -2,7 +2,7 @@
 ENABLED=1
 DNS_FILTER=1
 SNI_FILTER=1
-# QUIC 拦截: 1=直接丢弃 UDP 443, 迫使 App 回落 TCP 后再按域名拦截 (面板切换后约 2 秒自动热生效, 无需重启)
+# QUIC 拦截: 1=filter 表 REJECT UDP 443, 迫使 App 回落 TCP 后再按域名拦截 (面板切换后约 2 秒自动热生效, 无需重启)
 QUIC_FILTER=1
 # 运行日志开关: 1=写 daemon.log 与 blocked.log 明细; 拦截计数(blocked_stats)不受此开关影响
 LOGGING=1
@@ -24,3 +24,34 @@ THEME_MODE=auto
 MONET=1
 LIQUID_GLASS=1
 BLUR=1
+# —— 1.3.2 新增（DoT / DoH / QUIC / SNI 重组）——
+# DOT_FILTER=1 把 TCP 853 也送进队列，按解析器域名判定；Android 私人 DNS
+#   是 fail-closed，开启前必须跑 adblock.sh dot-precheck，否则可能"连着但没网"。
+# DOH_FILTER=1 拦 doh_hosts.txt（域名）与 doh_nets.txt（IP 兜底，条目须过
+#   doh-check：v4 ≥ /24、v6 ≥ /64）。默认关，会误伤只用 DoH 的 App。
+# DOH_WATCH=1 只记录端点命中（doh_watch.log），供面板观察榜，不拦。
+# SNI_REASM=1 分段 ClientHello 重装（seq 感知，乱序立即放弃=放行）。
+# QUIC_MODE=0/1：0 不处理 443，1 用 filter 表 REJECT 让 App 立刻回落 TCP。
+#   2（解析 Initial）要等 1.4.0 的 quic.go，现在写入会被脚本拒绝。
+# QUIC_EXEMPT_PACKAGES 逗号分隔包名：这些 App 的 UDP/443 完全豁免。
+DOT_FILTER=0
+DOH_FILTER=0
+DOH_WATCH=1
+SNI_REASM=1
+QUIC_MODE=1
+QUIC_EXEMPT_PACKAGES=
+# —— 1.3.4 新增（拦截观测 / 临时放行 / 连接日志）——
+# BLOCK_OBSERVE=1 把每次拦截按“域名+小时+uid”聚合写 block_observe.tsv
+#   （5 分钟落盘，保留 BLOCK_OBSERVE_KEEP 天，默认 7；BLOCK_OBSERVE_UID=0
+#   时不记 uid）。TEMP_ALLOW_MIN=10 临时放行默认时长（分钟，0=关闭）。
+# APPEAL_ENABLE=1 允许面板写本地申诉（appeals.log，只写本地不上传）。
+# CONN_LOG=0 连接日志默认关；开后记 $DATA/conn.log，环形 CONN_LOG_MAX 条
+#   （默认 200）、保留 CONN_LOG_KEEP 秒（默认 3600），只记已解析的 SNI。
+BLOCK_OBSERVE=1
+BLOCK_OBSERVE_KEEP=7
+BLOCK_OBSERVE_UID=1
+TEMP_ALLOW_MIN=10
+APPEAL_ENABLE=1
+CONN_LOG=0
+CONN_LOG_KEEP=3600
+CONN_LOG_MAX=200

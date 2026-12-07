@@ -1,8 +1,10 @@
 # 安全白名单（本地保险丝，不是规则集）
 # 只有支付 / 系统服务 / 时间同步 / 和平精英登录对局这几个关键域。
 # 它不从云端拉取，断网、更新失败时也照常放行，防止云端规则误杀。
-# 优先级：我的放行 > 安全白名单 > 云端放行 > 我的拦截 > 云端拦截。
+# 优先级：我的放行 > 安全白名单 > 我的拦截 > 云端放行（精确、通配符）> 云端拦截（精确、通配符）。
 # 平时不用改它；误杀请加到 user_whitelist.txt。
+# 注意：这里只写具体服务主机，不写整域。写 example.com 等于放行其全部子域，
+# 广告域常与系统服务同主域，整域放行会漏拦（1.3.0 收窄）。
 # 微信 / QQ 通信与支付
 wechat.com
 weixin.qq.com
@@ -11,18 +13,15 @@ qpay.qq.com
 # 支付宝
 alipay.com
 alipayobjects.com
-# 一加 / OPPO 系统服务
-oneplus.com
-oppo.com
-coloros.com
-heytap.com
-# 系统更新与时间同步
+# 一加 / OPPO 系统服务（只放 OTA 与账号，别放整域）
+ota.oneplus.com
+account.oneplus.com
+ota.coloros.com
+# 时间同步
 time.android.com
 time.google.com
-pool.ntp.org
-ntp.org
-# 和平精英登录与对局关键域（仅登录/对局，不含腾讯广告域）
+time1.google.com
+# 和平精英登录与对局（仅这几个主机，不含 game.qq.com 整域）
 tmgp.qq.com
 pubgmhd.com
 igamecj.com
-game.qq.com

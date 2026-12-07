@@ -279,7 +279,10 @@ func TestSafetyWhitelistIsTiny(t *testing.T) {
 	if len(domains) == 0 || len(domains) > 30 {
 		t.Errorf("safety_whitelist.txt has %d domains, want 1..30", len(domains))
 	}
-	for _, must := range []string{"weixin.qq.com", "alipay.com", "tmgp.qq.com", "pool.ntp.org", "oneplus.com"} {
+	// §2（1.3.0）：安全白名单只写具体服务主机，不写整域。旧断言里的
+	// pool.ntp.org / oneplus.com 已分别由 time1.google.com /
+	// ota.oneplus.com 替代；整域条目出现在这里即测试失败。
+	for _, must := range []string{"weixin.qq.com", "alipay.com", "tmgp.qq.com", "time1.google.com", "ota.oneplus.com"} {
 		found := false
 		for _, d := range domains {
 			if d == must {
@@ -315,10 +318,10 @@ func TestCloudPanelAndBackendPresent(t *testing.T) {
 	for _, want := range []string{
 		"云端规则",
 		`id="swCloud"`, `id="swCloudAuto"`,
-		`id="btnUpdateRules"`, `id="btnCloudStatus"`,
+		`id="btnUpdateRules"`,
 		`id="btnClearCloud"`, `id="cloudList"`, `id="cloudSummary"`, `id="stCloud"`,
-		// v1.0.11: 订阅源输入框已取消, 面板只显示固定的源 (无 taSources/btnSaveSources)。
-		"订阅源已固定",
+		// v1.2.11: 云端规则栏的说明文字（含“订阅源已固定”那段）已拿掉，
+		// 面板不再用文字说明源是固定的——源仍固定，只是没这行字了。
 		"sources-status",
 		"备路", // v1.0.7: 分源状态须标出哪条是走 fallback 拉到的
 	} {
