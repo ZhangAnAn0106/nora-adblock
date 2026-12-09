@@ -11,5 +11,7 @@
 # @@||cdn.jsdelivr.net^，并在小米8 AGH 里刷新白名单订阅，否则平板 DNS 仍会拦它。
 # jsDelivr 有缓存延迟：刚推上 GitHub 的改动，jsDelivr 几分钟后才刷新到新版。
 # （v1.0.11 起拦截只留自建规则，anti-AD 已移除。）
-block https://cdn.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-rules@main/blacklist.txt
-allow https://cdn.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-rules@main/whitelist.txt
+# 自建域名镜像：black/whitelist 均改走 https://0106.us.ci（Cloudflare，当前为 302 跳转），
+# 需在白名单放行 @@||0106.us.ci^ 与 @@||fastly.jsdelivr.net^，否则订阅会被自家规则拦截。
+block https://0106.us.ci/blacklist.txt
+allow https://0106.us.ci/whitelist.txt
