@@ -86,7 +86,7 @@ func boolInt(v bool) int {
 // daemonVersion is stamped into the startup log line so daemon.log alone
 // proves which binary is actually running on the device (a cover-install
 // without reboot keeps the old process alive — this is how you tell).
-const daemonVersion = "1.4.2-fix54"
+const daemonVersion = "1.5.0"
 
 const defaultDataDir = "/data/adb/modules/nora_adblock/data"
 

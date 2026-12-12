@@ -6,7 +6,7 @@ SNI** 送进自研的 Go 守护进程判定，命中就返回 NXDOMAIN 或直接
 
 | | |
 |---|---|
-| 版本 | **1.4.2-fix54**（versionCode 114，fix54r61） |
+| 版本 | **1.5.0**（versionCode 115） |
 | 架构 | **arm64-v8a**、**x86_64**（两个二进制随包，安装时按设备 ABI 选） |
 | 环境 | KernelSU / APatch / Magisk；内核需支持 NFQUEUE（`nfnetlink_queue`） |
 | 许可 | GPL-3.0 |
