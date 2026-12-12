@@ -25,7 +25,9 @@ func newMatrixDaemon(t *testing.T) *daemon {
 	lm.ReloadIfChanged()
 	cfg := DefaultConfig()
 	cfg.DNSFilter = false
-	return &daemon{cfg: cfg, lists: lm}
+	d := daemonWithConfig(cfg) // fix54r3: cfg is atomic.Pointer now
+	d.lists = lm
+	return d
 }
 
 // fakeIPTables creates a fake iptables that reports exactly nfqueue
@@ -39,7 +41,7 @@ func fakeIPTables(t *testing.T, nfqueue int) string {
 	}
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
-	b.WriteString("case \"$*\" in *filter*) echo '-A NORA_ADBLOCK_REJ -p tcp --dport 443 -j REJECT';; esac\n")
+	b.WriteString("case \"$*\" in *filter*) for i in 1 2 3 4 5 6 7 8; do echo '-A NORA_ADBLOCK_REJ -p tcp --dport 443 -j REJECT'; done;; esac\n")
 	for i := 0; i < nfqueue; i++ {
 		b.WriteString("echo '-A NORA_ADBLOCK -p tcp --dport 443 -j NFQUEUE --queue-num 1'\n")
 	}
@@ -92,7 +94,7 @@ func TestSNIBlockedMatrix(t *testing.T) {
 		{false, true, false, 443, "ads.example", false},
 		{false, true, false, 443, "dot.pub", true},
 		{true, false, true, 853, "dot.pub", true},
-		{true, false, true, 853, "ads.example", true},
+		{true, false, true, 853, "ads.example", false}, // fix54r46: 853 只判 DoH 表，ad 黑名单不叠加
 		{false, false, true, 853, "dot.pub", true},
 		{false, false, true, 853, "ads.example", false},
 		{false, true, true, 443, "dot.pub", true},
@@ -100,7 +102,9 @@ func TestSNIBlockedMatrix(t *testing.T) {
 	}
 	for _, c := range cases {
 		d := newMatrixDaemon(t) // blocklist=ads.example, doh_hosts=dot.pub
-		d.cfg.SNIFilter, d.cfg.DOHFilter, d.cfg.DOTFilter = c.sni, c.doh, c.dot
+		c2 := d.config()        // fix54r3
+		c2.SNIFilter, c2.DOHFilter, c2.DOTFilter = c.sni, c.doh, c.dot
+		d.setConfig(c2)
 		if got := d.sniBlocked(c.name, c.port); got != c.want {
 			t.Errorf("SNI=%v DOH=%v DOT=%v %s:%d = %v, want %v",
 				c.sni, c.doh, c.dot, c.name, c.port, got, c.want)
@@ -112,7 +116,9 @@ func TestSNIBlockedMatrix(t *testing.T) {
 // BlockedDoH gives the whitelists priority, and DoT goes through it.
 func TestDoTWhitelistWins(t *testing.T) {
 	d := newMatrixDaemon(t)
-	d.cfg.SNIFilter, d.cfg.DOTFilter = false, true
+	c2 := d.config() // fix54r3
+	c2.SNIFilter, c2.DOTFilter = false, true
+	d.setConfig(c2)
 	if err := os.WriteFile(filepath.Join(dataDir(), "user_whitelist.txt"), []byte("dot.pub\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -122,14 +128,15 @@ func TestDoTWhitelistWins(t *testing.T) {
 	}
 }
 
-// M1: SNI off + DOH on queues 443 only; SNI off + DOT on queues 853
-// only; both off queues nothing on queue 1.
+// M1: SNI off + DOH on queues every SNI port (r50; 443+8443 in
+// r49); SNI off + DOT on queues 853 only; both off queues nothing
+// on queue 1.
 func TestDoHQueueWithoutSNI(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.SNIFilter = false
 	cfg.DOHFilter = true
-	if got := queue1Dports(t, cfg); len(got) != 1 || got[0] != 443 {
-		t.Fatalf("SNI off + DOH on: queue-1 dports %v, want [443]", got)
+	if got := queue1Dports(t, cfg); len(got) != len(sniPorts) {
+		t.Fatalf("SNI off + DOH on: queue-1 dports %v, want sniPorts %v", got, sniPorts)
 	}
 	cfg.DOHFilter = false
 	cfg.DOTFilter = true
@@ -152,7 +159,7 @@ func TestVerifyRulesDotWithoutSNI(t *testing.T) {
 	cfg.DOTFilter = true
 	cfg.DNSFilter = false // isolate the 853 rule: want = 1 NFQUEUE
 	cfg.DOHFilter = false
-	// QUICMode=1 (default): the filter chain wants 1 REJECT, which the
+	// QUICMode=1 (default): the filter chain wants len(quicPorts) REJECTs, which the
 	// fake echoes for the filter call regardless of nfqueue count.
 	if fail := verifyRulesFake(t, fakeIPTables(t, 1), cfg); fail != 0 {
 		t.Fatalf("verifyRules reported %d failure(s) with 1 NFQUEUE rule present", fail)

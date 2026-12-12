@@ -19,6 +19,7 @@ func TestStatsRoundTripWithTimestamps(t *testing.T) {
 	b.record("ads.example.com", 0)
 	b.record("tracker.example.net", 0)
 	// pin deterministic last-seen times (record() stamps "now" for both)
+	b.flushWG.Wait() // r41 async flush
 	b.lastSeen["ads.example.com"] = base - 600
 	b.lastSeen["tracker.example.net"] = base - 60
 	b.flush(100, 5)
@@ -50,6 +51,7 @@ func TestStatsWriteThroughOnFirstRecord(t *testing.T) {
 	dir := t.TempDir()
 	b := newBlockLog(dir)
 	b.record("instant-ads.example.com", 0)
+	b.flushWG.Wait() // r41 async write-through
 	raw, err := os.ReadFile(filepath.Join(dir, statsFileName))
 	if err != nil {
 		t.Fatalf("record must write blocked_stats immediately, file missing: %v", err)
@@ -100,6 +102,7 @@ func TestStatsFileSortedByRecent(t *testing.T) {
 	}
 	b.record("mid.example.com", 0)
 	b.record("newest.example.com", 0) // lowest count, most recent hit
+	b.flushWG.Wait() // r41
 	b.lastSeen["frequent.example.com"] = base - 3600
 	b.lastSeen["mid.example.com"] = base - 600
 	b.lastSeen["newest.example.com"] = base - 10
@@ -111,7 +114,7 @@ func TestStatsFileSortedByRecent(t *testing.T) {
 	}
 	var order []string
 	for _, line := range strings.Split(string(raw), "\n") {
-		if f := strings.Fields(line); len(f) == 3 {
+		if f := strings.Fields(line); len(f) == 4 { // fix54r54 第4列来源uid
 			order = append(order, f[0])
 		}
 	}

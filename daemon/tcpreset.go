@@ -66,7 +66,7 @@ func buildTCPReset(orig []byte, pi pktInfo) ([]byte, bool) {
 	binary.BigEndian.PutUint32(rst[4:8], ack)
 	binary.BigEndian.PutUint32(rst[8:12], rstAck)
 	rst[12] = 5 << 4
-	rst[13] = 0x14 // RST|ACK
+	rst[13] = 0x14                            // RST|ACK
 	binary.BigEndian.PutUint16(rst[14:16], 0) // window: no receive window
 	// Checksum field stays zero while computing (below).
 
@@ -76,7 +76,7 @@ func buildTCPReset(orig []byte, pi pktInfo) ([]byte, bool) {
 		pkt[0] = 0x45
 		pkt[1] = orig[1] // TOS
 		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
-		copy(pkt[4:6], orig[4:6]) // ID
+		copy(pkt[4:6], orig[4:6])                    // ID
 		binary.BigEndian.PutUint16(pkt[6:8], 0x4000) // DF
 		pkt[8] = 64
 		pkt[9] = protoTCP

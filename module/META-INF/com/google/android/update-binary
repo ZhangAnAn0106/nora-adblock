@@ -7,8 +7,12 @@ ZIPFILE=$3
 mount /data 2>/dev/null
 if [ -f /data/adb/magisk/util_functions.sh ]; then
   . /data/adb/magisk/util_functions.sh
+  # fix54r2: install_module 失败必须透传退出码。旧版无条件 exit 0，
+  # customize 中途 abort/失败时刷机界面也报成功，实际是半装状态。
   install_module
-  exit 0
+  _rc=$?
+  [ "$_rc" -ne 0 ] && ui_print "! 安装失败（install_module 退出码 $_rc），模块未装好，请看上方报错"
+  exit "$_rc"
 fi
 ui_print "未找到 Magisk 工具函数，请用 KernelSU / APatch / Magisk 安装"
 exit 1

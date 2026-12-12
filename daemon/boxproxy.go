@@ -35,8 +35,10 @@ var procRoot = "/proc"
 // core in a process cmdline. The app version has no module dir and no PID
 // file at all (/data/adb/box does not exist on such a phone); its core runs
 // as a separate root process, e.g.
-//   mihomo -d /data/user/0/com.boxproxy.box/files/box/mihomo
-//          -f /data/user/0/com.boxproxy.box/files/box/state/config/startup-config.yaml
+//
+//	mihomo -d /data/user/0/com.boxproxy.box/files/box/mihomo
+//	       -f /data/user/0/com.boxproxy.box/files/box/state/config/startup-config.yaml
+//
 // (verified on Nora's phone 2026-12-05 00:05). The marker is the app's own
 // files/box dir, so another app's mihomo core cannot match it — and the
 // bare app process (com.boxproxy.box, open UI, proxy off) does not contain
@@ -47,6 +49,7 @@ var boxAppCoreMarker = "com.boxproxy.box/files/box/"
 // running right now, on either flavour of BoxProxy:
 //   - module version (Box for Root): its service writes box.pid;
 //   - software version (the app): only the live core process proves it.
+//
 // It deliberately does NOT look at packages.list, the app data dir, or pm:
 // an installed-but-stopped Box is not proxying anything, and exempting on
 // that basis would leave the BoxProxy app's own traffic (and any stray
@@ -101,21 +104,83 @@ func pidFileRunning() bool {
 	// (stale PID file).
 	cmdline, err := os.ReadFile(filepath.Join(procDir, "cmdline"))
 	if err != nil {
-		// cmdline unreadable but the process dir exists: the process is
-		// alive — trust the PID file Box itself wrote.
-		_, statErr := os.Stat(procDir)
-		return statErr == nil
+		// fix54r3 (P2): cmdline unreadable => absent, NOT present.
+		// The old code trusted the PID file whenever the process dir
+		// existed, so a stale PID file whose PID was reused by any
+		// live process (whose cmdline we cannot read) turned the
+		// exemptions on. Unverifiable must fail closed: exemptions
+		// off only means proxy traffic gets filtered, exemptions
+		// wrongly on means traffic bypasses the filter.
+		return false
 	}
 	// cmdline is NUL-separated; the first field is the executable.
 	argv0 := strings.Split(string(cmdline), "\x00")[0]
 	return strings.HasPrefix(argv0, boxBinPrefix)
 }
 
+// boxCoreShellNames are argv0/exe basenames that can carry the marker
+// in their arguments without being the core: the panel's grep, and any
+// shell running a command line that mentions the marker (fix54r3).
+var boxCoreShellNames = map[string]bool{
+	"grep": true, "sh": true, "bash": true, "mksh": true,
+	"toybox": true, "busybox": true,
+}
+
+// procExeBase returns the basename of /proc/<pid>/exe, or "" when the
+// link cannot be read (fix54r3).
+func procExeBase(procDir string) string {
+	target, err := os.Readlink(filepath.Join(procDir, "exe"))
+	if err != nil {
+		return ""
+	}
+	// A core replaced on disk while running shows "mihomo (deleted)".
+	target = strings.TrimSuffix(target, " (deleted)")
+	return filepath.Base(target)
+}
+
+// boxAppCoreProcessOK validates a cmdline-marker candidate (fix54r3,
+// P2). The marker alone is forgeable: any app can exec a helper whose
+// arguments contain "com.boxproxy.box/files/box/" and flip the
+// exemptions on. The real software-version core runs as root
+// (verified on device, see boxAppCoreMarker), so require real AND
+// effective uid 0 from /proc/<pid>/status; status unreadable or
+// unparseable fails closed (absent), same as an unreadable cmdline.
+// The exe link is a veto only: if it resolves to a shell/grep the
+// candidate is a panel/script process, not a core. An unreadable exe
+// does not veto by itself — uid 0 + marker is already the strong
+// signal, and exe readlink can be denied where cmdline/status are
+// not; vetoing on that would drop exemptions for a real core.
+func boxAppCoreProcessOK(procDir string) bool {
+	b, err := os.ReadFile(filepath.Join(procDir, "status"))
+	if err != nil {
+		return false
+	}
+	root := false
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.HasPrefix(line, "Uid:") {
+			continue
+		}
+		// Uid:\t<real>\t<effective>\t<saved>\t<fs>
+		fields := strings.Fields(line)
+		root = len(fields) >= 3 && fields[1] == "0" && fields[2] == "0"
+		break
+	}
+	if !root {
+		return false
+	}
+	if boxCoreShellNames[procExeBase(procDir)] {
+		return false
+	}
+	return true
+}
+
 // boxAppCoreRunning is the software-version signal: scan /proc for a live
 // process whose cmdline carries the app's files/box dir (its core's -d/-f
 // arguments). The match is a substring over the raw NUL-separated bytes,
 // so it works whether argv0 is the bare binary name ("mihomo") or a full
-// path — both forms carry the marker in their arguments.
+// path — both forms carry the marker in their arguments. fix54r3: the
+// candidate must also pass boxAppCoreProcessOK (root-owned, not a
+// shell/grep), so a forged cmdline from an app uid cannot count.
 func boxAppCoreRunning() bool {
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
@@ -126,21 +191,25 @@ func boxAppCoreRunning() bool {
 		if name == "" || name[0] < '0' || name[0] > '9' {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(procRoot, name, "cmdline"))
+		procDir := filepath.Join(procRoot, name)
+		b, err := os.ReadFile(filepath.Join(procDir, "cmdline"))
 		if err != nil {
+			// fix54r3 (P2): unreadable cmdline => not a candidate
+			// (absent), never present on faith.
 			continue
 		}
-		// Skip grep itself: when the panel loads, adblock.sh runs
+		// Skip grep/shells: when the panel loads, adblock.sh runs
 		// `grep <marker> /proc/*/cmdline`, and that grep process carries
 		// the marker in its own cmdline. Catching it mid-run would
 		// falsely report BoxProxy as running for one scan (the next
 		// 15-second scan self-corrects, but it still flips the
 		// exemptions and rebuilds the rules once for nothing).
+		// fix54r3: same for `sh -c '...<marker>...'`.
 		argv0 := strings.Split(string(b), "\x00")[0]
-		if argv0 == "grep" || strings.HasSuffix(argv0, "/grep") {
+		if boxCoreShellNames[filepath.Base(argv0)] {
 			continue
 		}
-		if strings.Contains(string(b), boxAppCoreMarker) {
+		if strings.Contains(string(b), boxAppCoreMarker) && boxAppCoreProcessOK(procDir) {
 			return true
 		}
 	}

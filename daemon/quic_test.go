@@ -10,14 +10,16 @@ import (
 // buildQUICClientHello 造一个最小 ClientHello，带 server_name 扩展。
 func buildQUICClientHello(sni string) []byte {
 	var body []byte
-	body = append(body, 0x03, 0x03)                       // legacy_version
-	body = append(body, make([]byte, 32)...)              // random
-	body = append(body, 0x00)                             // session_id len
-	body = append(body, 0x00, 0x02, 0x13, 0x01)           // cipher_suites（2 字节长度）
-	body = append(body, 0x01, 0x00)                       // compression
+	body = append(body, 0x03, 0x03)             // legacy_version
+	body = append(body, make([]byte, 32)...)    // random
+	body = append(body, 0x00)                   // session_id len
+	body = append(body, 0x00, 0x02, 0x13, 0x01) // cipher_suites（2 字节长度）
+	body = append(body, 0x01, 0x00)             // compression
 	var ext []byte
-	host := append([]byte{byte(len(sni) >> 8), byte(len(sni))}, []byte(sni)...)
-	sn := append([]byte{0x00}, host...) // name_type=host_name
+	// fix54r3: real server_name layout list_len(2)+name_type(1)+
+	// name_len(2)+name; the old fixture omitted list_len.
+	entry := append([]byte{0x00, byte(len(sni) >> 8), byte(len(sni))}, []byte(sni)...)
+	sn := append([]byte{byte(len(entry) >> 8), byte(len(entry))}, entry...)
 	snExt := append([]byte{0x00, 0x00, byte(len(sn) >> 8), byte(len(sn))}, sn...)
 	ext = append(ext, snExt...)
 	body = append(body, byte(len(ext)>>8), byte(len(ext)))
@@ -28,10 +30,24 @@ func buildQUICClientHello(sni string) []byte {
 
 func buildInitial(t *testing.T, dcid []byte, ch []byte) []byte {
 	t.Helper()
+	return buildInitialWithPNLen(t, dcid, ch, 4)
+}
+
+// buildInitialWithPNLen builds a real-wire Initial with pn=0 encoded in
+// pnLen bytes. fix54r3: pnLen-1 lives in the low 2 bits of the first
+// byte (header-protected with mask[0]); the pn bytes themselves are the
+// packet number (0), header-protected with mask[1:]. The old fixture
+// put pnLen-1 in pn[0] (0x03,0,0,1), matching the parser's bug.
+func buildInitialWithPNLen(t *testing.T, dcid []byte, ch []byte, pnLen int) []byte {
+	t.Helper()
+	if pnLen < 1 || pnLen > 4 {
+		t.Fatalf("pnLen %d out of range", pnLen)
+	}
 	initial := hkdfExtract(quicV1Salt, dcid)
-	key := hkdfExpandLabel(initial, "quic key", 16)
-	iv := hkdfExpandLabel(initial, "quic iv", 12)
-	hp := hkdfExpandLabel(initial, "quic hp", 16)
+	clientSecret := hkdfExpandLabel(initial, "client in", 32) // fix54r33 RFC9001
+	key := hkdfExpandLabel(clientSecret, "quic key", 16)
+	iv := hkdfExpandLabel(clientSecret, "quic iv", 12)
+	hp := hkdfExpandLabel(clientSecret, "quic hp", 16)
 	// CRYPTO 帧：type 0x06, offset 0, len
 	var frames []byte
 	frames = append(frames, 0x06, 0x00)
@@ -42,15 +58,14 @@ func buildInitial(t *testing.T, dcid []byte, ch []byte) []byte {
 	}
 	// 头：long header, v1, DCID, SCID 空, token 空, length, pn
 	var hdr []byte
-	hdr = append(hdr, 0xc0, 0x00, 0x00, 0x00, 0x01, byte(len(dcid)))
+	hdr = append(hdr, 0xc0|byte(pnLen-1), 0x00, 0x00, 0x00, 0x01, byte(len(dcid))) // fix54r3
 	hdr = append(hdr, dcid...)
-	hdr = append(hdr, 0x00)                                  // scid len
-	hdr = append(hdr, 0x00)                                  // token len
-	pnLen := 4
+	hdr = append(hdr, 0x00) // scid len
+	hdr = append(hdr, 0x00) // token len
 	length := pnLen + len(frames) + 16
-	hdr = append(hdr, byte(0x40|(length>>8)), byte(length))   // 2 字节 varint（0b01 前缀）
+	hdr = append(hdr, byte(0x40|(length>>8)), byte(length)) // 2 字节 varint（0b01 前缀）
 	pnOffset := len(hdr)
-	pn := []byte{0x03, 0x00, 0x00, 0x01} // 首字节低 2 位 = pnLen-1
+	pn := make([]byte, pnLen) // fix54r3: pn=0
 	hdr = append(hdr, pn...)
 	// nonce
 	nonce := make([]byte, 12)

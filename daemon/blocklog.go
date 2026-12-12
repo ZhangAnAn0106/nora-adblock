@@ -37,14 +37,32 @@ const (
 const statsFlushInterval = 2 * time.Second
 
 type blockLog struct {
-	mu        sync.Mutex
+	mu sync.Mutex
+	// fix54r3: flushMu serialises whole flush/flushObserve runs.
+	// record()'s write-through flush, the slow tick and shutdown can
+	// call flush concurrently; without this their writeStats renames
+	// and blocked.log appends interleaved (older snapshot landing
+	// after a newer one, torn log batches).
+	flushMu   sync.Mutex
+	flushWG   sync.WaitGroup // r41: async flush off packet path
+	flushWGmu sync.Mutex     // fix54r46: Add/Wait 不得并发（race 实证）
 	dir       string
 	day       string
-	counts    map[string]int   // today's cumulative counts (persisted)
-	lastSeen  map[string]int64 // domain -> unix time of its most recent block (persisted)
-	total     int
-	pending   map[string]int // counts since last flush, feeds blocked.log
-	lastFlush time.Time      // last flush (zero = never)
+	// r47: [dayStart, dayEnd) unix bounds of day, so rollDayLocked
+	// is two integer compares instead of time.Now().Format (an
+	// allocation) under the global counting mutex on every judged
+	// packet from every queue.
+	dayStart, dayEnd int64
+	counts           map[string]int    // today's cumulative counts (persisted)
+	lastSeen         map[string]int64  // domain -> unix time of its most recent block (persisted)
+	lastUID          map[string]uint32 // fix54r54: domain -> uid of its most recent block (persisted, 0=unknown)
+	total            int
+	judged           int              // fix54r27: today's judged decisions (拦截率分母, persisted as judged=)
+	layerJudged      map[string]int   // fix54r33: dns/sni/quic 分层判定
+	layerBlocked     map[string]int   // fix54r33: dns/sni/quic 分层拦截
+	layerUs          map[string]int64 // fix54r35: 分层判定总耗时 µs（均时=us/judged）
+	pending          map[string]int   // counts since last flush, feeds blocked.log
+	lastFlush        time.Time        // last flush (zero = never)
 	// last flush's header counts, reused by record-triggered write-through
 	// flushes (the daemon's tick refreshes them with live list counts).
 	lastRules, lastWhite int
@@ -65,10 +83,15 @@ func newBlockLog(dir string) *blockLog {
 		day:             today(),
 		counts:          make(map[string]int),
 		lastSeen:        make(map[string]int64),
+		lastUID:         make(map[string]uint32),
 		pending:         make(map[string]int),
+		layerJudged:     make(map[string]int),
+		layerBlocked:    make(map[string]int),
+		layerUs:         make(map[string]int64),
 		observeKeepDays: 7,
 		observe:         make(map[string]int),
 	}
+	b.setDayBounds(time.Now())
 	b.loadStats()
 	return b
 }
@@ -88,6 +111,15 @@ func (b *blockLog) setObserve(on bool, keepDays int, recordUID bool) {
 
 func today() string { return time.Now().Format("2006-01-02") }
 
+// setDayBounds records the local-midnight bounds of now's date
+// (r47). Caller holds mu, or the blockLog is not yet shared.
+func (b *blockLog) setDayBounds(now time.Time) {
+	y, m, d := now.Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	b.dayStart = start.Unix()
+	b.dayEnd = start.AddDate(0, 0, 1).Unix()
+}
+
 // loadStats restores today's counts from blocked_stats; a stale (previous
 // day) or unreadable file simply starts the day fresh.
 func (b *blockLog) loadStats() {
@@ -98,6 +130,12 @@ func (b *blockLog) loadStats() {
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	sumDomains := 0
+	defer func() {
+		if sumDomains > b.total {
+			b.total = sumDomains
+		}
+	}()
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -105,24 +143,69 @@ func (b *blockLog) loadStats() {
 		}
 		if k, v, ok := strings.Cut(line, "="); ok {
 			if k == "date" && v != b.day {
+				sumDomains = 0
 				b.counts = make(map[string]int)
 				b.lastSeen = make(map[string]int64)
+				b.lastUID = make(map[string]uint32)
 				b.total = 0
+				b.judged = 0
+				b.layerJudged = make(map[string]int)
+				b.layerBlocked = make(map[string]int)
+				b.layerUs = make(map[string]int64)
 				return
+			}
+			if strings.HasPrefix(k, "layer_") {
+				if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+					parts := strings.Split(k, "_") // layer_<dns|sni|quic>_<judged|blocked|us_total>
+					if len(parts) == 4 && parts[2] == "us" && parts[3] == "total" {
+						if b.layerUs == nil {
+							b.layerUs = make(map[string]int64)
+						}
+						b.layerUs[parts[1]] = n
+					}
+					if len(parts) == 3 {
+						if parts[2] == "judged" {
+							b.layerJudged[parts[1]] = int(n)
+						}
+						if parts[2] == "blocked" {
+							b.layerBlocked[parts[1]] = int(n)
+						}
+					}
+				}
+			}
+			if k == "judged" {
+				if n, err := strconv.Atoi(v); err == nil && n > 0 {
+					b.judged = n
+				}
+			}
+			// fix54r37: total= is authoritative — eviction no longer
+			// deducts from total, so total can exceed the sum of the
+			// per-domain lines that survive in the file.
+			if k == "total" {
+				if n, err := strconv.Atoi(v); err == nil && n > b.total {
+					b.total = n
+				}
 			}
 			continue
 		}
-		// Domain lines: "domain count" (legacy, pre-1.0.4: no timestamp,
-		// lastSeen stays 0 and the panel shows "—") or
-		// "domain count unixtime" (current).
+		// Domain lines: "domain count" (legacy), "domain count unixtime",
+		// or "domain count unixtime uid" (fix54r54: 来源软件 uid).
 		fields := strings.Fields(line)
-		if len(fields) == 2 || len(fields) == 3 {
+		if len(fields) >= 2 && len(fields) <= 4 {
 			if n, err := strconv.Atoi(fields[1]); err == nil && n > 0 {
 				b.counts[fields[0]] = n
-				b.total += n
-				if len(fields) == 3 {
+				sumDomains += n
+				if len(fields) >= 3 {
 					if ts, err := strconv.ParseInt(fields[2], 10, 64); err == nil && ts > 0 {
 						b.lastSeen[fields[0]] = ts
+					}
+				}
+				if len(fields) == 4 {
+					if u, err := strconv.ParseUint(fields[3], 10, 32); err == nil && u > 0 {
+						if b.lastUID == nil {
+							b.lastUID = make(map[string]uint32)
+						}
+						b.lastUID[fields[0]] = uint32(u)
 					}
 				}
 			}
@@ -130,37 +213,131 @@ func (b *blockLog) loadStats() {
 	}
 }
 
-func (b *blockLog) record(domain string, uid uint32) {
-	b.mu.Lock()
-	if d := today(); d != b.day {
+// rollDayLocked resets today's counters on date change (caller holds mu).
+func (b *blockLog) rollDayLocked() {
+	now := time.Now()
+	if u := now.Unix(); u >= b.dayStart && u < b.dayEnd && b.dayEnd != 0 {
+		return // r47 fast path: still the same local day
+	}
+	if d := now.Format("2006-01-02"); d != b.day {
 		b.day = d
+		b.setDayBounds(now)
 		b.counts = make(map[string]int)
 		b.lastSeen = make(map[string]int64)
+		b.lastUID = make(map[string]uint32)
 		b.pending = make(map[string]int)
 		b.total = 0
+		b.judged = 0
+		b.layerJudged = make(map[string]int)
+		b.layerBlocked = make(map[string]int)
+		b.layerUs = make(map[string]int64)
+	} else {
+		b.setDayBounds(now) // same date, stale bounds (clock jump)
 	}
+}
+
+// recordJudged counts one judged decision (fix54r27 拦截率口径:
+// 今日拦截 total / 今日判定 judged; judged counts every DNS name and
+// every SNI/QUIC flow the daemon actually decided; exempt/loopback/
+// marked proxy traffic never enters a queue and is not counted).
+func (b *blockLog) recordJudged(blocked bool) { b.recordJudgedLayer("dns", blocked) }
+
+// fix54r33: 分层拦截率（dns/sni/quic 各自 judged/blocked，持久化）。
+func (b *blockLog) recordJudgedLayer(layer string, blocked bool) {
+	b.recordJudgedLayerTimed(layer, blocked, 0)
+}
+
+// fix54r35: 带判定耗时（µs）的分层计数，面板显示每层均时。
+func (b *blockLog) recordJudgedLayerTimed(layer string, blocked bool, us int64) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.rollDayLocked()
+	if layer != "doh" {
+		b.judged++
+	} // r41: DoH端点单独口径不虚高总率
+	if b.layerJudged == nil {
+		b.layerJudged = make(map[string]int)
+		b.layerBlocked = make(map[string]int)
+	}
+	if b.layerUs == nil {
+		b.layerUs = make(map[string]int64)
+	}
+	b.layerUs[layer] += us
+	b.layerJudged[layer]++
+	if blocked {
+		b.layerBlocked[layer]++
+	}
+	// fix54r37: reserve the flush slot inside the lock so a burst
+	// of concurrent records triggers one flush, not one per record
+	// queueing on flushMu in the packet path.
+	due := b.lastFlush.IsZero() || time.Since(b.lastFlush) >= statsFlushInterval
+	if due {
+		b.lastFlush = time.Now()
+	}
+	rules, white := b.lastRules, b.lastWhite
+	b.mu.Unlock()
+	if due {
+		b.flushAsync(rules, white) // r41: IO off packet path
+	}
+}
+
+func (b *blockLog) judgedToday() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rollDayLocked()
+	return b.judged
+}
+
+// observeMaxKeys hard-caps the in-memory observe aggregation
+// (fix54r37): hour x domain x uid keys grew without bound between
+// 5-minute flushes on a busy device. New keys past the cap are
+// dropped (counts/total unaffected).
+const observeMaxKeys = 20000
+const pendingMaxKeys = 5000
+
+func (b *blockLog) record(domain string, uid uint32) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.rollDayLocked()
 	if _, ok := b.counts[domain]; !ok && len(b.counts) >= maxCountDomains {
 		b.evictMinLocked()
 	}
 	b.counts[domain]++
 	b.lastSeen[domain] = time.Now().Unix()
-	b.pending[domain]++
+	if uid != 0 { // fix54r54: 来源软件（uid=0 未知不覆盖已知）
+		if b.lastUID == nil {
+			b.lastUID = make(map[string]uint32)
+		}
+		b.lastUID[domain] = uid
+	}
+	if _, ok := b.pending[domain]; ok || len(b.pending) < pendingMaxKeys {
+		b.pending[domain]++
+	}
 	b.total++
 	if b.observeOn {
 		u := uid
 		if !b.observeUID {
 			u = 0
 		}
-		b.observe[observeKey(time.Now(), domain, uint32(u))]++
+		k := observeKey(time.Now(), domain, uint32(u))
+		if _, ok := b.observe[k]; ok || len(b.observe) < observeMaxKeys {
+			b.observe[k]++
+		}
 	}
 	due := b.lastFlush.IsZero() || time.Since(b.lastFlush) >= statsFlushInterval
+	if due {
+		b.lastFlush = time.Now() // reserve inside lock (r37)
+	}
 	rules, white := b.lastRules, b.lastWhite
 	b.mu.Unlock()
 	if due {
-		// Write-through: blocked_stats reaches disk within ~2s of a block,
-		// not only on the 15s tick — a daemon restart inside the old window
-		// used to erase the newest 最近拦截 entries with it.
-		b.flush(rules, white)
+		// Write-through async (r41): stats reach disk within ~2s, but
+		// file IO never stalls the NFQUEUE verdict path.
+		b.flushAsync(rules, white)
 	}
 }
 
@@ -173,9 +350,12 @@ func (b *blockLog) evictMinLocked() {
 		}
 	}
 	if minDom != "" {
-		b.total -= b.counts[minDom]
+		// fix54r37: total is today's cumulative blocks and must not
+		// shrink when a domain is evicted from the top-500 table —
+		// the panel's 今日拦截 went backwards on busy days.
 		delete(b.counts, minDom)
 		delete(b.lastSeen, minDom)
+		delete(b.lastUID, minDom)
 	}
 }
 
@@ -227,13 +407,50 @@ func sortedRecent(counts map[string]int, lastSeen map[string]int64) []statEntry 
 
 // flush persists the counts file (always) and appends the pending batch to
 // the blocked.log detail log (only when logging is enabled).
+// flushAsync persists off the packet path (r41); flushMu serialises.
+// waitFlushAsync waits out in-flight async flushes. Holding
+// flushWGmu across Wait blocks new Add calls until the counter
+// drains (Done needs no lock) — WaitGroup Add concurrent with Wait
+// at counter zero is a data race (fix54r46, -race 实证).
+func (b *blockLog) waitFlushAsync() {
+	b.flushWGmu.Lock()
+	b.flushWG.Wait()
+	b.flushWGmu.Unlock()
+}
+
+func (b *blockLog) flushAsync(blockRules, whiteRules int) {
+	b.flushWGmu.Lock()
+	b.flushWG.Add(1)
+	b.flushWGmu.Unlock()
+	go func() { defer b.flushWG.Done(); b.flushNow(blockRules, whiteRules) }()
+}
+
 func (b *blockLog) flush(blockRules, whiteRules int) {
+	b.waitFlushAsync() // explicit flush (tick/shutdown/tests) sees async writes
+	b.flushNow(blockRules, whiteRules)
+}
+
+func (b *blockLog) flushNow(blockRules, whiteRules int) {
+	b.flushMu.Lock() // fix54r3
+	defer b.flushMu.Unlock()
 	b.mu.Lock()
 	b.lastRules, b.lastWhite = blockRules, whiteRules
 	b.lastFlush = time.Now()
 	pending := b.pending
 	b.pending = make(map[string]int)
-	day, total := b.day, b.total
+	day, total, judged := b.day, b.total, b.judged
+	lj := make(map[string]int, len(b.layerJudged))
+	for k, v := range b.layerJudged {
+		lj[k] = v
+	}
+	lb := make(map[string]int, len(b.layerBlocked))
+	for k, v := range b.layerBlocked {
+		lb[k] = v
+	}
+	lu := make(map[string]int64, len(b.layerUs))
+	for k, v := range b.layerUs {
+		lu[k] = v
+	}
 	counts := make(map[string]int, len(b.counts))
 	for d, n := range b.counts {
 		counts[d] = n
@@ -242,9 +459,13 @@ func (b *blockLog) flush(blockRules, whiteRules int) {
 	for d, ts := range b.lastSeen {
 		lastSeen[d] = ts
 	}
+	lastUID := make(map[string]uint32, len(b.lastUID))
+	for d, u := range b.lastUID {
+		lastUID[d] = u
+	}
 	b.mu.Unlock()
 
-	b.writeStats(day, total, counts, lastSeen, blockRules, whiteRules)
+	b.writeStats(day, total, judged, counts, lastSeen, lastUID, blockRules, whiteRules, lj, lb, lu)
 
 	if len(pending) == 0 || !loggingOn.Load() {
 		return
@@ -288,15 +509,22 @@ func observeKey(t time.Time, domain string, uid uint32) string {
 // new records leaves the file byte-identical. Atomic via tmp+rename;
 // the panel reads it through `get-observe`, never directly.
 func (b *blockLog) flushObserve() {
+	b.waitFlushAsync() // r41
+	b.flushMu.Lock()   // fix54r3: serialise with flush()
+	defer b.flushMu.Unlock()
 	b.mu.Lock()
 	if !b.observeOn {
 		b.mu.Unlock()
 		return
 	}
-	delta := b.observe
-	b.observe = make(map[string]int)
+	// fix54r3: snapshot the delta, do NOT clear it yet — it is
+	// subtracted only after the merged file is safely renamed, so a
+	// failed write retries next tick instead of losing the counts.
+	delta := make(map[string]int, len(b.observe))
+	for k, n := range b.observe {
+		delta[k] = n
+	}
 	keepDays := b.observeKeepDays
-	b.lastObserveFlush = time.Now()
 	b.mu.Unlock()
 	if len(delta) == 0 {
 		return
@@ -350,10 +578,26 @@ func (b *blockLog) flushObserve() {
 	for _, k := range keys {
 		fmt.Fprintf(&sb, "%s\t%d\n", k, merged[k])
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(sb.String()), 0644); err == nil {
-		_ = os.Rename(tmp, path)
+	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid()) // fix54r3
+	if err := os.WriteFile(tmp, []byte(sb.String()), 0644); err != nil {
+		return // fix54r3: delta kept for the next attempt
 	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return // fix54r3: delta kept for the next attempt
+	}
+	// fix54r3: write succeeded — subtract exactly the snapshot, so
+	// records that landed during the write survive for next time.
+	b.mu.Lock()
+	for k, n := range delta {
+		if b.observe[k] <= n {
+			delete(b.observe, k)
+		} else {
+			b.observe[k] -= n
+		}
+	}
+	b.lastObserveFlush = time.Now()
+	b.mu.Unlock()
 }
 
 // flushObserveIfDue is the slow tick's 5-minute trigger. The zero
@@ -371,13 +615,18 @@ func (b *blockLog) flushObserveIfDue() {
 // (date/total/unique/rules/whitelist), then "domain count unixtime" lines,
 // most recently blocked first — the file order IS the panel's 最近拦截
 // order (the panel re-sorts client-side as well).
-func (b *blockLog) writeStats(day string, total int, counts map[string]int, lastSeen map[string]int64, blockRules, whiteRules int) {
+func (b *blockLog) writeStats(day string, total, judged int, counts map[string]int, lastSeen map[string]int64, lastUID map[string]uint32, blockRules, whiteRules int, layerJudged, layerBlocked map[string]int, layerUs map[string]int64) {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "date=%s\ntotal=%d\nunique=%d\nrules=%d\nwhitelist=%d\n", day, total, len(counts), blockRules, whiteRules)
-	for _, e := range sortedRecent(counts, lastSeen) {
-		fmt.Fprintf(&sb, "%s %d %d\n", e.domain, e.count, e.last)
+	fmt.Fprintf(&sb, "date=%s\ntotal=%d\njudged=%d\nunique=%d\nrules=%d\nwhitelist=%d\n", day, total, judged, len(counts), blockRules, whiteRules)
+	for _, layer := range []string{"dns", "sni", "quic"} { // fix54r33 分层
+		fmt.Fprintf(&sb, "layer_%s_judged=%d\nlayer_%s_blocked=%d\nlayer_%s_us_total=%d\n", layer, layerJudged[layer], layer, layerBlocked[layer], layer, layerUs[layer])
 	}
-	tmp := filepath.Join(b.dir, statsFileName+".tmp")
+	for _, e := range sortedRecent(counts, lastSeen) {
+		fmt.Fprintf(&sb, "%s %d %d %d\n", e.domain, e.count, e.last, lastUID[e.domain]) // fix54r54 第4列来源uid
+	}
+	// fix54r3: tmp name carries the pid so a second process (or a
+	// leftover from a crashed one) never shares the staging file.
+	tmp := filepath.Join(b.dir, fmt.Sprintf("%s.tmp.%d", statsFileName, os.Getpid()))
 	if err := os.WriteFile(tmp, []byte(sb.String()), 0644); err == nil {
 		os.Rename(tmp, filepath.Join(b.dir, statsFileName))
 	}

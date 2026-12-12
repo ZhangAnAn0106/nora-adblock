@@ -42,13 +42,10 @@ func TestFastTickRequestsStopOnEnabledOff(t *testing.T) {
 		return dir
 	}
 	newDaemon := func(stopped *bool) *daemon {
-		return &daemon{
-			cfg:    DefaultConfig(), // started enabled, all filters on
-			exempt: map[int]bool{0: true},
-			requestStop: func() {
-				*stopped = true
-			},
-		}
+		d := daemonWithConfig(DefaultConfig()) // fix54r3; started enabled
+		d.exempt = map[int]bool{0: true}
+		d.requestStop = func() { *stopped = true }
+		return d
 	}
 
 	stopped := false

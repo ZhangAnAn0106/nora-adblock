@@ -1,3 +1,14 @@
+# 1.4.2-fix54r60 更新日志
+
+fix54 审查修复版 r2–r60 汇总上传（versionCode 113，未发 Release，update.json 仍指向 1.4.0）。
+逐轮明细见 `docs/changelog/CHANGELOG-1.4.2-fix54r*.md`。
+
+要点：6 个 P0 修复、QUIC Initial 解密修复、DNS 全量捕获、IP 层 ipset 内置后端
+（与 BoxProxy eBPF 共存）、云端更新看门狗与多源取新、拦截率真实口径、
+红果/动漫共和国/抖音商城 safety 放行、拦截名单按软件分组、面板全液态玻璃+背景图。
+
+---
+
 # 1.4.0 更新日志
 
 ## 一、1.3.9 审计修复

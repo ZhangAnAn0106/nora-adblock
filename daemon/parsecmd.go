@@ -20,20 +20,48 @@ package main
 // The per-line logic mirrors adblock.sh parse_rules_file step for step;
 // do NOT reuse parseAdGuardDomain here — it strips "@@" alone (awk does
 // not) and caps label length at 63 (awk does not).
+// fix54r7 deliberate divergence: a plain rule that is exactly a
+// protected key-app bare domain (protectedBareDomains in list.go,
+// e.g. "||gifshow.com^") is dropped here, so a cloud list can never
+// whole-domain-block Kuaishou/Douyin/WeChat/etc.; subdomains are
+// kept. The drop count goes to stderr and dropped lines are not
+// counted in plain=<n>, so the stdout contract is unchanged.
+// fix54r46: $important is preserved as a leading '!' marker in the
+// plain/wild outputs ("!ads.example.com", "!*ads.example.com*") so the
+// daemon ladder can rank it above cloud allow (allow-important above
+// block-important); $badfilter lines are dropped outright (they used
+// to become plain block rules — the exact opposite of their meaning).
+// Shared-suffix bare entries (cloudfront.net/github.io/com.cn...) and
+// wildcards effectively whole-domain-matching a protected domain
+// ("*gifshow.com*") are dropped here too, mirroring list.go guards.
+// fix54r3 (P1-4) deliberate divergence: too-broad wildcards ("*com*",
+// "*.com", "*a*") are now rejected here via validWildcardPattern
+// (list.go) even though the awk parser still accepts them; the awk
+// parser in adblock.sh must gain the same check or the fallback path
+// reintroduces blanket-block rules. Until then the Go/awk equivalence
+// test will differ on lists containing such lines (the real cloud
+// blacklist has two: "*ad*qm*", "*ks.qm*.com").
 
 import (
 	"bufio"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
 // mirrorRuleLine parses one rule line exactly like the awk parser.
 // Returns (domain, isWild, ok). ok=false means the line yields nothing.
 func mirrorRuleLine(line string) (string, bool, bool) {
+	d, isWild, _, ok := mirrorRuleLineFull(line)
+	return d, isWild, ok
+}
+
+// mirrorRuleLineFull additionally reports $important (fix54r46).
+func mirrorRuleLineFull(line string) (string, bool, bool, bool) {
 	s := strings.Trim(line, " \t\v\f\r")
 	if s == "" || s[0] == '!' || s[0] == '#' {
-		return "", false, false
+		return "", false, false, false
 	}
 	// Prefix strip, awk order: "@@||" then "||" then "|".
 	if strings.HasPrefix(s, "@@||") {
@@ -42,6 +70,19 @@ func mirrorRuleLine(line string) (string, bool, bool) {
 		s = s[2:]
 	} else if strings.HasPrefix(s, "|") {
 		s = s[1:]
+	}
+	// fix54r46: options after '$' — $badfilter drops the line,
+	// $important is preserved (exact comma tokens; ~important is not).
+	important := false
+	if i := strings.IndexByte(s, '$'); i >= 0 {
+		for _, opt := range strings.Split(s[i+1:], ",") {
+			switch strings.TrimSpace(strings.ToLower(opt)) {
+			case "badfilter":
+				return "", false, false, false
+			case "important":
+				important = true
+			}
+		}
 	}
 	// Cut at the first '^' and the first '$'.
 	if i := strings.IndexByte(s, '^'); i >= 0 {
@@ -63,10 +104,10 @@ func mirrorRuleLine(line string) (string, bool, bool) {
 	case len(fields) == 1:
 		d = fields[0]
 	default:
-		return "", false, false
+		return "", false, false, false
 	}
 	if d == "" {
-		return "", false, false
+		return "", false, false, false
 	}
 	d = strings.ToLower(d)
 	// Strip one trailing dot, then a leading "*." (||*.domain^ is a
@@ -78,42 +119,27 @@ func mirrorRuleLine(line string) (string, bool, bool) {
 		d = d[2:]
 	}
 	if strings.Contains(d, "/") {
-		return "", false, false
+		return "", false, false, false
 	}
 	if strings.Contains(d, "*") {
 		if !validWildcardAwk(d) {
-			return "", false, false
+			return "", false, false, false
 		}
-		return d, true, true
+		return d, true, important, true
 	}
 	if !validPlainDomainAwk(d) {
-		return "", false, false
+		return "", false, false, false
 	}
-	return d, false, true
+	return d, false, important, true
 }
 
-// validWildcardAwk mirrors the awk wildcard branch: charset [a-z0-9.*-],
-// not all '*', contains at least one letter/digit after removing '*',
-// at most 253 chars.
+// validWildcardAwk mirrors the awk wildcard branch (charset
+// [a-z0-9.*-], at most 253 chars, some alnum literal) plus the
+// fix54r3 (P1-4) anti-blanket-block boundary in validWildcardPattern
+// (list.go), shared with normalizeWildcard so the parse-time and
+// load-time gates cannot drift apart.
 func validWildcardAwk(d string) bool {
-	if len(d) > 253 {
-		return false
-	}
-	allStar := true
-	hasAlnum := false
-	for i := 0; i < len(d); i++ {
-		c := d[i]
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '*' || c == '-') {
-			return false
-		}
-		if c != '*' {
-			allStar = false
-		}
-		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
-			hasAlnum = true
-		}
-	}
-	return !allStar && hasAlnum
+	return validWildcardPattern(d)
 }
 
 // validPlainDomainAwk mirrors the awk plain regex exactly:
@@ -155,19 +181,28 @@ func parseRulesFileGo(input, plainOut, wildOut string) (int, int, error) {
 	plainSeen := make(map[string]bool)
 	wildSeen := make(map[string]bool)
 	plainN, wildN := 0, 0
+	droppedBare := 0 // fix54r7
 
-	plainTmp := plainOut + ".tmp"
-	wildTmp := wildOut + ".tmp"
-	pf, err := os.Create(plainTmp)
+	// fix54r3 (P2): temp outputs use os.CreateTemp (O_CREATE|O_EXCL,
+	// random suffix) in the target directory instead of the fixed
+	// "<out>.tmp" name, which a pre-planted symlink could redirect
+	// (truncating an arbitrary file) and concurrent runs could share.
+	pf, err := os.CreateTemp(filepath.Dir(plainOut), filepath.Base(plainOut)+".tmp-*")
 	if err != nil {
 		return 0, 0, err
 	}
-	wf, err := os.Create(wildTmp)
+	plainTmp := pf.Name()
+	wf, err := os.CreateTemp(filepath.Dir(wildOut), filepath.Base(wildOut)+".tmp-*")
 	if err != nil {
 		pf.Close()
 		os.Remove(plainTmp)
 		return 0, 0, err
 	}
+	wildTmp := wf.Name()
+	// CreateTemp makes 0600 files; the outputs were 0644 under
+	// os.Create and the shell reads them back, so restore that.
+	_ = pf.Chmod(0644)
+	_ = wf.Chmod(0644)
 	pw := bufio.NewWriter(pf)
 	ww := bufio.NewWriter(wf)
 
@@ -175,9 +210,23 @@ func parseRulesFileGo(input, plainOut, wildOut string) (int, int, error) {
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	scanErr := error(nil)
 	for sc.Scan() {
-		d, isWild, ok := mirrorRuleLine(sc.Text())
+		d, isWild, important, ok := mirrorRuleLineFull(sc.Text())
 		if !ok {
 			continue
+		}
+		// fix54r7: bare whole-domain guard (plain rules).
+		// fix54r46: shared-suffix bare guard (plain) and
+		// whole-domain-equivalent wildcard guard (wild).
+		if !isWild && (isProtectedBareDomain(d) || isSharedSuffixBare(d)) {
+			droppedBare++
+			continue
+		}
+		if isWild && wildcardEquivalentProtected(d) {
+			droppedBare++
+			continue
+		}
+		if important {
+			d = "!" + d // fix54r46 marker, daemon ladder reads it
 		}
 		if isWild {
 			wildN++
@@ -225,6 +274,11 @@ func parseRulesFileGo(input, plainOut, wildOut string) (int, int, error) {
 	if err := os.Rename(wildTmp, wildOut); err != nil {
 		os.Remove(wildTmp)
 		return 0, 0, err
+	}
+	if droppedBare > 0 {
+		// fix54r7: observable on stderr; stdout stays
+		// "plain=<n> wild=<nw>" for the shell's $(...).
+		fmt.Fprintf(os.Stderr, "parse-rules: dropped %d guard rule(s) (protected/shared bare or whole-domain wildcard)\n", droppedBare)
 	}
 	return plainN, wildN, nil
 }

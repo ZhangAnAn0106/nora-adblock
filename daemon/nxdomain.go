@@ -81,7 +81,7 @@ func udpChecksumIPv6(src, dst net.IP, udp []byte) uint16 {
 // buildNXDOMAINResponse crafts an NXDOMAIN reply for an outgoing UDP
 // DNS query. ok=false means "cannot build" — the caller must Drop.
 func buildNXDOMAINResponse(orig []byte, pi pktInfo) ([]byte, bool) {
-	if !pi.udp || pi.dstPort != 53 || len(pi.payload) < 12 {
+	if !pi.udp || (pi.dstPort != 53 && pi.dstPort != 5353) || len(pi.payload) < 12 { // r49 alt DNS port
 		return nil, false
 	}
 	msg := pi.payload
@@ -105,7 +105,7 @@ func buildNXDOMAINResponse(orig []byte, pi pktInfo) ([]byte, bool) {
 
 	udpLen := 8 + dnsLen
 	udp := make([]byte, udpLen)
-	binary.BigEndian.PutUint16(udp[0:2], 53)
+	binary.BigEndian.PutUint16(udp[0:2], pi.dstPort) // r49: answer from the queried port (53/5353)
 	binary.BigEndian.PutUint16(udp[2:4], pi.srcPort)
 	binary.BigEndian.PutUint16(udp[4:6], uint16(udpLen))
 	binary.BigEndian.PutUint16(udp[6:8], 0)
@@ -120,7 +120,7 @@ func buildNXDOMAINResponse(orig []byte, pi pktInfo) ([]byte, bool) {
 		pkt[0] = 0x45
 		pkt[1] = orig[1] // TOS
 		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
-		copy(pkt[4:6], orig[4:6]) // ID
+		copy(pkt[4:6], orig[4:6])                    // ID
 		binary.BigEndian.PutUint16(pkt[6:8], 0x4000) // DF
 		pkt[8] = 64
 		pkt[9] = protoUDP

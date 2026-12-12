@@ -108,10 +108,17 @@ func TestNewSwitchesParsed(t *testing.T) {
 	if len(cfg.QUICExemptPkgs) != 2 || cfg.QUICExemptPkgs[0] != "com.example.game" || cfg.QUICExemptPkgs[1] != "com.other.app" {
 		t.Errorf("QUIC_EXEMPT_PACKAGES parsed as %v", cfg.QUICExemptPkgs)
 	}
-	// bad boolean values stay off (v == "1" only)
-	cfg = loadConfig(writeConfig(t, dir, "DOT_FILTER=yes\nDOH_FILTER=2\n"))
+	// fix54r3 (P1-9): bad boolean values keep the DEFAULT, they no
+	// longer silently mean "off". DOT_FILTER/DOH_FILTER default off,
+	// so they stay off; DOH_WATCH/SNI_REASM default on, so a typo
+	// must leave them on (the old v == "1" turned them off).
+	t.Setenv("NORA_ADBLOCK_DIR", dir)
+	cfg = loadConfig(writeConfig(t, dir, "DOT_FILTER=yes\nDOH_FILTER=2\nDOH_WATCH=yes\nSNI_REASM=\n"))
 	if cfg.DOTFilter || cfg.DOHFilter {
-		t.Error("non-\"1\" boolean values must parse as false")
+		t.Error("illegal boolean values must keep the default (off here)")
+	}
+	if !cfg.DOHWatch || !cfg.SNIReasm {
+		t.Error("illegal/empty boolean values must keep the default (on here), not silently turn off")
 	}
 }
 

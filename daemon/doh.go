@@ -22,10 +22,14 @@ var (
 func noteBadDoHNet(cidr string) {
 	badDoHNetMu.Lock()
 	seen := badDoHNetSeen[cidr]
-	badDoHNetSeen[cidr] = true
+	if len(badDoHNetSeen) < 256 { // fix54r37: hard cap
+		badDoHNetSeen[cidr] = true
+	} else {
+		seen = true // table full: suppress rather than grow/log forever
+	}
 	badDoHNetMu.Unlock()
 	if !seen {
-		logf("doh_nets.txt: ignoring %q (IPv4 needs /24-/32, IPv6 needs /64-/128)", cidr)
+		logf("doh_nets.txt: ignoring %q (IPv4 needs /24-/32, IPv6 needs /64-/128, no unspecified/loopback/link-local/multicast)", cidr)
 	}
 }
 
@@ -93,6 +97,20 @@ func validCIDR(s string, v6 bool) bool {
 	if err != nil {
 		return false
 	}
+	// fix54r3 (P2): never install a REJECT rule for unspecified /
+	// loopback / link-local / multicast destinations. The prefix
+	// floors already exclude the wide forms (0.0.0.0/0, ::/0,
+	// 127.0.0.0/8, 169.254.0.0/16, fe80::/10), but narrow forms
+	// inside the floors (127.0.0.1/32, ::1/128, fe80::1/128,
+	// 169.254.1.0/24, 0.0.0.0/32) passed before and would break
+	// local traffic. Unmap first so an IPv4-mapped loopback
+	// ("::ffff:127.0.0.1") is caught too. Private LAN ranges stay
+	// allowed (a LAN DoH endpoint is a legitimate target).
+	a := p.Addr().Unmap()
+	if a.IsUnspecified() || a.IsLoopback() || a.IsLinkLocalUnicast() ||
+		a.IsLinkLocalMulticast() || a.IsMulticast() {
+		return false
+	}
 	if v6 {
 		if p.Addr().Is4() {
 			return false
@@ -118,12 +136,17 @@ func newDoHRecorder(dir string) *dohRecorder {
 }
 
 func (r *dohRecorder) record(name string, uid uint32) {
+	if r == nil {
+		return
+	}
 	now := time.Now()
 	bucket := now.Truncate(time.Hour)
 	key := name + "|" + strconv.FormatInt(bucket.Unix(), 10)
+	// fix54r37: reserve the hour slot under the lock, file IO outside
+	// it — record() runs in the packet decision path.
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if _, seen := r.lastAt[key]; seen {
+		r.mu.Unlock()
 		return
 	}
 	r.lastAt[key] = now
@@ -133,7 +156,11 @@ func (r *dohRecorder) record(name string, uid uint32) {
 				delete(r.lastAt, k)
 			}
 		}
+		if len(r.lastAt) > 4096 { // hard cap: still full of fresh keys
+			r.lastAt = map[string]time.Time{key: now}
+		}
 	}
+	r.mu.Unlock()
 	f, err := os.OpenFile(r.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return

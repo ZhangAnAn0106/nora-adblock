@@ -76,10 +76,8 @@ func TestSyncSwitchesDetectsFilterChanges(t *testing.T) {
 	loggingOn.Store(true)
 	defer loggingOn.Store(true)
 
-	d := &daemon{
-		cfg:    DefaultConfig(), // dns/sni/quic/logging on
-		exempt: map[int]bool{0: true},
-	}
+	d := daemonWithConfig(DefaultConfig()) // fix54r3; dns/sni/quic/logging on
+	d.exempt = map[int]bool{0: true}
 
 	nc := DefaultConfig()
 	if d.syncSwitches(nc) {
@@ -90,7 +88,7 @@ func TestSyncSwitchesDetectsFilterChanges(t *testing.T) {
 	if !d.syncSwitches(nc) {
 		t.Fatal("QUIC flip not detected")
 	}
-	if d.cfg.QUICFilter {
+	if d.config().QUICFilter { // fix54r3
 		t.Fatal("daemon config not updated after QUIC flip")
 	}
 	if d.syncSwitches(nc) {
@@ -102,7 +100,7 @@ func TestSyncSwitchesDetectsFilterChanges(t *testing.T) {
 	if !d.syncSwitches(nc) {
 		t.Fatal("DNS/SNI flip not detected")
 	}
-	if d.cfg.DNSFilter || d.cfg.SNIFilter {
+	if d.config().DNSFilter || d.config().SNIFilter { // fix54r3
 		t.Fatal("daemon config not updated after DNS/SNI flip")
 	}
 

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func setLogging(t *testing.T, on bool) {
@@ -144,5 +145,14 @@ func TestDomainCapEvictsLeastHit(t *testing.T) {
 	}
 	if got := b.countOf("keep.example.com"); got != 5 {
 		t.Errorf("most-hit domain must survive eviction, countOf=%d, want 5", got)
+	}
+}
+
+func TestFormatLogTimestampClockNotReady(t *testing.T) {
+	if got := formatLogTimestamp(time.Date(1970, 5, 29, 0, 31, 2, 0, time.UTC)); len(got) < 15 || got[:15] != "clock-not-ready" {
+		t.Fatalf("1970 timestamp not guarded: %q", got)
+	}
+	if got := formatLogTimestamp(time.Date(2026, 12, 12, 17, 16, 34, 0, time.UTC)); got != "2026-12-12 17:16:34" {
+		t.Fatalf("normal timestamp changed: %q", got)
 	}
 }

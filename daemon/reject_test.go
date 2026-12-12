@@ -63,14 +63,16 @@ func TestVerifyRulesDetectsMissingReject(t *testing.T) {
 		t.Fatal(err)
 	}
 	mangleOnly := "#!/bin/sh\necho '-N NORA_ADBLOCK'\necho '-A NORA_ADBLOCK -p tcp --dport 443 -j NFQUEUE --queue-num 1'\n"
-	both := "#!/bin/sh\ncase \"$*\" in\n  *filter*) echo '-N NORA_ADBLOCK_REJ'; echo '-A NORA_ADBLOCK_REJ -p udp --dport 443 -j REJECT'; echo '-A NORA_ADBLOCK_REJ -p tcp --dport 443 -d 1.2.3.4/32 -j REJECT';;\n  *) echo '-N NORA_ADBLOCK'; echo '-A NORA_ADBLOCK -p udp --dport 53 -j NFQUEUE --queue-num 0'; echo '-A NORA_ADBLOCK -p tcp --dport 53 -j NFQUEUE --queue-num 0'; echo '-A NORA_ADBLOCK -p tcp --dport 443 -j NFQUEUE --queue-num 1';;\nesac\n"
+	// r50 counts: mangle 5 DNS (53+5353+5355) + 14 DoH (sniPorts)
+	// NFQUEUE; filter len(quicPorts)=6 + 14 DoH-net REJECTs (1 CIDR).
+	both := "#!/bin/sh\ncase \"$*\" in\n  *filter*) echo '-N NORA_ADBLOCK_REJ'; for i in $(seq 1 20); do echo '-A NORA_ADBLOCK_REJ -p udp --dport 443 -j REJECT'; done;;\n  *) echo '-N NORA_ADBLOCK'; for i in $(seq 1 19); do echo '-A NORA_ADBLOCK -p tcp --dport 443 -j NFQUEUE --queue-num 1'; done;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(fake, "iptables"), []byte(mangleOnly), 0755); err != nil {
 		t.Fatal(err)
 	}
 	cfg := DefaultConfig()
 	cfg.DOHFilter = true
 	cfg.QUICMode = 1
-	cfg.SNIFilter = false // keep the expected NFQUEUE count at 2 (DNS only)
+	cfg.SNIFilter = false // NFQUEUE count = 5 DNS + 14 DoH (r50)
 	if fail := verifyRulesFake(t, fake, cfg); fail == 0 {
 		t.Fatal("verifyRules did not notice a missing REJECT chain")
 	}

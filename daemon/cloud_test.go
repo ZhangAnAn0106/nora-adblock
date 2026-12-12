@@ -83,11 +83,12 @@ func TestLoadDomainFileAdGuardLines(t *testing.T) {
 
 func TestSafetyWhitelistPriority(t *testing.T) {
 	dir := t.TempDir()
-	writeList(t, dir, "blocklist.txt", "qq.com\nads.example.com\n")
+	// fix54r7: bare qq.com is dropped by the guard; use qqcdn.com.
+	writeList(t, dir, "blocklist.txt", "qqcdn.com\nads.example.com\n")
 	writeList(t, dir, "whitelist.txt", "cloud-allowed.example.com\n")
 	writeList(t, dir, "user_blocklist.txt", "weixin.qq.com\nuserblocked.net\n")
 	writeList(t, dir, "user_whitelist.txt", "ads.example.com\n")
-	writeList(t, dir, "safety_whitelist.txt", "weixin.qq.com\ntmgp.qq.com\n")
+	writeList(t, dir, "safety_whitelist.txt", "weixin.qq.com\ntmgp.qqcdn.com\n")
 
 	lm := NewListManager(dir)
 	if !lm.ReloadIfChanged() {
@@ -98,10 +99,10 @@ func TestSafetyWhitelistPriority(t *testing.T) {
 		// a payment/login domain can never be false-blocked by the cloud.
 		"weixin.qq.com":       false,
 		"login.weixin.qq.com": false,
-		// safety fuse beats the cloud blocklist (qq.com is blocked, but
-		// tmgp.qq.com is a game-login domain under it).
-		"tmgp.qq.com":       false,
-		"login.tmgp.qq.com": false,
+		// safety fuse beats the cloud blocklist (qqcdn.com is blocked, but
+		// tmgp.qqcdn.com is a game-login domain under it).
+		"tmgp.qqcdn.com":       false,
+		"login.tmgp.qqcdn.com": false,
 		// user whitelist still beats everything, safety included.
 		"ads.example.com": false,
 		// cloud whitelist beats the user blocklist? No: user block is
@@ -112,7 +113,7 @@ func TestSafetyWhitelistPriority(t *testing.T) {
 		// user blocklist blocks on its own.
 		"userblocked.net": true,
 		// cloud blocklist blocks.
-		"other.qq.com": true,
+		"other.qqcdn.com": true,
 		// untouched.
 		"unrelated.org": false,
 	}
@@ -125,12 +126,12 @@ func TestSafetyWhitelistPriority(t *testing.T) {
 	// user whitelist beats the safety fuse itself (explicit user choice
 	// always wins): put a safety domain in the user blocklist AND the
 	// user whitelist and it must stay allowed.
-	writeList(t, dir, "user_whitelist.txt", "ads.example.com\ntmgp.qq.com\n")
+	writeList(t, dir, "user_whitelist.txt", "ads.example.com\ntmgp.qqcdn.com\n")
 	bumpMtime(t, dir, "user_whitelist.txt")
 	if !lm.ReloadIfChanged() {
 		t.Fatal("reload after edit not detected")
 	}
-	if lm.Blocked("tmgp.qq.com") {
+	if lm.Blocked("tmgp.qqcdn.com") {
 		t.Error("user whitelist must beat the safety fuse")
 	}
 

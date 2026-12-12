@@ -17,15 +17,15 @@ func join(cmds [][]string) string {
 
 func quicCfg(mode int) Config {
 	return Config{
-		Enabled:          true,
-		DNSFilter:        false,
-		SNIFilter:        false,
-		QUICFilter:       true,
-		QUICMode:         mode,
-		QUICExemptPkgs:   nil,
-		DOTFilter:        false,
-		DOHFilter:        false,
-		ProxyMarks:       nil,
+		Enabled:            true,
+		DNSFilter:          false,
+		SNIFilter:          false,
+		QUICFilter:         true,
+		QUICMode:           mode,
+		QUICExemptPkgs:     nil,
+		DOTFilter:          false,
+		DOHFilter:          false,
+		ProxyMarks:         nil,
 		CloudIntervalHours: 24,
 	}
 }

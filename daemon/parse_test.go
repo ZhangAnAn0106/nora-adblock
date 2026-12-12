@@ -67,11 +67,11 @@ func buildClientHello(sni string) []byte {
 	ext = append(ext, sn...)
 	exts := append([]byte{byte(len(ext) >> 8), byte(len(ext))}, ext...)
 
-	body := []byte{0x03, 0x03}          // client version
+	body := []byte{0x03, 0x03}               // client version
 	body = append(body, make([]byte, 32)...) // random
-	body = append(body, 0)              // session id len
-	body = append(body, 0, 2, 0x13, 0x01) // cipher suites
-	body = append(body, 1, 0)           // compression
+	body = append(body, 0)                   // session id len
+	body = append(body, 0, 2, 0x13, 0x01)    // cipher suites
+	body = append(body, 1, 0)                // compression
 	body = append(body, exts...)
 
 	hs := []byte{0x01, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}

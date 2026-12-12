@@ -71,14 +71,16 @@ func TestNormalizeWildcard(t *testing.T) {
 		"@@||*m*.360buyimg.com^": "*m*.360buyimg.com",
 		"*snssdk*":               "*snssdk*",
 		"||dun.163*":             "dun.163*",
-		"||*ad*qm*":              "*ad*qm*",
-		"  *TOUTIAO*  ":          "*toutiao*",
+		// fix54r3 (P1-4): longest literal segment < 3 is rejected
+		// (was kept); "*ad*qumao*" style rules still pass.
+		"||*ad*qm*":     "",
+		"  *TOUTIAO*  ": "*toutiao*",
 		// rejected: regex rules, no literal text, bad characters
-		"@@/.*weixin.*/": "",
-		"*":               "",
-		"**":              "",
-		"*.*":             "",
-		"||*foo_bar.com^": "",
+		"@@/.*weixin.*/":    "",
+		"*":                 "",
+		"**":                "",
+		"*.*":               "",
+		"||*foo_bar.com^":   "",
 		"plain.example.com": "plain.example.com", // no "*": kept, Add() drops it
 	}
 	for in, want := range cases {
@@ -105,9 +107,13 @@ func TestWildcardSetAddDropsPlain(t *testing.T) {
 
 func TestWildcardPriority(t *testing.T) {
 	dir := t.TempDir()
-	writeList(t, dir, "blocklist.txt", "qq.com\n")
-	writeList(t, dir, "whitelist.txt", "i.snssdk.com\napi.snssdk.com\n")
-	writeList(t, dir, "block_wildcard.txt", "*snssdk*\n*qq*\n")
+	// fix54r7: bare qq.com is dropped by the guard; use qqcdn.com.
+	writeList(t, dir, "blocklist.txt", "qqcdn.com\n")
+	writeList(t, dir, "whitelist.txt", "i.adsdk.com\napi.adsdk.com\n")
+	// fix54r3: "*qq*" rejected as too broad; fix54r46: "*snssdk*"
+	// dropped as whole-domain-equivalent over a protected domain,
+	// so the substring slot uses a non-protected family.
+	writeList(t, dir, "block_wildcard.txt", "*adsdk*\n*qqcdn*\n")
 	writeList(t, dir, "allow_wildcard.txt", "*weixin*\n")
 	writeList(t, dir, "user_blocklist.txt", "")
 	writeList(t, dir, "user_whitelist.txt", "")
@@ -122,16 +128,16 @@ func TestWildcardPriority(t *testing.T) {
 	}
 	checks := map[string]bool{
 		// cloud allow (plain) beats cloud block wildcard
-		"i.snssdk.com":   false,
-		"api.snssdk.com": false,
+		"i.adsdk.com":   false,
+		"api.adsdk.com": false,
 		// cloud block wildcard blocks what plain lists miss
-		"other.snssdk.com": true,
-		"log.snssdk.com":   true,
+		"other.adsdk.com": true,
+		"log.adsdk.com":   true,
 		// cloud allow wildcard beats cloud block (plain and wild)
 		"a.weixin.qq.com": false,
 		"weixin.qq.com":   false,
 		// plain block still works alongside wildcards
-		"other.qq.com": true,
+		"other.qqcdn.com": true,
 		// untouched
 		"unrelated.org": false,
 	}
@@ -142,7 +148,7 @@ func TestWildcardPriority(t *testing.T) {
 	}
 
 	// hot reload of the wildcard files
-	writeList(t, dir, "block_wildcard.txt", "*snssdk*\n*qq*\n*newad*\n")
+	writeList(t, dir, "block_wildcard.txt", "*adsdk*\n*qqcdn*\n*newad*\n")
 	bumpMtime(t, dir, "block_wildcard.txt")
 	if !lm.ReloadIfChanged() {
 		t.Fatal("reload after wildcard edit not detected")
@@ -150,17 +156,19 @@ func TestWildcardPriority(t *testing.T) {
 	if !lm.Blocked("x.newad.net") {
 		t.Error("x.newad.net should be blocked after wildcard reload")
 	}
-	// a deleted wildcard file reloads as empty
+	// fix54r3 (P1-7): a deleted wildcard file keeps the previous
+	// set (was: reloaded as empty, unblocking everything) and the
+	// disappearance alone is not reported as a change.
 	if err := os.Remove(filepath.Join(dir, "block_wildcard.txt")); err != nil {
 		t.Fatal(err)
 	}
-	if !lm.ReloadIfChanged() {
-		t.Fatal("reload after wildcard delete not detected")
+	if lm.ReloadIfChanged() {
+		t.Error("wildcard file removal must not report a change (old set kept)")
 	}
-	if lm.Blocked("other.snssdk.com") {
-		t.Error("other.snssdk.com should be allowed after wildcard file removal")
+	if !lm.Blocked("other.adsdk.com") {
+		t.Error("other.adsdk.com should stay blocked after wildcard file removal")
 	}
-	if wb, _ := lm.WildCounts(); wb != 0 {
-		t.Errorf("WildCounts block=%d want 0 after removal", wb)
+	if wb, _ := lm.WildCounts(); wb != 3 {
+		t.Errorf("WildCounts block=%d want 3 (kept) after removal", wb)
 	}
 }

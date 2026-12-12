@@ -34,20 +34,26 @@ func TestSetupCommandsExemptionsFirst(t *testing.T) {
 	if firstQueue < 0 {
 		t.Fatal("no NFQUEUE rule generated")
 	}
-	// every exemption must precede the first NFQUEUE rule
+	// fix54r27: loopback + proxy mark exemptions precede the first
+	// NFQUEUE rule (DNS capture); uid exemptions follow the DNS queue
+	// but still precede the SNI queue.
 	for _, want := range []string{
 		"-o lo -j RETURN",
 		"--mark 16777216/16777216 -j RETURN", // proxy TPROXY mark
 		"--mark 33554432/33554432 -j RETURN",
 		"--mark 50331648/50331648 -j RETURN",
-		"--uid-owner 0 -j RETURN",
-		"--uid-owner 10234 -j RETURN",
 	} {
 		i := indexOf(lines, want)
 		if i < 0 {
 			t.Errorf("missing rule %q", want)
 		} else if i > firstQueue {
 			t.Errorf("exemption %q comes after first NFQUEUE rule", want)
+		}
+	}
+	for _, want := range []string{"--uid-owner 0 -j RETURN", "--uid-owner 10234 -j RETURN"} {
+		i, q := indexOf(lines, want), indexOf(lines, "--dport 443 -j NFQUEUE")
+		if i < 0 || q < 0 || i > q {
+			t.Errorf("uid exemption %q at %d must precede SNI queue at %d", want, i, q)
 		}
 	}
 	// DNS + SNI queues present, all with bypass. 853 is NOT here by
@@ -186,7 +192,9 @@ func TestSetupCommandsBoxProxyAbsent(t *testing.T) {
 	lines := joinCmds(setupCommands(cfg, []int{0, 10234}, false))
 	// no BoxProxy-specific exemptions at all (packet-mark matches are the
 	// proxy exemptions; "-m connmark --mark" is our own fast path, not one)
-	for _, bad := range []string{"-m mark --mark", "--uid-owner 10234"} {
+	// fix54r45: mark exemptions are unconditional (SelfMark + proxy marks);
+	// only the Box app-uid exemption stays gated on presence.
+	for _, bad := range []string{"--uid-owner 10234"} {
 		if i := indexOf(lines, bad); i >= 0 {
 			t.Errorf("BoxProxy exemption %q emitted although BoxProxy is absent: %q", bad, lines[i])
 		}
@@ -214,7 +222,8 @@ func TestTeardownCommands(t *testing.T) {
 }
 
 func TestDaemonMarkExemption(t *testing.T) {
-	d := &daemon{cfg: DefaultConfig(), exempt: map[int]bool{0: true, 10234: true}}
+	d := daemonWithConfig(DefaultConfig()) // fix54r3
+	d.exempt = map[int]bool{0: true, 10234: true}
 	d.bpPresent.Store(true)
 	mark := uint32(16777216)
 	if !d.isExempt(nfqueue.Attribute{Mark: &mark}) {
@@ -240,11 +249,18 @@ func TestDaemonMarkExemption(t *testing.T) {
 
 func TestDaemonExemptionBoxProxyAbsent(t *testing.T) {
 	// stale exempt set on purpose: absent mode must ignore marks and app uids
-	d := &daemon{cfg: DefaultConfig(), exempt: map[int]bool{0: true, 10234: true}}
+	d := daemonWithConfig(DefaultConfig()) // fix54r3
+	d.exempt = map[int]bool{0: true, 10234: true}
 	d.bpPresent.Store(false)
+	// fix54r45: mark exemption unconditional — detection flicker must not
+	// reopen the DNS loop.
 	mark := uint32(16777216)
-	if d.isExempt(nfqueue.Attribute{Mark: &mark}) {
-		t.Error("BoxProxy mark must NOT be exempt when BoxProxy is absent")
+	if !d.isExempt(nfqueue.Attribute{Mark: &mark}) {
+		t.Error("proxy mark must stay exempt even when BoxProxy detection flickers")
+	}
+	self := SelfMark
+	if !d.isMarkExempt(nfqueue.Attribute{Mark: &self}) {
+		t.Error("SelfMark (ipblock builder) must be exempt")
 	}
 	boxUID := uint32(10234)
 	if d.isExempt(nfqueue.Attribute{UID: &boxUID}) {
@@ -336,14 +352,15 @@ func TestSetupCommandsConnMarkFastPath(t *testing.T) {
 			t.Errorf("exemption %q must precede connmark rules (at %d, allow at %d)", want, i, ia)
 		}
 	}
-	// connmark rules precede the first NFQUEUE rule; the QUIC REJECT
+	// connmark rules precede the SNI NFQUEUE rule (DNS capture queue is
+	// earlier by design, r27); the QUIC REJECT
 	// itself lives in the filter chain now, and the filter chain's own
 	// connmark-allow RETURN precedes it (covered in reject_test.go).
 	if q := indexOf(joinCmds(rejectCommands(cfg, []int{0, 10234}, true, false)), "-p udp --dport 443 -j REJECT"); q < 0 {
 		t.Error("QUIC REJECT rule missing from the filter chain")
 	}
-	if n := indexOf(lines, "NFQUEUE"); n < 0 || ib > n {
-		t.Error("connmark rules must precede the first NFQUEUE rule")
+	if n := indexOf(lines, "--dport 443 -j NFQUEUE"); n < 0 || ib > n {
+		t.Error("connmark rules must precede the SNI NFQUEUE rule")
 	}
 	// the fast path is independent of the filter switches and of
 	// BoxProxy presence: decided flows skip the queues either way

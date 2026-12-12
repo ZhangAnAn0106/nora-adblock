@@ -54,8 +54,10 @@ func bumpMtime(t *testing.T, dir, name string) {
 
 func TestListPriorityAndReload(t *testing.T) {
 	dir := t.TempDir()
-	writeList(t, dir, "blocklist.txt", "# anti-AD snapshot\nqq.com\nads.example.com\n")
-	writeList(t, dir, "whitelist.txt", "tmgp.qq.com\nexample.com\n")
+	// fix54r7: bare qq.com is now dropped by the protected-domain
+	// guard, so this ladder test uses qqcdn.com as the blocked parent.
+	writeList(t, dir, "blocklist.txt", "# anti-AD snapshot\nqqcdn.com\nads.example.com\n")
+	writeList(t, dir, "whitelist.txt", "tmgp.qqcdn.com\nexample.com\n")
 	writeList(t, dir, "user_blocklist.txt", "example.com\nuserblocked.net\nkeep.example.com\n")
 	writeList(t, dir, "user_whitelist.txt", "ads.example.com\n")
 	// safety whitelist beats the user blocklist (same host in both)
@@ -67,7 +69,7 @@ func TestListPriorityAndReload(t *testing.T) {
 	}
 	checks := map[string]bool{
 		// user whitelist beats built-in blocklist
-		"ads.example.com": false,
+		"ads.example.com":   false,
 		"x.ads.example.com": false,
 		// v1.3.0: user blocklist beats cloud whitelist (example.com
 		// is in both) — the old assertion (false) flipped to true
@@ -77,13 +79,13 @@ func TestListPriorityAndReload(t *testing.T) {
 		"keep.example.com":     false,
 		"sub.keep.example.com": false,
 		// built-in whitelist protects game domains under a blocked parent
-		"tmgp.qq.com":     false,
-		"login.tmgp.qq.com": false,
+		"tmgp.qqcdn.com":       false,
+		"login.tmgp.qqcdn.com": false,
 		// user blocklist blocks on its own
 		"userblocked.net":     true,
 		"cdn.userblocked.net": true,
 		// built-in blocklist blocks
-		"other.qq.com": true,
+		"other.qqcdn.com": true,
 		// untouched
 		"unrelated.org": false,
 	}
@@ -115,8 +117,9 @@ func TestWriteCounts(t *testing.T) {
 	writeList(t, dir, "user_blocklist.txt", "d.com\n")
 	writeList(t, dir, "user_whitelist.txt", "e.com\n")
 	writeList(t, dir, "safety_whitelist.txt", "f.com\ng.com\n")
-	writeList(t, dir, "block_wildcard.txt", "*ads*\n")
-	writeList(t, dir, "allow_wildcard.txt", "*cdn*\n")
+	// fix54r3: "*ads*"/"*cdn*" are rejected as too broad (P1-4).
+	writeList(t, dir, "block_wildcard.txt", "*adsdk*\n")
+	writeList(t, dir, "allow_wildcard.txt", "*cdnimg*\n")
 	lm := NewListManager(dir)
 	lm.ReloadIfChanged()
 	lm.writeCounts(dir)

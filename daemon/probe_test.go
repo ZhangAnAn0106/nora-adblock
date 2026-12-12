@@ -49,7 +49,7 @@ func TestProbeBufferBound(t *testing.T) {
 	pb := newProbeBuffer()
 	key := "10.0.0.2:44000>1.2.3.4:443/4"
 	// 3KB of non-TLS bytes: the buffer must stop at probeMaxBytes.
-	big := make([]byte, 3000)
+	big := make([]byte, probeMaxBytes+1000) // fix54r33 cap 8192
 	for i := range big {
 		big[i] = 'A'
 	}
@@ -210,7 +210,7 @@ func TestProbeGapGivesUp(t *testing.T) {
 func TestProbeTruncation2049(t *testing.T) {
 	pb := newProbeBuffer()
 	key := "10.0.0.2:44000>1.2.3.4:443/4"
-	big := make([]byte, 2049)
+	big := make([]byte, probeMaxBytes+1) // fix54r33
 	for i := range big {
 		big[i] = 'C'
 	}

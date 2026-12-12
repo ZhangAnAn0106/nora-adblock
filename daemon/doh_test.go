@@ -71,9 +71,9 @@ func TestValidCIDR(t *testing.T) {
 	}{
 		{"8.8.8.8/32", false, true},
 		{"1.1.1.1/32", false, true},
-		{"10.0.0.0/24", false, true},  // /24 is the widest v4 prefix accepted
-		{"10.0.0.0/8", false, false},  // 1.3.3: v4 floor is /24, /8 is refused
-		{"8.8.8.8/33", false, false},  // prefix over 32
+		{"10.0.0.0/24", false, true},   // /24 is the widest v4 prefix accepted
+		{"10.0.0.0/8", false, false},   // 1.3.3: v4 floor is /24, /8 is refused
+		{"8.8.8.8/33", false, false},   // prefix over 32
 		{"8.8.8.8/0", false, false},    // prefix 0 rejected
 		{"1.2.3.256/32", false, false}, // octet over 255
 		{"1.2.3/32", false, false},     // only 3 octets
@@ -83,18 +83,37 @@ func TestValidCIDR(t *testing.T) {
 		{"2606:4700:4700::1111/128", true, true},
 		{"2001:db8::1/64", true, true},
 		{"2001:db8::/64", true, true},  // /64 is the widest v6 prefix accepted
-		{"::1/128", true, true},
-		{"::/0", true, false}, // prefix 0 rejected
+		{"::1/128", true, false},       // fix54r3: loopback rejected (was accepted)
+		{"::/0", true, false},          // prefix 0 rejected
 		{"2001:db8::/32", true, false}, // 1.3.3: v6 floor is /64, /32 is refused
 		{"2001:0db8:0000:0000:0000:0000:0000:0001/128", true, true},
-		{"1::2::3/64", true, false},          // two "::" compressions
+		{"1::2::3/64", true, false},                // two "::" compressions
 		{"2001:db8:1:2:3:4:5:6:7/64", true, false}, // 9 groups
-		{"2001:db8::gggg/64", true, false},   // non-hex group
-		{"2001:db8::12345/64", true, false},  // group over 4 hex digits
-		{"2001:4860:4860::8888/129", true, false}, // prefix over 128
-		{"2001:4860:4860::8888", true, false}, // no slash
-		{"8.8.8.8/32", true, false},          // v4 address in the v6 table
-		{"2001:db8::1/64", false, false},     // v6 address in the v4 table
+		{"2001:db8::gggg/64", true, false},         // non-hex group
+		{"2001:db8::12345/64", true, false},        // group over 4 hex digits
+		{"2001:4860:4860::8888/129", true, false},  // prefix over 128
+		{"2001:4860:4860::8888", true, false},      // no slash
+		// fix54r3 (P2): unspecified/loopback/link-local/multicast
+		// rejected even inside the prefix floors
+		{"0.0.0.0/32", false, false},
+		{"0.0.0.0/24", false, false},
+		{"127.0.0.1/32", false, false},
+		{"127.0.0.0/24", false, false},
+		{"127.1.2.3/32", false, false},
+		{"169.254.1.1/32", false, false},
+		{"169.254.0.0/24", false, false},
+		{"224.0.0.1/32", false, false}, // multicast
+		{"::/128", true, false},        // unspecified
+		{"::/64", true, false},
+		{"fe80::1/128", true, false}, // link-local
+		{"fe80::/64", true, false},
+		{"febf::1/128", true, false},          // fe80::/10 top end
+		{"ff02::1/128", true, false},          // multicast
+		{"::ffff:127.0.0.1/128", true, false}, // mapped loopback
+		{"192.168.1.1/32", false, true},       // private LAN stays allowed
+		{"fd00::1/128", true, true},           // ULA stays allowed
+		{"8.8.8.8/32", true, false},           // v4 address in the v6 table
+		{"2001:db8::1/64", false, false},      // v6 address in the v4 table
 	}
 	for _, tc := range cases {
 		if got := validCIDR(tc.s, tc.v6); got != tc.want {

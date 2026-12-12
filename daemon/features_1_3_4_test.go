@@ -38,7 +38,7 @@ func TestApplyRulesNoIptables(t *testing.T) {
 func TestApplyRulesMissingFamily(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("NORA_ADBLOCK_DIR", dir)
-	fake := fakeIPTables(t, 9) // 2 DNS + 7 SNI NFQUEUE, 1 filter REJECT
+	fake := fakeIPTables(t, 19) // r50: 5 DNS (53+5353+5355) + 14 SNI NFQUEUE
 	t.Setenv("PATH", fake+":/usr/bin:/bin")
 	if _, err := os.Stat(filepath.Join(fake, "ip6tables")); err == nil {
 		t.Fatal("test setup: fake dir must not contain ip6tables")
@@ -76,7 +76,7 @@ func TestValidCIDRNetipParity(t *testing.T) {
 	}{
 		{"1:2:3:4:5:6:7/64", true, false},  // 7 groups, no "::"
 		{"1:2:3:4:5:6:7:/64", true, false}, // trailing colon
-		{"::/64", true, true},              // all-zeros, valid compression
+		{"::/64", true, false},             // fix54r3: unspecified range rejected as DoH net
 		{"01.2.3.4/32", false, false},      // IPv4 leading zero
 		{"10.0.0.1/24", false, true},       // host bits set still parses
 		{"2001:db8::1/64", true, true},

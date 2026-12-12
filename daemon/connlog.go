@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,12 +29,16 @@ type connEntry struct {
 }
 
 type connLogger struct {
-	mu      sync.Mutex
-	enabled bool
-	keepSec int
-	max     int
-	entries []connEntry
-	dirty   bool
+	mu          sync.Mutex
+	enabled     bool
+	enabledFast atomic.Bool // r43: lock-free check on packet path
+	keepSec     int
+	max         int
+	entries     []connEntry
+	dirty       bool
+	gen         uint64 // fix54r3: bumped per log(); persist clears dirty only if unchanged
+	// fix54r3: persistMu serialises persist() file writes.
+	persistMu sync.Mutex
 }
 
 func newConnLogger(enabled bool, keepSec, max int) *connLogger {
@@ -43,7 +48,9 @@ func newConnLogger(enabled bool, keepSec, max int) *connLogger {
 	if max <= 0 {
 		max = 200
 	}
-	return &connLogger{enabled: enabled, keepSec: keepSec, max: max}
+	c := &connLogger{enabled: enabled, keepSec: keepSec, max: max}
+	c.enabledFast.Store(enabled)
+	return c
 }
 
 func (c *connLogger) setConnLog(enabled bool, keepSec, max int) {
@@ -53,11 +60,15 @@ func (c *connLogger) setConnLog(enabled bool, keepSec, max int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.enabled = enabled
+	c.enabledFast.Store(enabled)
 	if keepSec > 0 {
 		c.keepSec = keepSec
 	}
 	if max > 0 {
 		c.max = max
+		if len(c.entries) > c.max { // fix54r3: shrink applies now
+			c.entries = append([]connEntry(nil), c.entries[len(c.entries)-c.max:]...)
+		}
 	}
 }
 
@@ -85,6 +96,7 @@ func (c *connLogger) log(uid uint32, dst string, port uint16, sni, verdict strin
 		c.entries = append([]connEntry(nil), c.entries[len(c.entries)-c.max:]...)
 	}
 	c.dirty = true
+	c.gen++ // fix54r3
 }
 
 // snapshot returns a copy, oldest first.
@@ -105,6 +117,8 @@ func (c *connLogger) persist(dir string) {
 	if c == nil {
 		return
 	}
+	c.persistMu.Lock() // fix54r3
+	defer c.persistMu.Unlock()
 	c.mu.Lock()
 	if !c.enabled || !c.dirty {
 		c.mu.Unlock()
@@ -118,7 +132,9 @@ func (c *connLogger) persist(dir string) {
 		}
 	}
 	c.entries = kept
-	c.dirty = false
+	// fix54r3: dirty is cleared only after a successful write, and
+	// only if no new entry landed meanwhile (gen unchanged).
+	gen := c.gen
 	entries := make([]connEntry, len(c.entries))
 	copy(entries, c.entries)
 	c.mu.Unlock()
@@ -129,8 +145,17 @@ func (c *connLogger) persist(dir string) {
 			time.Unix(e.ts, 0).Format("2006-01-02 15:04:05"), e.uid, e.dst, e.sni, e.verdict, e.queue)
 	}
 	path := filepath.Join(dir, "conn.log")
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(sb.String()), 0644); err == nil {
-		_ = os.Rename(tmp, path)
+	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid()) // fix54r3
+	if err := os.WriteFile(tmp, []byte(sb.String()), 0644); err != nil {
+		return // fix54r3: still dirty, retried next tick
 	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	c.mu.Lock()
+	if c.gen == gen {
+		c.dirty = false
+	}
+	c.mu.Unlock()
 }

@@ -43,7 +43,10 @@ func writePID(t *testing.T, pidFile string, pid int) {
 }
 
 // plantProcCmdline creates a fake /proc/<pid>/cmdline entry with the
-// given raw (NUL-separated) content.
+// given raw (NUL-separated) content. fix54r3: it also plants a status
+// file with uid 0, because the real app core runs as root and
+// boxAppCoreProcessOK now requires it; tests for a non-root or
+// status-less candidate overwrite/remove it via plantProcStatus.
 func plantProcCmdline(t *testing.T, procRootDir string, pid int, cmdline string) {
 	t.Helper()
 	d := filepath.Join(procRootDir, strconv.Itoa(pid))
@@ -51,6 +54,45 @@ func plantProcCmdline(t *testing.T, procRootDir string, pid int, cmdline string)
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(d, "cmdline"), []byte(cmdline), 0644); err != nil {
+		t.Fatal(err)
+	}
+	plantProcStatus(t, procRootDir, pid, 0)
+}
+
+// plantProcStatus writes /proc/<pid>/status with the given uid as
+// real/effective/saved/fs (fix54r3). uid < 0 removes the file, for
+// the unreadable-status case.
+func plantProcStatus(t *testing.T, procRootDir string, pid int, uid int) {
+	t.Helper()
+	d := filepath.Join(procRootDir, strconv.Itoa(pid))
+	if err := os.MkdirAll(d, 0755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(d, "status")
+	if uid < 0 {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return
+	}
+	u := strconv.Itoa(uid)
+	body := "Name:\tmihomo\nUid:\t" + u + "\t" + u + "\t" + u + "\t" + u + "\nGid:\t0\t0\t0\t0\n"
+	if err := os.WriteFile(p, []byte(body), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// plantProcExe plants /proc/<pid>/exe as a symlink to target
+// (fix54r3); the target need not exist for Readlink.
+func plantProcExe(t *testing.T, procRootDir string, pid int, target string) {
+	t.Helper()
+	d := filepath.Join(procRootDir, strconv.Itoa(pid))
+	if err := os.MkdirAll(d, 0755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(d, "exe")
+	_ = os.Remove(p)
+	if err := os.Symlink(target, p); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -168,15 +210,17 @@ func TestDetectBoxProxyInstalledButStopped(t *testing.T) {
 }
 
 func TestDetectBoxProxyCmdlineUnreadable(t *testing.T) {
-	// cmdline missing but the process dir exists: the process is alive,
-	// trust the PID file Box itself wrote.
+	// fix54r3 (P2): cmdline missing but the process dir exists used
+	// to count as running ("trust the PID file"). That made a stale
+	// PID file with a reused PID turn exemptions on. Unverifiable
+	// now means absent.
 	pidFile, procRootDir := withPIDFixtures(t)
 	writePID(t, pidFile, 1234)
 	if err := os.MkdirAll(filepath.Join(procRootDir, "1234"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if !detectBoxProxy() {
-		t.Error("live PID with unreadable cmdline must count as running")
+	if detectBoxProxy() {
+		t.Error("live PID with unreadable cmdline must NOT count as running (fix54r3)")
 	}
 }
 
