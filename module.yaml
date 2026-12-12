@@ -1,6 +1,6 @@
 schemaVersion: 1
 id: nora_adblock
-name: 广告拦截（自研 NFQUEUE）
+name: nora-adblockd
 summary: 拦截广告域名：DNS 与 HTTPS 域名双层过滤，云端规则自动更新，与 BoxProxy 透明代理共存。
 description: README.md
 authors:

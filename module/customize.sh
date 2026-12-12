@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# 广告拦截（自研 NFQUEUE）安装脚本
+# nora-adblockd 安装脚本
 # 配置与名单只在缺失时播种，已有文件一律不覆盖。
 # 安装界面只留注意事项与检测：播种、补行静默进行，不逐条打印。
 # fix54r2: MODPATH 兜底——安装器没给就无法定位包内文件，直接 abort
@@ -22,7 +22,7 @@ mkdir -p "$DATA" 2>/dev/null || abort "无法创建数据目录 $DATA"
 # 其余细节进 $DATA/install.log，不刷屏。
 ilog() { printf '%s\n' "$*" >> "$DATA/install.log" 2>/dev/null; }
 : > "$DATA/install.log" 2>/dev/null
-ui_print "- 广告拦截安装中…"
+ui_print "- nora-adblockd 安装中…"
 ilog "install start r38"
 # 包内种子先快照再清掉占位，迁移才能把用户旧文件迁进来（目标已有不覆盖）；
 # 没迁到的种子文件随后由 seed()/config 合并从快照恢复。

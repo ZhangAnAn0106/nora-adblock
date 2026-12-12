@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>广告拦截</title>
+<title>nora-adblockd</title>
 <link rel="stylesheet" type="text/css" href="/internal/colors.css" />
 <link rel="stylesheet" type="text/css" href="/internal/insets.css" />
 <style>
@@ -957,7 +957,7 @@
 </script>
 <header>
   <div class="head-main">
-    <h1>广告拦截</h1>
+    <h1>nora-adblockd</h1>
     <p>DNS + SNI 双层拦截 · 与 BoxProxy 共存 · 模块 <span id="modVer">—</span> <span id="binVer" class="hint"></span></p>
   </div>
 </header>
@@ -1210,7 +1210,7 @@
    「页面没加载」「页面加载了但 exec 不可用」「exec 可用但 panel-data 没调」。
    这段必须在其它脚本之前，任何早期异常都要能留下痕迹。 */
 (function(){
-  var BUILD = "1.4.2-fix54r60"; // fix54r4
+  var BUILD = "1.4.2-fix54r61"; // fix54r4
   window.__noraBuild = BUILD; // fix54r2: 共享给第二个 IIFE, 修跨作用域 ReferenceError
   var DIR = "/data/adb/modules/nora_adblock";
   function tag(txt){
@@ -1244,7 +1244,7 @@
   window.addEventListener("unhandledrejection", function(ev){
     send("promise-reject: " + ((ev && ev.reason) ? String(ev.reason).slice(0, 120) : "?"));
   });
-  try { document.title = "广告拦截 · build " + BUILD; } catch(_){}
+  try { document.title = "nora-adblockd · build " + BUILD; } catch(_){}
   function banner(txt){
     try {
       if (document.getElementById("bridgeWarn")) return;

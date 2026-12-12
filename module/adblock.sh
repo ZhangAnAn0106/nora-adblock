@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# 广告拦截 WebUI 后端： sh adblock.sh <命令> [参数]
+# nora-adblockd WebUI 后端： sh adblock.sh <命令> [参数]
 # 命令: status | recent | log | allow <域名> | get-userwhite | get-userblock
 #       save-userwhite <base64> | save-userblock <base64>
 #       list-begin <white|block|doh> | list-chunk <white|block|doh> <base64块> | list-commit <white|block|doh>
@@ -2612,7 +2612,7 @@ doh-check)
   if [ ! -s "$DATA/doh_hosts.txt" ]; then
     echo "$(nora_now) doh-check: 缺端点表，自动生成一份" >> "$DATA/daemon.log" 2>/dev/null
     {
-      echo "# 由 nora-adblock 自动生成（1.4.2-fix54）；可在设置里编辑"
+      echo "# 由 nora-adblockd 自动生成（1.4.2-fix54）；可在设置里编辑"
       printf '%s\n' dns.google cloudflare-dns.com mozilla.cloudflare-dns.com dns.quad9.net \
         dns.nextdns.io doh.pub doh.360.cn dot.pub dns.alidns.com doh.tencent.com \
         dns.adguard.com dns.adguard-dns.com doh.opendns.com dns.google.com \
@@ -2622,7 +2622,7 @@ doh-check)
         family.canadianshield.cira.ca doh.familyshield.opendns.com basic.rethinkdns.com
       sed 's/^!//' "$LISTDIR/blocklist.txt" 2>/dev/null | grep -aiE '(^|\.)(dns|doh|dot)[.-][a-z0-9.-]+$' | head -n 2000 # fix54r46: 剥 $important 标记
     } | awk 'NF && $0 !~ /^#/ { gsub(/^[ \t]+|[ \t]+$/, ""); if (!seen[$0]++) print }' > "$DATA/doh_hosts.tmp.$$" 2>/dev/null
-    { echo "# 由 nora-adblock 自动生成（1.4.2-fix54）；可在设置里编辑"; cat "$DATA/doh_hosts.tmp.$$" 2>/dev/null </dev/null; } > "$DATA/doh_hosts.txt.tmp.$$" \
+    { echo "# 由 nora-adblockd 自动生成（1.4.2-fix54）；可在设置里编辑"; cat "$DATA/doh_hosts.tmp.$$" 2>/dev/null </dev/null; } > "$DATA/doh_hosts.txt.tmp.$$" \
       && mv "$DATA/doh_hosts.txt.tmp.$$" "$DATA/doh_hosts.txt"
     rm -f "$DATA/doh_hosts.tmp.$$" "$DATA/doh_hosts.txt.tmp.$$" 2>/dev/null
   fi

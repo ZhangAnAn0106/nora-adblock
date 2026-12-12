@@ -1,4 +1,4 @@
-# 广告拦截（自研 NFQUEUE）
+# nora-adblockd
 
 一个跑在 Android 内核层的广告 / 追踪域名拦截模块：用 iptables 把 **DNS 查询**与 **TLS 握手的
 SNI** 送进自研的 Go 守护进程判定，命中就返回 NXDOMAIN 或直接断开连接。规则全部走云端更新，
