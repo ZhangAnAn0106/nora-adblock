@@ -6,8 +6,8 @@ SNI** 送进自研的 Go 守护进程判定，命中就返回 NXDOMAIN 或直接
 
 | | |
 |---|---|
-| 版本 | **1.4.2-fix54r4**（versionCode 57，IP层优化版；双架构守护二进制同为 1.4.2-fix54，fix54r3 修复重编） |
-| 架构 | **arm64-v8a** 为主，**x86_64** 同版（守护与 IP 层建表器均为双架构；建表器为反推重写版，见「已知限制」） |
+| 版本 | **1.6.0**（versionCode 160） |
+| 架构 | **arm64-v8a**（仅 arm64） |
 | 环境 | KernelSU / APatch / Magisk；内核需支持 NFQUEUE（`nfnetlink_queue`） |
 | 许可 | GPL-3.0 |
 | 作者 | 桉桉（GitHub [@ZhangAnAn0106](https://github.com/ZhangAnAn0106)） |
