@@ -7,7 +7,7 @@
 # 同一 kind 的 mirror 行是同一份名单的另一条线路（内容相同、出口不同），
 # 面板「下载源」里一行一条线路，选中即同时用于拦截与放行下载。
 # 自建规则仓库 ZhangAnAn0106/ad-dns-rules（改名 ad-dns-AnAn 后旧名仍重定向）。
-# 线路（block/allow 各 6 条，历史版本出现过的地址全收）：
+# 线路（block/allow 各 8 条，历史版本出现过的地址全收）：
 #   primary    https://cdn.jsdelivr.net/gh/...        jsDelivr 官方 CDN，国内直连快
 #   cloudflare https://0106.us.ci/...                 自建 Cloudflare 加速域名（302 跳转）
 #   raw        https://raw.githubusercontent.com/...   GitHub 直连，常被墙，兜底
@@ -27,5 +27,11 @@ mirror block https://quantil.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-rules@main/bla
 mirror allow https://quantil.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-rules@main/whitelist.txt quantil
 mirror block https://fastly.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-rules@main/blacklist.txt fastly
 mirror allow https://fastly.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-rules@main/whitelist.txt fastly
-mirror block https://nora-adblock-update.wazjy041006.workers.dev/rules/blacklist.txt relay
-mirror allow https://nora-adblock-update.wazjy041006.workers.dev/rules/whitelist.txt relay
+mirror block https://rules.1006.ccwu.cc/rules/blacklist.txt relay
+mirror allow https://rules.1006.ccwu.cc/rules/whitelist.txt relay
+mirror block https://nora-adblock-update.wazjy041006.workers.dev/rules/blacklist.txt relayw
+mirror allow https://nora-adblock-update.wazjy041006.workers.dev/rules/whitelist.txt relayw
+mirror block https://gcore.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-rules@main/blacklist.txt gcore
+mirror allow https://gcore.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-rules@main/whitelist.txt gcore
+mirror block https://api.github.com/repos/ZhangAnAn0106/ad-dns-rules/contents/blacklist.txt?ref=main api
+mirror allow https://api.github.com/repos/ZhangAnAn0106/ad-dns-rules/contents/whitelist.txt?ref=main api

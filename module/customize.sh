@@ -24,6 +24,14 @@ ilog() { printf '%s\n' "$*" >> "$DATA/install.log" 2>/dev/null; }
 : > "$DATA/install.log" 2>/dev/null
 ui_print "- nora-adblockd 安装中…"
 ilog "install start r38"
+# 1.5.1: staging（modules_update）期不拉守护/不后台更新名单——进程 exe 与
+# 名单写入 staging 目录会干扰管理器重启换目录，实测更新名单重启后模块掉。
+# dirty 标记照写，重启后 service 自动同步。原地安装（modules/）不受影响。
+case "$MODPATH" in */modules_update/*) _STAGING=1 ;; *) _STAGING=0 ;; esac
+# 1.5.1: 安装即启用——清 staging 与旧模块目录残留 remove/disable 标记，
+# 防重启被管理器当卸载/禁用把模块删掉。
+rm -f "$MODPATH/remove" "$MODPATH/disable" \
+  /data/adb/modules/nora_adblock/remove /data/adb/modules/nora_adblock/disable 2>/dev/null
 # 包内种子先快照再清掉占位，迁移才能把用户旧文件迁进来（目标已有不覆盖）；
 # 没迁到的种子文件随后由 seed()/config 合并从快照恢复。
 _SEED="${TMPDIR:-/data/local/tmp}/nora_seed.$$"
@@ -657,8 +665,12 @@ done
 } > "$DATA/.rules_sync.state.$$" && mv -f "$DATA/.rules_sync.state.$$" "$DATA/rules_sync.state"
 ilog "- 已标记：开机后重新同步云端规则（dirty=1）"
 # r30: 安装后立刻后台云端下载黑白名单到模块目录，不卡安装；失败种子兜底、开机重试
-( sh "$MODPATH/adblock.sh" update-rules-bg >/dev/null 2>&1 & )
-ilog "- 云端名单后台下载中（不卡安装，成功才替换旧名单，失败旧名单继续生效）"
+if [ "$_STAGING" = "1" ]; then
+  ilog "- staging 安装：名单重启后由 service 同步（dirty=1 已标记）"
+else
+  ( sh "$MODPATH/adblock.sh" update-rules-bg >/dev/null 2>&1 & )
+  ilog "- 云端名单后台下载中（不卡安装，成功才替换旧名单，失败旧名单继续生效）"
+fi
 
 # v1.2.12: 安装时检测 BoxProxy 核心是否在运行, 结果写运行状态 boxproxy.state
 # (不是用户配置; 守护进程每次启动还会复查, 开/关 BoxProxy 自动跟随)。
@@ -788,7 +800,9 @@ rm -rf "$_SEED" 2>/dev/null
 # 守护数据/pidfile/状态都在 DATA，不依赖模块目录，所以现在就能起；
 # 进程 exe 在 modules_update 下，重启后管理器把目录换到 modules/，
 # service.sh 会用新路径重新拉起，不受影响。
-if [ -x "$MODPATH/nora-adblockd" ]; then
+if [ "$_STAGING" = "1" ]; then
+  ilog "- staging 安装：守护重启后由 service 拉起（不在 modules_update 起进程）"
+elif [ -x "$MODPATH/nora-adblockd" ]; then
   if nora_enabled; then
     ( sh "$MODPATH/adblock.sh" start >/dev/null 2>&1 & )
     # fix54r10: force-stop 已把 IP 层拆掉（apply 写 off 墓碑），
@@ -810,6 +824,55 @@ if [ -x "$MODPATH/nora-adblockd" ]; then
 fi
 
 chmod 644 "$DATA/config" "$MODPATH/data/blocklist.txt" "$MODPATH/data/whitelist.txt" "$MODPATH/data/block_wildcard.txt" "$MODPATH/data/allow_wildcard.txt" "$DATA/safety_whitelist.txt" "$DATA/rule_sources.txt" "$DATA/user_blocklist.txt" "$DATA/user_whitelist.txt" "$DATA/doh_hosts.txt" "$DATA/doh_nets.txt" 2>/dev/null
+
+# 1.5.1-r1: 自愈备份 + 开机守护。实测重启后模块目录被删空只剩空壳
+# （管理器按残留 remove 标记卸载/换目录误跑 uninstall）。模块目录
+# 外留一份代码备份，post-fs-data.d 守护脚本每开机检查：模块目录
+# 缺 module.prop 且无待装更新时自动恢复，并清 remove/disable。
+# 真卸载时 uninstall.sh 会删守护与备份，不留残留。
+rm -f "$MODPATH/remove" "$MODPATH/disable" \
+  /data/adb/modules/nora_adblock/remove /data/adb/modules/nora_adblock/disable \
+  /data/adb/modules_update/nora_adblock/remove /data/adb/modules_update/nora_adblock/disable 2>/dev/null
+_RB=/data/adb/.nora_adblock_restore
+if mkdir -p "$_RB/module/data" "$_RB/module/webroot" /data/adb/post-fs-data.d 2>/dev/null; then
+  for _rf in module.prop customize.sh adblock.sh service.sh post-fs-data.sh \
+             uninstall.sh action.sh ipblk.sh ecom-guard.sh migrate.sh \
+             daemon-run.sh nora-adblockd nora-ipblock ipset skip_mount; do
+    [ -f "$MODPATH/$_rf" ] && cp -f "$MODPATH/$_rf" "$_RB/module/$_rf" 2>/dev/null
+  done
+  [ -f "$MODPATH/webroot/index.html" ] && cp -f "$MODPATH/webroot/index.html" "$_RB/module/webroot/index.html" 2>/dev/null
+  for _rf in config safety_whitelist.txt rule_sources.txt doh_hosts.txt doh_nets.txt \
+             user_blocklist.txt user_whitelist.txt blocklist.txt whitelist.txt \
+             block_wildcard.txt allow_wildcard.txt; do
+    [ -f "$DATA/$_rf" ] && cp -f "$DATA/$_rf" "$_RB/module/data/$_rf" 2>/dev/null
+  done
+  chmod 755 "$_RB/module/nora-adblockd" "$_RB/module/nora-ipblock" "$_RB/module/ipset" \
+    "$_RB/module/"*.sh 2>/dev/null
+  cat > /data/adb/post-fs-data.d/nora-adblock-restore.sh <<'EOS'
+#!/system/bin/sh
+# nora-adblockd 自愈：模块目录被删空时从备份恢复（1.5.1-r1）
+_MOD=/data/adb/modules/nora_adblock
+_RB=/data/adb/.nora_adblock_restore/module
+# 1.5.1-r2 根因：旧版维护标志双写在 modules_update 下建了只有空
+# data 的目录，管理器开机用它替换正式模块。post-fs-data.d 在管理
+# 器处理更新之前跑，先删毒目录（无 module.prop 的残留）保模块。
+if [ -d /data/adb/modules_update/nora_adblock ] && [ ! -f /data/adb/modules_update/nora_adblock/module.prop ]; then
+  rm -rf /data/adb/modules_update/nora_adblock 2>/dev/null
+fi
+[ -f "$_RB/module.prop" ] || exit 0
+# 有待装更新时不抢，管理器换目录优先
+[ -f /data/adb/modules_update/nora_adblock/module.prop ] && exit 0
+if [ ! -f "$_MOD/module.prop" ]; then
+  mkdir -p "$_MOD/data" "$_MOD/webroot" 2>/dev/null
+  cp -rf "$_RB/." "$_MOD/" 2>/dev/null
+  chmod 755 "$_MOD/nora-adblockd" "$_MOD/nora-ipblock" "$_MOD/ipset" "$_MOD/"*.sh 2>/dev/null
+fi
+rm -f "$_MOD/remove" "$_MOD/disable" 2>/dev/null
+exit 0
+EOS
+  chmod 755 /data/adb/post-fs-data.d/nora-adblock-restore.sh 2>/dev/null
+  ilog "- 自愈备份已写入 $_RB（模块目录被删空时开机自动恢复）"
+fi
 
 ui_print "- 安装完成，重启后生效"
 ilog "- 首次安装需联网拉一次规则：开机后自动更新，或进 WebUI「云端规则」点立即更新；拉取前不拦截"

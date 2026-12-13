@@ -199,43 +199,70 @@ sh $M/adblock.sh <命令> [参数]
 | `CONN_LOG_KEEP` / `CONN_LOG_MAX` | `3600` / `200` | 保留秒数 / 环形条数 |
 | `THEME_MODE` / `MONET` / `LIQUID_GLASS` / `BLUR` | `auto` / `1` / `1` / `1` | 面板外观 |
 
-## 目录结构
+## 数据存放（目录结构）
 
-模块目录 `/data/adb/modules/nora_adblock`：
+全部数据分四处，升级保留、卸载删除的范围以此为准：
+
+### 1. 模块代码 `/data/adb/modules/nora_adblock/`
+
+刷包写入，升级整目录替换（`data/` 除外，见下）。不要手动改。
 
 ```
-module.prop             模块信息（name / version / versionCode / author / updateJson）
-adblock.sh              WebUI 后端与命令行入口
-ipblk.sh                IP 拦截层（档位、eBPF/ipset/nft/iptables 分桶多后端、CIDR 聚合、解析旁路、刷新/诊断）
-ecom-guard.sh           电商/支付域名守卫（防误杀支付链路）
-migrate.sh              旧数据目录迁移到 /data/adb/nora_adblock
-daemon-run.sh           守护进程拉起包装
-service.sh              开机启动守护
-post-fs-data.sh         早期挂载阶段钩子
-action.sh               管理器里「操作」按钮的入口
-customize.sh            安装脚本（架构校验、播种、版本一致性检查）
-uninstall.sh            卸载清理（清全部自家链与旁路、删数据目录）
-bin/nora-adblockd-arm64 arm64 守护二进制（1.4.2-fix54）
-bin/nora-adblockd-amd64 x86_64 守护二进制（1.4.2-fix54，与 arm64 同版）
-bin/nora-ipblock-arm64  arm64 IP 层建表器（反推重写版 0.1.0-beta23-r3）
-bin/nora-ipblock-amd64  x86_64 IP 层建表器（同上）
-webroot/index.html      面板（单文件，无外部依赖）
-data/config             默认配置种子（52 键，只在缺失时播种/合并到运行时目录）
-ECOM-FAQ.md             电商/支付误杀 FAQ
-data/blocklist.txt      云端拦截名单（安装后为空占位，由 update-rules 写入）
-data/whitelist.txt      云端放行名单（同上）
-data/block_wildcard.txt / allow_wildcard.txt   云端通配符
-data/user_blocklist.txt / user_whitelist.txt   我的拦截 / 我的放行（升级不覆盖）
-data/safety_whitelist.txt   安全白名单（支付 / 系统服务 / 时间同步等保险丝，不从云端拉取）
-data/doh_hosts.txt      DoH / HTTPDNS / DoT 端点表（15 条域名）
-data/doh_nets.txt       IP 兜底（8 条 CIDR，v4 ≥ /24、v6 ≥ /64）
-data/rule_sources.txt   规则源（固定 https，block / allow 两类）
+module.prop          模块信息（id=nora_adblock，name=nora-adblockd）
+adblock.sh           面板后端与命令行入口
+ipblk.sh             IP 拦截层（ipset/nft/iptables 分桶、CIDR 聚合、刷新/诊断）
+ecom-guard.sh        电商/支付域名守卫（防误杀支付链路）
+migrate.sh           旧数据目录迁移（一次性，幂等）
+daemon-run.sh        守护拉起包装
+service.sh           开机启动守护与看护
+post-fs-data.sh      开机早期钩子（装链、清毒目录）
+action.sh            管理器「操作」按钮入口
+customize.sh         安装脚本（播种、备份、自愈脚本写入）
+uninstall.sh         卸载清理
+skip_mount           告诉管理器不挂载 system 文件（本模块无 system 覆盖）
+nora-adblockd        守护二进制（安装时按架构从 bin/ 复制）
+nora-ipblock         IP 层建表器（同上）
+ipset                内置静态 ipset（同上）
+bin/                 双架构二进制源（arm64/amd64，装完只留另一架构）
+webroot/index.html   面板（单文件，无外部依赖）
+META-INF/            Magisk 兼容安装模板（KernelSU 不走这里）
 ```
 
-运行期数据目录 `/data/adb/nora_adblock`（与模块目录分离，升级不丢）：`config`、上面这些名单、
-`daemon.log`、`blocked.log`、`blocked_stats`、`block_observe.tsv`、`doh_watch.log`、`conn.log`、
-`appeals.log`、`cloud_status.txt`、`doh_state.txt`、`panel.log`、`panel_perf.log`、
-IP 层状态/清单（`ipblock.state` 等）与守护 pid 文件。
+### 2. 运行数据 `/data/adb/modules/nora_adblock/data/`
+
+所有运行期数据只存这里（r29 起统一，旧 `/data/adb/nora_adblock/` 已弃用，
+安装时抢救配置后删除）。升级不覆盖用户文件，卸载随模块目录删除。按类分：
+
+| 类别 | 文件 | 说明 |
+|---|---|---|
+| 配置 | `config` | 全部开关与参数，面板改的就是它；升级只补新键、不覆盖已有值 |
+| 云端名单 | `blocklist.txt`、`whitelist.txt`、`block_wildcard.txt`、`allow_wildcard.txt` | 面板「立即更新」从云端下载，覆盖更新；删了会重新下载 |
+| 规则源 | `rule_sources.txt`、`rules.meta`、`rules.env`、`rules_sync.state`、`cloud_status.txt`、`cloud_progress.txt` | 订阅地址与上次同步状态 |
+| 我的名单 | `user_blocklist.txt`、`user_whitelist.txt`、`temp_allow.tsv` | 手动拦截/放行与临时放行，升级永不覆盖 |
+| 内置保险表 | `safety_whitelist.txt`、`doh_hosts.txt`、`doh_nets.txt` | 支付/系统/连通性放行与 DoH/DoT 端点，升级合并补齐 |
+| IP 层 | `ipblock.list`、`ipcache.tsv`、`ipblock.state`、`ipblock.apply`、`ipblock.backend`、`iprev.*`、`quic.state` | 解析出的 IP 清单、缓存与后端状态，删了会自动重建 |
+| 统计 | `blocked_stats`、`block_observe.tsv`、`counts.env`、`app_labels.tsv` | 今日拦截计数、域名聚合、名单条数缓存、应用名缓存 |
+| 日志 | `daemon.log`、`blocked.log`、`panel.log`、`panel_perf.log`、`ipblock.log`、`update-rules.log`、`conn.log`、`appeals.log`、`migrate.log` | 均有大小上限自动轮转，见「日志与诊断」 |
+| 状态/缓存 | `boxproxy.state`、`.panel_core.cache`、`.panel_tools.cache`、`.status_slow.env`、`src_probe_cache.txt` | 面板与探测缓存，删了自动重建 |
+| 锁/临时 | `.maintain-stop`、`.service.lock`、`.cloud_update.lock`、`.cloud_tmp.*` 等点文件 | 运行中短暂存在，正常退出自清；不要手动建删 |
+
+### 3. 自愈备份（模块目录外）
+
+```
+/data/adb/.nora_adblock_restore/module/   代码+关键名单备份（安装时写入）
+/data/adb/post-fs-data.d/nora-adblock-restore.sh
+                                          开机自检：先删毒目录（见下），
+                                          模块目录被删空时从备份恢复
+```
+
+真卸载时两者一并删除，不留残留。
+
+### 4. 禁区：`/data/adb/modules_update/`
+
+这是管理器的待更新暂存区。**任何脚本都不要在这里建 `nora_adblock` 目录**：
+管理器开机时会用它替换正式模块，里面只有空 `data/` 就会把模块换成空壳
+（1.5.1-r2 已修复旧版维护标志双写误建此目录的根因，并自清残留）。
+只有刷包安装时管理器自己写入的完整模块（带 `module.prop`）才是合法的。
 
 ## 日志与诊断
 

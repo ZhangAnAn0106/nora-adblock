@@ -39,6 +39,9 @@ _nora_mig_salvage() {
   return 0
 }
 _nora_mig_abandon_old() {
+  # 1.5.1-r1: 旧路径是软链时只删链本身，绝不 rm -rf 跟随到目标
+  # （旧版软链指向模块目录时，toybox rm -rf 会删空模块目录内容）。
+  if [ -L "$_mig_old" ]; then rm -f "$_mig_old" 2>/dev/null; return 0; fi
   [ -d "$_mig_old" ] || return 0
   [ "$_mig_old" = "$_mig_new" ] && return 0
   case "$_mig_old" in

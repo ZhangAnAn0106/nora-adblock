@@ -311,17 +311,30 @@ fi
 # 旧模块目录与当前 MODDIR 不同时（modules_update 场景）整目录删，
 # 相同时只删运行时残留文件、代码目录留给管理器收尾删除
 # （脚本正从那里执行，整目录自删不可靠）。
-if [ -n "$DATA" ] && [ "$DATA" != "/" ] && [ "${#DATA}" -gt 8 ]; then
-  rm -rf "$DATA" 2>/dev/null
-fi
-# r29: 旧数据目录一并删（已迁移到模块目录，卸载不留残留）
-case "$OLD_DATA" in /data/adb/nora_adblock) rm -rf "$OLD_DATA" 2>/dev/null ;; esac
-if [ -n "$LEGACY" ] && [ "$LEGACY" != "/" ] && [ "${#LEGACY}" -gt 8 ] \
-   && [ "$LEGACY" != "$MODDIR" ] && [ -d "$LEGACY" ]; then
+# 1.5.1-r1: 绝不整目录删模块目录。实测重启后模块目录被删空只剩空壳：
+# 管理器升级换目录时若误跑 staging 里的 uninstall.sh，旧逻辑
+# rm -rf "$LEGACY"（=已装模块目录）会把模块内容全删。卸载只删
+# data/ 数据与运行时残留，代码目录留给管理器收尾。
+case "$DATA" in
+  */nora_adblock/data|/data/adb/nora_adblock)
+    [ -L "$DATA" ] && rm -f "$DATA" 2>/dev/null || rm -rf "$DATA" 2>/dev/null ;;
+esac
+case "$OLD_DATA" in
+  /data/adb/nora_adblock)
+    [ -L "$OLD_DATA" ] && rm -f "$OLD_DATA" 2>/dev/null || rm -rf "$OLD_DATA" 2>/dev/null ;;
+esac
+if [ -n "$LEGACY" ] && [ "$LEGACY" != "$MODDIR" ] && [ -d "$LEGACY/data" ]; then
   case "$LEGACY" in
-    */nora_adblock) rm -rf "$LEGACY" 2>/dev/null ;;
+    */modules/nora_adblock) rm -rf "$LEGACY/data" 2>/dev/null ;;
   esac
 fi
+# 1.5.1-r1: 真卸载（从已装目录跑）才删自愈备份与开机守护脚本；
+# staging 里误跑不删，防升级时把自愈也拆掉。
+case "$MODDIR" in
+  */modules/nora_adblock)
+    rm -f /data/adb/post-fs-data.d/nora-adblock-restore.sh 2>/dev/null
+    rm -rf /data/adb/.nora_adblock_restore 2>/dev/null ;;
+esac
 rm -f "$MODDIR/.migrated" "$MODDIR/.service.lock/owner" 2>/dev/null
 rmdir "$MODDIR/.service.lock" 2>/dev/null
 exit 0

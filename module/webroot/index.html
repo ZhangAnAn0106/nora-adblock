@@ -730,7 +730,12 @@
      关 = 回到 r56 实底卡面（省电/防卡）。背景层固定在内容之下，
      预置为纯 CSS 渐变（零体积），自定义图由 JS 压图后存 localStorage。 */
   #bgLayer{position:fixed;inset:0;z-index:0;pointer-events:none;background:var(--bg);
-    background-size:cover;background-position:center;background-repeat:no-repeat}
+    background-size:cover;background-position:center;background-repeat:no-repeat;
+    transform:translateZ(0)} /* 1.5.1-r2: 背景独立合成层，滚动不重绘渐变 */
+  /* 1.5.1-r2: 屏外卡片跳过渲染（content-visibility），长页滚动只画
+     视口附近；contain-intrinsic-size 的 auto 让浏览器记住实测高度，
+     滚回来不跳版。 */
+  .card{content-visibility:auto;contain-intrinsic-size:auto 320px}
   #bgLayer::after{content:"";position:absolute;inset:0;
     background:linear-gradient(180deg,var(--bg-scrim-top),var(--bg-scrim-bot))}
   :root{--bg-scrim-top:rgba(247,248,252,.18);--bg-scrim-bot:rgba(247,248,252,.42)}
@@ -872,6 +877,15 @@
   /* fix54r59 切页动画：玻璃开时只淡入不缩放。整页 transform 缩放会让
      每张卡的 backdrop-filter 逐帧重采样，是切页不跟手的一半原因。 */
   html[data-liquid="on"] .page.pg-in{animation:pgFade 140ms ease-out both}
+  /* 1.5.1-r2 滚动性能：滚动中卡片不做 backdrop 采样/文字阴影/内发光，
+     背景渐变照常透出，停稳恢复。底栏一张保留，不摘。 */
+  html.scrolling[data-liquid="on"] .card{
+    -webkit-backdrop-filter:none!important;backdrop-filter:none!important;text-shadow:none!important}
+  html.scrolling[data-liquid="on"] .card::after{display:none!important}
+  /* 滚动中底栏也摘 SVG 折射只留轻模糊（内容从底栏下滚过时逐帧采样） */
+  html.scrolling[data-liquid="on"] .dock.lg-on{
+    -webkit-backdrop-filter:blur(6px) saturate(1.4)!important;
+    backdrop-filter:blur(6px) saturate(1.4)!important}
   @keyframes pgFade{from{opacity:0}to{opacity:1}}
   /* 背景图选择 */
   .bg-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:4px 0 2px}
@@ -1210,7 +1224,7 @@
    「页面没加载」「页面加载了但 exec 不可用」「exec 可用但 panel-data 没调」。
    这段必须在其它脚本之前，任何早期异常都要能留下痕迹。 */
 (function(){
-  var BUILD = "1.5.0"; // fix54r4
+  var BUILD = "1.5.1"; // fix54r4
   window.__noraBuild = BUILD; // fix54r2: 共享给第二个 IIFE, 修跨作用域 ReferenceError
   var DIR = "/data/adb/modules/nora_adblock";
   function tag(txt){
@@ -1255,10 +1269,16 @@
       (document.body || document.documentElement).appendChild(d);
     } catch(_){}
   }
+  // 1.5.1-r2: page-loaded 探针延后到空闲再发，不与首屏取数抢 shell；
+  // JS 报错探针仍即时发（见上方 error 监听）。
+  var _probeLater = function(){
+    if (window.requestIdleCallback) requestIdleCallback(function(){ send("page-loaded"); }, {timeout: 3000});
+    else setTimeout(function(){ send("page-loaded"); }, 1500);
+  };
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", function(){ send("page-loaded"); });
+    document.addEventListener("DOMContentLoaded", _probeLater);
   } else {
-    send("page-loaded");
+    _probeLater();
   }
   window.__noraProbe = send;
   // 1.4.2-fix24：2.5 秒还没有 ksu 桥，说明这份页面不是跑在 KernelSU WebUI 里
@@ -3850,6 +3870,12 @@
     else setTimeout(run, 30);
   }
   function lgCardsInit(){
+    // 1.5.1-r2: 卡片不再挂 SVG 位移滤镜。真机滚动卡顿主因就是它：
+    // 每张可见卡 backdrop-filter:url(#svg) blur()，滚动时合成器逐帧
+    // 对每张卡做位移采样。卡面保留 CSS blur(1.2px)+saturate 的玻璃
+    // 观感，底栏一张保留 SVG 折射。lgCard* 函数保留不删（开关切换
+    // 的 MutationObserver 还引用 lgCardsOff 清旧内联样式）。
+    return;
     if (lgCardObs || !lgSupported() || !window.IntersectionObserver) return;
     if (document.documentElement.getAttribute("data-liquid") === "off") return;
     lgCardObs = new IntersectionObserver(function(entries){
@@ -3904,7 +3930,16 @@
   // 同步布局（页面有十几张卡、渐变和各种合成层），这是「点一下先卡半拍」
   // 的来源之一。
   var lastScrollY = 0;
-  window.addEventListener("scroll", function(){ lastScrollY = window.scrollY || 0; }, {passive: true});
+  var _scrollClsT = null;
+  window.addEventListener("scroll", function(){
+    lastScrollY = window.scrollY || 0;
+    // 1.5.1-r2: 滚动中临时摘掉卡片 backdrop-filter/文字阴影（见 CSS
+    // html.scrolling），停稳 140ms 后恢复。一次重绘换逐帧重采样。
+    var de = document.documentElement;
+    if (!de.classList.contains("scrolling")) de.classList.add("scrolling");
+    clearTimeout(_scrollClsT);
+    _scrollClsT = setTimeout(function(){ de.classList.remove("scrolling"); }, 140);
+  }, {passive: true});
   // 1.4.1-beta3：界面动画开关（默认开，存 localStorage；不影响任何功能）
   function applyAnim(on){
     document.documentElement.setAttribute("data-anim", on ? "on" : "off");

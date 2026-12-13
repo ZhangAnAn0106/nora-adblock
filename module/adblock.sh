@@ -80,7 +80,19 @@ if [ -z "$TZ" ]; then
 fi
 BIN="$MODDIR/nora-adblockd"
 # 1.4.2-fix26：IP 层（存在才 source，缺文件时主脚本照常跑）
-[ -f "$MODDIR/ipblk.sh" ] && . "$MODDIR/ipblk.sh"
+# 1.5.1-r2 读取优化：ipblk.sh 164KB，每次 exec 都解析。面板高频只读
+# 命令（日志/进度/名单/工具页取数）用不到 IP 层，跳过 source；其余
+# 命令照常加载。跳过名单外的命令行为不变。
+_nora_need_ipblk=1
+case "$1" in
+  panel-log|panel-timing|panel-probe|panel-log-tail|update-rules-state|\
+  sources-progress|probe-sources-poll|probe-sources|get-*|save-*|\
+  recent|top|log|conn-log|appeals|doh-watch|sources-status|dot-source)
+    _nora_need_ipblk=0 ;;
+  panel-data)
+    case "${2:-core}" in tools|settings) _nora_need_ipblk=0 ;; esac ;;
+esac
+[ "$_nora_need_ipblk" = "1" ] && [ -f "$MODDIR/ipblk.sh" ] && . "$MODDIR/ipblk.sh"
 # fix54r2: 删 nora_datadir_heal 建链逻辑（审查 P1-7）。改为一次性迁移：
 # 模块目录里有实体运行时文件而 DATA 没有时搬过去；不覆盖 DATA 已有文件，
 # 不删模块目录里没搬走的文件（代码/data 种子不在清单内，永不搬）。
@@ -1202,15 +1214,32 @@ nora_alt_moddir() {
   esac
 }
 nora_maintain_set() {
-  for _ms_d in "$DATA" "$(nora_alt_moddir)/data"; do
-    mkdir -p "$_ms_d" 2>/dev/null
-    printf '%s %s\n' "$(date '+%s' 2>/dev/null)" "$$" > "$_ms_d/.maintain-stop.tmp.$$" 2>/dev/null \
-      && mv -f "$_ms_d/.maintain-stop.tmp.$$" "$_ms_d/.maintain-stop" 2>/dev/null
-  done
+  # 1.5.1-r2 根因修复：绝不在 modules_update 下建目录。r53 双写时
+  # mkdir -p modules_update/nora_adblock/data，KernelSU 把它当待更新
+  # 模块，下次开机用这个只有空 data 的目录替换正式模块——模块被换
+  # 成空壳（真机实锤：删掉该目录重启模块即恢复）。副目录只在它本身
+  # 已是完整模块（有 module.prop，即真待装更新/已装模块）时才写。
+  mkdir -p "$DATA" 2>/dev/null
+  printf '%s %s\n' "$(date '+%s' 2>/dev/null)" "$$" > "$DATA/.maintain-stop.tmp.$$" 2>/dev/null \
+    && mv -f "$DATA/.maintain-stop.tmp.$$" "$DATA/.maintain-stop" 2>/dev/null
+  _ms_alt=$(nora_alt_moddir)
+  if [ "$_ms_alt" != "$MODDIR" ] && [ -f "$_ms_alt/module.prop" ]; then
+    mkdir -p "$_ms_alt/data" 2>/dev/null
+    printf '%s %s\n' "$(date '+%s' 2>/dev/null)" "$$" > "$_ms_alt/data/.maintain-stop.tmp.$$" 2>/dev/null \
+      && mv -f "$_ms_alt/data/.maintain-stop.tmp.$$" "$_ms_alt/data/.maintain-stop" 2>/dev/null
+  fi
   return 0
 }
 nora_maintain_clear() {
   rm -f "$(nora_maintain_file)" "$(nora_alt_moddir)/data/.maintain-stop" 2>/dev/null
+  # 1.5.1-r2: 清掉旧版双写留下的毒目录（modules_update 下无
+  # module.prop 的残留），防下次开机被管理器换成空壳。
+  _mc_alt=$(nora_alt_moddir)
+  case "$_mc_alt" in
+    */modules_update/*)
+      [ -d "$_mc_alt" ] && [ ! -f "$_mc_alt/module.prop" ] && rm -rf "$_mc_alt" 2>/dev/null
+      ;;
+  esac
   return 0
 }
 nora_maintain_active() {
@@ -2556,7 +2585,7 @@ sec_conn_log() {
 # fix54r11: 写操作清 panel core 缓存，下一次取数必是新值。
 case "$1" in
   panel-data|status|status-slow-refresh|iprev-status|iprev-diag|diag|get-*|*-status|*-check|recent|top|log|conn-log) ;;
-  *) rm -f "$DATA/.panel_core.cache" 2>/dev/null ;;
+  *) rm -f "$DATA/.panel_core.cache" "$DATA/.panel_tools.cache" 2>/dev/null ;;
 esac
 
 case "$1" in
@@ -3035,7 +3064,7 @@ probe-sources)
   case "$_ps_any" in ''|*[!0-9]*) _ps_any=0 ;; esac
   if [ "$_ps_any" = "0" ]; then
     _ps_i=0; _ps_pids=""
-    for _ps_u in https://cdn.jsdelivr.net/ https://quantil.jsdelivr.net/ https://nora-adblock-update.wazjy041006.workers.dev/; do
+    for _ps_u in https://cdn.jsdelivr.net/ https://quantil.jsdelivr.net/ https://rules.1006.ccwu.cc/; do
       _ps_i=$((_ps_i + 1))
       ( curl -s --proto =https --proto-redir =https -o /dev/null --connect-timeout 1 -m 2 --proxy http://127.0.0.1:7890 -w "%{http_code}" "$_ps_u" > "$_ptmp/route_$_ps_i.txt" 2>/dev/null ) &
       _ps_pids="$_ps_pids $!"
@@ -3696,13 +3725,17 @@ update-rules)
     [ "$_fu_max" -gt "$_fu_cap" ] && _fu_max=$_fu_cap
     [ "$_fu_conn" -gt "$_fu_max" ] && _fu_conn=$_fu_max
     rm -f "$2" 2>/dev/null
+    # 1.5.1-r2: GitHub API 线路要 raw Accept 头才回文件内容（否则回
+    # JSON 元数据，解析 0 条被判嫌疑）。其余线路不带此头。
+    _fu_hdr=""
+    case "$1" in https://api.github.com/*) _fu_hdr="Accept: application/vnd.github.raw" ;; esac
     if command -v curl >/dev/null 2>&1; then
       # 不用 -f：要拿到 HTTP 状态码分类（403 被拦 / 404 源错 / 5xx
       # 服务端），-f 会把它们和超时压成同一个失败。状态码自己判。
       if [ "$ROUTE" = "proxy" ]; then
-        _fu_out=$(curl -sSL --compressed --proto =https --proto-redir =https -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' -D "$2.hdr" --connect-timeout "$_fu_conn" --max-time "$_fu_max" --speed-limit "$_fu_speed" --speed-time 10 --max-filesize 8388608 --proxy http://127.0.0.1:7890 -o "$2" -w '%{http_code} %{remote_ip}' "$1" 2>/dev/null)
+        _fu_out=$(curl -sSL --compressed --proto =https --proto-redir =https -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' ${_fu_hdr:+-H "$_fu_hdr"} -D "$2.hdr" --connect-timeout "$_fu_conn" --max-time "$_fu_max" --speed-limit "$_fu_speed" --speed-time 10 --max-filesize 8388608 --proxy http://127.0.0.1:7890 -o "$2" -w '%{http_code} %{remote_ip}' "$1" 2>/dev/null)
       else
-        _fu_out=$(curl -sSL --compressed --proto =https --proto-redir =https -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' -D "$2.hdr" --connect-timeout "$_fu_conn" --max-time "$_fu_max" --speed-limit "$_fu_speed" --speed-time 10 --max-filesize 8388608 --noproxy '*' -o "$2" -w '%{http_code} %{remote_ip}' "$1" 2>/dev/null)
+        _fu_out=$(curl -sSL --compressed --proto =https --proto-redir =https -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' ${_fu_hdr:+-H "$_fu_hdr"} -D "$2.hdr" --connect-timeout "$_fu_conn" --max-time "$_fu_max" --speed-limit "$_fu_speed" --speed-time 10 --max-filesize 8388608 --noproxy '*' -o "$2" -w '%{http_code} %{remote_ip}' "$1" 2>/dev/null)
       fi
       FETCH_RC=$?
       FETCH_HTTP=${_fu_out%% *}; FETCH_REMOTE=${_fu_out##* }
@@ -3787,13 +3820,21 @@ update-rules)
   # relay_url: jsDelivr 主路的中转换算。仅认
   # https://cdn.jsdelivr.net/gh/<owner>/<repo>@<branch>/<file> 形态,
   # 且文件只认 blacklist.txt / whitelist.txt, 换算成 Cloudflare 中转
-  # https://nora-adblock-update.wazjy041006.workers.dev/rules/<file>
+  # https://rules.1006.ccwu.cc/rules/<file>
   # (与 update.json 同一个 Worker, 同样回 Cache-Control: no-store,
   # 中转在边缘拉取, 不受手机直连 raw 常被拦的影响); 其余输出空。
   # 注意: 这里 sed 定界符用 # 而不用 |, 因为文件名分支要写 \| 交替;
   # 定界符是 | 时 \| 会被当成转义的定界符 (字面 |), 交替就失效了。
   relay_url() {
-    printf '%s' "$1" | sed -n 's#^https://cdn.jsdelivr.net/gh/\([^/][^/]*\)/\([^/@][^@]*\)@\([^/][^/]*\)/\(blacklist\.txt\|whitelist\.txt\)$#https://nora-adblock-update.wazjy041006.workers.dev/rules/\4#p'
+    printf '%s' "$1" | sed -n 's#^https://cdn.jsdelivr.net/gh/\([^/][^/]*\)/\([^/@][^@]*\)@\([^/][^/]*\)/\(blacklist\.txt\|whitelist\.txt\)$#https://rules.1006.ccwu.cc/rules/\4#p'
+  }
+  # 1.5.1-r2 api_url: GitHub API 原始内容线路（api.github.com，与
+  # raw/jsDelivr 不同主机、内容实时）。六条旧线路里四条是 jsDelivr
+  # 家族（cdn/quantil/fastly/0106 跳转），jsDelivr 一挂只剩 raw 与
+  # relay；api 线路补独立出口。下载/测速需 Accept: raw 头，见
+  # fetch_url 与测速处。未认证限额 60 次/小时/IP，更新频率远低于此。
+  api_url() {
+    printf '%s' "$1" | sed -n 's#^https://cdn.jsdelivr.net/gh/\([^/][^/]*\)/\([^/@][^@]*\)@\([^/][^/]*\)/\(.*\)$#https://api.github.com/repos/\1/\2/contents/\4?ref=\3#p'
   }
   # cdn_url <host> <url>: jsDelivr 主路换个 CDN 出口 (同内容、不同
   # 节点)。仅认 https://cdn.jsdelivr.net/gh/ 开头的地址, 换算成
@@ -3972,7 +4013,7 @@ update-rules)
   # 代理没就绪；连接被拒绝（rc 7，本机没监听）立即判无代理，不等。
   _proxy_ready() {
     command -v curl >/dev/null 2>&1 || return 1
-    for _pr_u in https://cdn.jsdelivr.net/ https://quantil.jsdelivr.net/ https://nora-adblock-update.wazjy041006.workers.dev/; do
+    for _pr_u in https://cdn.jsdelivr.net/ https://quantil.jsdelivr.net/ https://rules.1006.ccwu.cc/; do
       _pc=$(curl -s --proto =https --proto-redir =https -o /dev/null --connect-timeout 2 -m 3 --proxy http://127.0.0.1:7890 -w "%{http_code}" "$_pr_u" 2>/dev/null)
       _pr_rc=$?
       case "$_pc" in ''|000) ;; *) return 0 ;; esac
@@ -4060,7 +4101,7 @@ update-rules)
   # 丢了这条或下载域进了黑名单，更新会被自家规则拦死、越更越下不
   # 到。种子文件已补齐六域，这里再自愈已有安装的运行时副本。
   _ensure_download_whitelist() {
-    _edw_hosts="cdn.jsdelivr.net quantil.jsdelivr.net fastly.jsdelivr.net 0106.us.ci raw.githubusercontent.com nora-adblock-update.wazjy041006.workers.dev"
+    _edw_hosts="cdn.jsdelivr.net quantil.jsdelivr.net fastly.jsdelivr.net gcore.jsdelivr.net 0106.us.ci raw.githubusercontent.com api.github.com rules.1006.ccwu.cc nora-adblock-update.wazjy041006.workers.dev"
     if [ -s "$_sel_view" ]; then
       _edw_extra=$(awk '{for (i=1;i<=NF;i++) if ($i ~ /^https:\/\//) {u=$i; sub(/^https:\/\//,"",u); sub(/\/.*/,"",u); print u}}' "$_sel_view" 2>/dev/null | sort -u)
       for _edw_h in $_edw_extra; do
@@ -4094,12 +4135,13 @@ update-rules)
   # 该抢在国内节点前面；走代理时不加惩罚，纯按实测。
   _cand_rank() {
     case "$1" in primary) echo 0 ;; quantil) echo 1 ;; fastly) echo 2 ;;
-      cloudflare) echo 3 ;; relay) echo 4 ;; raw) echo 5 ;; *) echo 6 ;; esac
+      gcore) echo 3 ;; cloudflare) echo 4 ;; relay) echo 5 ;;
+      api) echo 6 ;; raw) echo 7 ;; *) echo 8 ;; esac
   }
   _cand_penalty() {
     [ "$ROUTE" = "proxy" ] && { echo 0; return; }
-    case "$1" in primary|quantil|fastly) echo 0 ;;
-      cloudflare|relay) echo 300 ;; raw) echo 2000 ;; *) echo 500 ;; esac
+    case "$1" in primary|quantil|fastly|gcore) echo 0 ;;
+      cloudflare|relay) echo 300 ;; api) echo 1500 ;; raw) echo 2000 ;; *) echo 500 ;; esac
   }
   # _build_candidates <kind> <out>: name<TAB>url。视图里该 kind 的
   # 全部线路 + 由主源派生的 quantil/fastly/relay/raw（用户把源表
@@ -4128,7 +4170,9 @@ update-rules)
     if [ -n "$_bc_orig" ]; then
       for _bc_pair in "quantil $(cdn_url quantil.jsdelivr.net "$_bc_orig")" \
                       "fastly $(cdn_url fastly.jsdelivr.net "$_bc_orig")" \
+                      "gcore $(cdn_url gcore.jsdelivr.net "$_bc_orig")" \
                       "relay $(relay_url "$_bc_orig")" \
+                      "api $(api_url "$_bc_orig")" \
                       "raw $(fallback_url "$_bc_orig")"; do
         _bc_n=${_bc_pair%% *}; _bc_u=${_bc_pair#* }
         [ -n "$_bc_u" ] || continue
@@ -4174,10 +4218,11 @@ update-rules)
         [ -n "$_oc_u" ] || continue
         _oc_safe=$(printf '%s' "$_oc_n" | tr -c 'A-Za-z0-9._-' '_')
         (
+          _oc_hdr=""; case "$_oc_u" in https://api.github.com/*) _oc_hdr="Accept: application/vnd.github.raw" ;; esac
           if [ "$ROUTE" = "proxy" ]; then
-            _r=$(curl -sL --proto =https --proto-redir =https -o /dev/null --connect-timeout 2 -m 3 -r 0-1023 --proxy http://127.0.0.1:7890 -w '%{http_code} %{time_total}' "$(bust_url "$_oc_u")" 2>/dev/null)
+            _r=$(curl -sL --proto =https --proto-redir =https ${_oc_hdr:+-H "$_oc_hdr"} -o /dev/null --connect-timeout 2 -m 3 -r 0-1023 --proxy http://127.0.0.1:7890 -w '%{http_code} %{time_total}' "$(bust_url "$_oc_u")" 2>/dev/null)
           else
-            _r=$(curl -sL --proto =https --proto-redir =https -o /dev/null --connect-timeout 2 -m 3 -r 0-1023 --noproxy '*' -w '%{http_code} %{time_total}' "$(bust_url "$_oc_u")" 2>/dev/null)
+            _r=$(curl -sL --proto =https --proto-redir =https ${_oc_hdr:+-H "$_oc_hdr"} -o /dev/null --connect-timeout 2 -m 3 -r 0-1023 --noproxy '*' -w '%{http_code} %{time_total}' "$(bust_url "$_oc_u")" 2>/dev/null)
           fi
           _c=${_r%% *}; _t=${_r##* }
           case "$_c" in 2??|3??) _m=$(printf '%s' "$_t" | awk '{printf "%d", $1*1000}') ;; *) _m=999999 ;; esac
@@ -4202,6 +4247,8 @@ update-rules)
           mv "$DATA/src_probe_ms_${ROUTE}.cache.tmp.$$" "$DATA/src_probe_ms_${ROUTE}.cache" 2>/dev/null
       fi
     fi
+    _oc_last_ok=$(head -n 1 "$DATA/.src_last_ok" 2>/dev/null </dev/null | tr -d '\r')
+    case "$_oc_last_ok" in ''|*[!A-Za-z0-9._-]*) _oc_last_ok="" ;; esac
     _upd_beat
     for _oc_kind in block allow; do
       _oc_out="$tmpdir/ordered_${_oc_kind}_${ROUTE}.txt"
@@ -4217,11 +4264,33 @@ update-rules)
           _oc_score=$((999999 + _oc_rank * 1000 + $(_cand_penalty "$_oc_n")))
         else
           _oc_score=$((_oc_ms + $(_cand_penalty "$_oc_n")))
+          # 1.5.1-r2 粘性：上次成功线路优先（测速 1KB 快不等于整文件
+          # 稳，实证过的线路少翻车）。测速失败不享受。
+          [ -n "${_oc_last_ok:-}" ] && [ "$_oc_n" = "$_oc_last_ok" ] && _oc_score=$((_oc_score - 600))
         fi
         printf '%s %s %s %s %s\n' "$_oc_score" "$_oc_rank" "$_oc_n" "$_oc_u" "$_oc_ms" >> "$_oc_out.raw"
       done < "$tmpdir/cands_${_oc_kind}.txt"
       sort -n -k1,1 -k2,2 "$_oc_out.raw" 2>/dev/null | awk '{printf "%s\t%s\t%s\n", $3, $4, $5}' > "$_oc_out"
       rm -f "$_oc_out.raw" 2>/dev/null
+      # 1.5.1-r2 下载优化：权威源（relay/relayw/api/raw，内容实时）
+      # 测速与最快镜像差距 ≤1000 分时权威源置顶，一次下载收工——旧
+      # 逻辑先下镜像再下权威比对，3.3MB 下两遍。权威源慢很多时仍
+      # 镜像先行+比对，新鲜度口径不变。手动选源不重排。
+      if [ -z "${PREF_SRC:-}" ] && [ -s "$_oc_out" ]; then
+        awk -F"\t" '
+          { n[NR]=$1; u[NR]=$2; m[NR]=$3 }
+          END {
+            if (NR < 2) { for (i=1;i<=NR;i++) printf "%s\t%s\t%s\n", n[i], u[i], m[i]; exit }
+            auth = 0
+            for (i=1;i<=NR;i++) if (n[i]=="relay"||n[i]=="relayw"||n[i]=="api"||n[i]=="raw") { auth=i; break }
+            if (auth > 1 && m[auth] < 999999 && m[1] < 999999 && m[auth] <= m[1] + 1000) {
+              printf "%s\t%s\t%s\n", n[auth], u[auth], m[auth]
+              for (i=1;i<=NR;i++) if (i != auth) printf "%s\t%s\t%s\n", n[i], u[i], m[i]
+            } else {
+              for (i=1;i<=NR;i++) printf "%s\t%s\t%s\n", n[i], u[i], m[i]
+            }
+          }' "$_oc_out" > "$_oc_out.re" 2>/dev/null && mv "$_oc_out.re" "$_oc_out" 2>/dev/null
+      fi
     done
     echo "$now cloud update: route=$ROUTE order block=[$(awk '{printf "%s:%sms ", $1, $3}' "$tmpdir/ordered_block_${ROUTE}.txt" 2>/dev/null)] pref=${PREF_SRC:-auto}" >> "$DATA/daemon.log" 2>/dev/null
   }
@@ -4302,7 +4371,7 @@ update-rules)
     # （jsDelivr 系/cloudflare）先下到不直接收工，留作 best 继续试
     # 权威源，两边条数取大（校验已过）；权威源全失败才用镜像份。
     # 用户手动选了线路（PREF_SRC）则尊重选择，不比对。
-    _dk_auth_left=$(awk -F"\t" '$1=="relay" || $1=="raw" {c++} END{print c+0}' "$tmpdir/ordered_${_dk_kind}_${ROUTE}.txt" 2>/dev/null)
+    _dk_auth_left=$(awk -F"\t" '$1=="relay" || $1=="relayw" || $1=="raw" || $1=="api" {c++} END{print c+0}' "$tmpdir/ordered_${_dk_kind}_${ROUTE}.txt" 2>/dev/null)
     case "$_dk_auth_left" in ''|*[!0-9]*) _dk_auth_left=0 ;; esac
     _dk_total=$(wc -l < "$tmpdir/ordered_${_dk_kind}_${ROUTE}.txt" 2>/dev/null | tr -d ' ')
     case "$_dk_total" in ''|*[!0-9]*) _dk_total=0 ;; esac
@@ -4313,7 +4382,7 @@ update-rules)
       # r32: 已暂存一份镜像且权威源还没试时，其余镜像直接跳过
       # （同为 jsDelivr 缓存，多下无益），直奔 relay/raw 比对。
       if [ "$_dk_best_n" -ge 0 ] && [ "$_dk_best_suspect" = "0" ] && [ "$_dk_auth_left" -gt 0 ]; then
-        case "$_dk_name" in relay|raw) ;; *) continue ;; esac
+        case "$_dk_name" in relay|relayw|raw|api) ;; *) continue ;; esac
       fi
       [ -n "$_dk_url" ] || _dk_url=$_dk_curl_url
       if [ "$(_upd_left)" -le 25 ]; then
@@ -4325,7 +4394,7 @@ update-rules)
         sleep "$_dk_sleep"
       fi
       _dk_attempts=$((_dk_attempts + 1))
-      case "$_dk_name" in relay|raw) [ "$_dk_auth_left" -gt 0 ] && _dk_auth_left=$((_dk_auth_left - 1)) ;; esac
+      case "$_dk_name" in relay|relayw|raw|api) [ "$_dk_auth_left" -gt 0 ] && _dk_auth_left=$((_dk_auth_left - 1)) ;; esac
       _upd_beat
       _dk_dl="$tmpdir/dl_${_dk_kind}_${_dk_name}"
       _dk_flag="$tmpdir/.prog_done_${_dk_kind}_${_dk_attempts}"
@@ -4371,7 +4440,7 @@ update-rules)
         fi
         # 接受这一份（嫌疑但已是最后一条也接受，guard 后面裁决）。
         # r32: 镜像源先到且还有权威源未试 -> 暂存继续比对，不收工。
-        case "$_dk_name" in relay|raw) _dk_auth=1 ;; *) _dk_auth=0 ;; esac
+        case "$_dk_name" in relay|relayw|raw|api) _dk_auth=1 ;; *) _dk_auth=0 ;; esac
         if [ "$_dk_auth" = "0" ] && [ -z "${PREF_SRC:-}" ] && [ "$_dk_auth_left" -gt 0 ] && [ "$_dk_seen" -lt "$_dk_total" ]; then
           echo "$now cloud update: $_dk_kind via $_dk_name ($ROUTE) ok rules=$_dk_tn, checking authoritative source for fresher copy" >> "$DATA/daemon.log" 2>/dev/null
           if [ "$_dk_tn" -gt "$_dk_best_n" ]; then
@@ -4419,6 +4488,11 @@ update-rules)
       _dk_bytes=$_dk_best_bytes; _dk_raw=$_dk_best_raw; _dk_sha=$_dk_best_sha
       _dk_parse=$_dk_best_parse; _dk_parse_secs=$_dk_best_secs; _dk_suspect=$_dk_best_suspect
       _dk_src_time=$_dk_best_time; _dk_fresh=mirror_only_authoritative_failed
+    fi
+    # 1.5.1-r2: 记住成功线路，下轮排序粘性优先。
+    if [ "$_dk_ok" = "1" ] && [ -n "$_dk_via" ]; then
+      printf '%s\n' "$_dk_via" > "$DATA/.src_last_ok.tmp.$$" 2>/dev/null \
+        && mv "$DATA/.src_last_ok.tmp.$$" "$DATA/.src_last_ok" 2>/dev/null
     fi
     ATTEMPTS_SUMMARY="${ATTEMPTS_SUMMARY:+$ATTEMPTS_SUMMARY }${_dk_kind}:route=$ROUTE,attempts=$_dk_attempts,via=${_dk_via:-none}"
     # 分源状态（字段与旧版兼容，新增 attempts/route/error_kind）。
@@ -6114,12 +6188,10 @@ counts)
   echo "dot_rule_present=$(dot_rule_present)"
   ;;
 panel-data)
-  # 1.4.2-fix54：不靠 service.sh 定时轮（它常随开机链没起来），面板每次打开就
-  # 检查一次「守护在不在 + 名单在不在」，缺啥补啥。
-  nora_ensure_all </dev/null >/dev/null 2>&1 &
-  # 1.4.2-fix24：取数前先把 $DATA/config 与包内 57 键默认表合并并落盘，
-  # 否则面板只看到「面板写过的那几键」，其余设置全走默认值（cfg_keys=4~5）。
-  cfg_merge
+  # 1.5.1-r2: 先解析分区并查缓存，命中直接回——旧版缓存检查在
+  # ensure_all+cfg_merge 之后，命中也要付一遍后台 ensure 与配置合并
+  # 签名（stat+两次 cksum+fork），打开面板肉眼可见地慢。ensure 改
+  # 60 秒节流、cfg_merge 只在缓存未命中时跑。分区解析在下方。
   # 1.4.2-fix3：面板取数用 counts.env 缓存值，不在每次请求里重算 12 万行名单
   # （blocklist.txt 2.2MB，现算一遍要好几秒，会把整个 panel-data 顶到超时，
   # 首屏的「最近拦截」就是这样卡在读取中的）。守护热重载会自己刷新 counts.env。
@@ -6151,16 +6223,29 @@ panel-data)
   # fork + xtables 锁竞争，沙箱计数降了真机没降）；面板 8s 刷新，4s 内
   # 重复请求直接回缓存（切页/连点不再每下全算），过期才重算并回填。
   # 任何写操作命令在入口清缓存（见脚本顶部），不拿旧数骗人。
-  _pd_cache="$DATA/.panel_core.cache"
-  if [ "$_pd_secs" = "core" ] && [ "$_pd_fmt" = "sections" ] && [ -f "$_pd_cache" ]; then
+  # 1.5.1-r2: core/tools 双缓存（12s），命中零计算直接回。写操作在
+  # 脚本入口清两份缓存（见 panel core 缓存清理处），不拿旧数骗人。
+  _pd_cache=""
+  case "$_pd_secs" in
+    core) _pd_cache="$DATA/.panel_core.cache" ;;
+    tools) _pd_cache="$DATA/.panel_tools.cache" ;;
+  esac
+  if [ -n "$_pd_cache" ] && [ "$_pd_fmt" = "sections" ] && [ -f "$_pd_cache" ]; then
     _pd_cts=$(cat "$_pd_cache.ts" 2>/dev/null </dev/null); case "$_pd_cts" in ''|*[!0-9]*) _pd_cts=0 ;; esac
-    _pd_cage=$(( $(date '+%s' 2>/dev/null || echo 0) - _pd_cts )) # fix54r15: toybox stat -c 不可靠，改落盘时间戳
+    _pd_cage=$(( $(date '+%s' 2>/dev/null || echo 0) - _pd_cts ))
     if [ "$_pd_cage" -ge 0 ] && [ "$_pd_cage" -lt 12 ]; then
       cat "$_pd_cache" 2>/dev/null </dev/null
-      echo "$(nora_now) panel-data args=core format=sections ms=cache age=${_pd_cage}s" >> "$DATA/panel.log" 2>/dev/null
       exit 0
     fi
   fi
+  # 缓存未命中才做重活：ensure 节流 60s（守护/名单自检），cfg_merge
+  # 合并默认键（stamp 快路径，配置没变时只付签名成本）。
+  _pd_ens_ts=$(cat "$DATA/.panel_ensure.stamp" 2>/dev/null </dev/null); case "$_pd_ens_ts" in ''|*[!0-9]*) _pd_ens_ts=0 ;; esac
+  if [ $(( $(date '+%s' 2>/dev/null || echo 0) - _pd_ens_ts )) -ge 60 ]; then
+    date '+%s' > "$DATA/.panel_ensure.stamp" 2>/dev/null
+    nora_ensure_all </dev/null >/dev/null 2>&1 &
+  fi
+  cfg_merge
   _pd_t0=$(date '+%s' 2>/dev/null)
   _pd_ns0=$(date '+%s%N' 2>/dev/null); case "$_pd_ns0" in ''|*[!0-9]*) _pd_ns0=$((_pd_t0 * 1000000000)) ;; esac
   _pd_secs_ms=""
@@ -6237,11 +6322,11 @@ panel-data)
       }' "$DATA/.panel_data.out.$$" 2>/dev/null
   else
     cat "$DATA/.panel_data.out.$$" 2>/dev/null </dev/null
-    if [ "$_pd_secs" = "core" ]; then
-      cp -f "$DATA/.panel_data.out.$$" "$DATA/.panel_core.cache.tmp.$$" 2>/dev/null \
-        && mv -f "$DATA/.panel_core.cache.tmp.$$" "$DATA/.panel_core.cache" 2>/dev/null \
-        && date '+%s' > "$DATA/.panel_core.cache.ts" 2>/dev/null \
-        || rm -f "$DATA/.panel_core.cache.tmp.$$" 2>/dev/null
+    if [ -n "$_pd_cache" ]; then
+      cp -f "$DATA/.panel_data.out.$$" "$_pd_cache.tmp.$$" 2>/dev/null \
+        && mv -f "$_pd_cache.tmp.$$" "$_pd_cache" 2>/dev/null \
+        && date '+%s' > "$_pd_cache.ts" 2>/dev/null \
+        || rm -f "$_pd_cache.tmp.$$" 2>/dev/null
     fi
   fi
   _pd_ns1=$(date '+%s%N' 2>/dev/null); case "$_pd_ns1" in ''|*[!0-9]*) _pd_ns1=$(date '+%s' 2>/dev/null)000000000 ;; esac

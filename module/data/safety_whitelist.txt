@@ -29,8 +29,11 @@ igamecj.com
 cdn.jsdelivr.net
 quantil.jsdelivr.net
 fastly.jsdelivr.net
+gcore.jsdelivr.net
+api.github.com
 0106.us.ci
 raw.githubusercontent.com
+rules.1006.ccwu.cc
 nora-adblock-update.wazjy041006.workers.dev
 # 快手核心（fix54r7，2026-12-12）：云端黑名单曾有裸整域
 # ||gifshow.com^ / ||ksapisrv.com^ / ||kwaizt.com^ / ||kuaishouzt.com^，

@@ -6,8 +6,8 @@ SNI** 送进自研的 Go 守护进程判定，命中就返回 NXDOMAIN 或直接
 
 | | |
 |---|---|
-| 版本 | **1.5.0**（versionCode 115） |
-| 架构 | **arm64-v8a**、**x86_64**（两个二进制随包，安装时按设备 ABI 选） |
+| 版本 | **1.4.2-fix54r4**（versionCode 57，IP层优化版；双架构守护二进制同为 1.4.2-fix54，fix54r3 修复重编） |
+| 架构 | **arm64-v8a** 为主，**x86_64** 同版（守护与 IP 层建表器均为双架构；建表器为反推重写版，见「已知限制」） |
 | 环境 | KernelSU / APatch / Magisk；内核需支持 NFQUEUE（`nfnetlink_queue`） |
 | 许可 | GPL-3.0 |
 | 作者 | 桉桉（GitHub [@ZhangAnAn0106](https://github.com/ZhangAnAn0106)） |
@@ -16,8 +16,9 @@ SNI** 送进自研的 Go 守护进程判定，命中就返回 NXDOMAIN 或直接
 > Android by feeding DNS queries and TLS SNI into a custom Go daemon through NFQUEUE.
 > Blocked names get an NXDOMAIN answer or a closed connection. Rules come from a
 > self-hosted list; there is no telemetry and no license check, and it is built to coexist
-> with the BoxProxy transparent proxy. Requires arm64-v8a or x86_64 plus a kernel with
-> NFQUEUE support. GPL-3.0.
+> with the BoxProxy transparent proxy. Requires arm64-v8a (x86_64 builds of
+> both the daemon and the IP-layer builder are bundled at the same version)
+> plus a kernel with NFQUEUE support. GPL-3.0.
 
 ---
 
@@ -29,7 +30,7 @@ SNI** 送进自研的 Go 守护进程判定，命中就返回 NXDOMAIN 或直接
 |---|---|---|
 | `queue 0` | UDP/TCP **53**（DNS） | 直接伪造一个 **NXDOMAIN** 应答返回给发起方 |
 | `queue 1` | TCP **443 / 8443 / 80 / 2053 / 2083 / 2087 / 2096**（TLS 握手的 SNI）；`DOT_FILTER=1` 时再加 **853** | 计算 TCP RST，把连接**当场断开** |
-| — | UDP **443**（QUIC），由 `QUIC_MODE` 决定 | `1`：filter 表 REJECT，逼 App 回落 TCP 再按域名拦；`2`：解析 QUIC Initial 里的 SNI |
+| — | UDP **443**（QUIC），由档位 `IPBLK_MODE` 决定（`QUIC_MODE` 是派生值） | `0`：不处理；`1`（默认）：filter 表 REJECT，逼 App 回落 TCP 再按域名拦；`2`：解析 QUIC Initial 按 SNI 判定（解析失败放行）+ 广告 IP 直丢（IP 拦截层） |
 
 判定顺序（先命中先算）：**我的放行 → 安全白名单 → 我的拦截 → 云端放行（精确 / 通配符）→ 云端拦截（精确 / 通配符）**。
 
@@ -57,14 +58,15 @@ BoxProxy 的流量带自己的 fwmark（默认 `16777216,33554432,50331648`）�
 - SNI 层按 TLS 握手里的域名拦截，支持**分段 ClientHello 重组**（`SNI_REASM=1`）
 - 云端规则自动更新（开机后 + 每 `CLOUD_INTERVAL_HOURS` 小时），带**数量陡降护栏**
 - 三份本地名单：放行 / 拦截 / **DoH 端点表**，面板里分段编辑、保存前校验
-- 可选 **DoT（853）拦截**、**DoH 端点表拦截**（域名 + IP 兜底）、**QUIC** 三档处理
-- 拦截观测：按「域名 + 小时 + uid」聚合的趋势柱状图、今日命中排行、误杀申诉、临时放行
+- 可选 **DoT（853）拦截**（默认关，开前过 `dot-precheck`）、**DoH 端点表拦截**（默认关，域名 + IP 兜底）
+- **QUIC / IP 拦截三档**（`IPBLK_MODE` 单一来源）：`0` 关、`1` 拒绝（默认）、`2` 解析 Initial + IP 拦截
+- 误杀申诉、临时放行（趋势图 / 今日排行 / DoH 观察榜的面板 DOM 已删，不再提供）
 - 连接日志（默认关）、诊断打包、配置备份 / 恢复、清 DNS 缓存
 - 面板自带主题（跟随管理器 / 浅色 / 深色、Monet 取色、液态玻璃底栏、界面动画开关）
 
 ## 安装
 
-1. 在 KernelSU / APatch / Magisk 里刷入 `nora-adblock-1.4.1-module.zip`，重启。
+1. 在 KernelSU / APatch / Magisk 里刷入本版模块 zip（1.4.2-fix54r4），重启。
 2. **首次安装要联网拉一次规则**：进模块 WebUI →「云端规则」→「立即更新」；
    或等开机自动更新。**拉取前不拦截任何域名**（`blocklist.txt` 是空占位）。
 3. 刷入或改过配置后让守护重新读取：
@@ -73,7 +75,8 @@ BoxProxy 的流量带自己的 fwmark（默认 `16777216,33554432,50331648`）�
 sh /data/adb/modules/nora_adblock/adblock.sh restart
 ```
 
-升级：直接刷新版 zip 即可，config 与所有名单不会被覆盖。
+升级：直接刷新版 zip 即可。运行时数据在 `/data/adb/nora_adblock`（config 与所有名单都在那里），
+模块目录只放代码与 `data/` 种子，升级替换模块目录不会覆盖运行时配置与名单。
 
 ## 面板
 
@@ -85,7 +88,8 @@ sh /data/adb/modules/nora_adblock/adblock.sh restart
 |---|---|
 | 运行状态 | 运行/停止大状态、今日拦截与域名数、我的名单 / 上次更新 / BoxProxy / QUIC / DoT 状态行、重启按钮 |
 | 守护详情（折叠） | 展开才读取：pid、握手版本、启动参数、最近日志尾巴 |
-| 拦截开关 | 总开关、DNS、SNI、DoT、DoH、QUIC 模式，改完约 2 秒热生效 |
+| 拦截开关 | 总开关、DNS、SNI、DoT、DoH、QUIC/IP 档位下拉（`0` 关 / `1` 拒绝 / `2` 解析 Initial + IP 拦截），改完约 2 秒热生效 |
+| IP 拦截（档位 2 时生效） | 链里条数、最近刷新、失败域名、IP 层丢弃/连坐放过；立即刷新 / 诊断 / 现场自检 |
 | 最近拦截 | 最近被拦的域名，每条可「放行」「临时放行（10 分钟）」「申诉」 |
 
 ### 功能页
@@ -94,9 +98,7 @@ sh /data/adb/modules/nora_adblock/adblock.sh restart
 |---|---|---|
 | 云端规则 | 更新状态 | 上次更新的时间、结果、源成功数、磁盘条数；「立即更新」「刷新」 |
 | 名单 | 放行 / 拦截 / DoH 端点表 | 三个分段各自编辑并保存；保存前做语法与危险域校验 |
-| 观测诊断 | 误杀申诉 | 面板里点过「申诉」的域名，只写本地 `appeals.log`，不上传 |
-| DoH | 观察开关 + 观察榜 | `DOH_WATCH=1` 时记录见过的 DoH 端点（不拦）；榜单按次数排序 |
-| 趋势与排行 | 拦截趋势 / 今日命中排行 | 24 根小时柱（点某根看那一小时的 Top），以及今日被拦最多的域名 |
+| 观测诊断 | 误杀申诉 | 面板里点过「申诉」的域名，只写本地 `appeals.log`，不上传（趋势图 / 排行 / DoH 观察榜 DOM 已删） |
 
 ### 设置页
 
@@ -135,10 +137,25 @@ sh $M/adblock.sh <命令> [参数]
 | `diag-export` / `config-export` / `config-import` | 诊断打包 / 配置备份 / 恢复 |
 | `set <键> <值>` | 改配置（键名见下节） |
 | `clear-cloud` / `clear-dns-cache` / `update-check` | 清空云端规则 / 清 DNS 缓存 / 查更新 |
+| `set IPBLK_MODE <0\|1\|2>` | 切 QUIC/IP 档位（单一来源；`QUIC_MODE`/`IPBLOCK_ENABLE` 由后端同步派生） |
+| `iprev-refresh` / `iprev-diag` / `netcheck` | IP 层立即刷新（仅档位 2）/ IP 层诊断 / 解析链路现场自检 |
 
 ## 配置项
 
-配置文件：`/data/adb/nora_adblock/config`。面板开关改的就是这里，也可以 `adblock.sh set <键> <值>`。
+配置文件：`/data/adb/nora_adblock/config`（运行时数据目录；包内 `data/config` 只是 52 键默认种子，
+只在缺失时播种/合并）。面板开关改的就是运行时那份，也可以 `adblock.sh set <键> <值>`。
+
+**数据目录**：运行时数据统一在 `/data/adb/nora_adblock`（config、名单、日志、计数、IP 层状态）；
+模块目录 `/data/adb/modules/nora_adblock` 只放代码、二进制与 `data/` 种子。面板定位的
+`discoverDir`/`modDir` 是代码目录，不要与数据目录混淆。
+
+**档位映射**（单一来源 `IPBLK_MODE`，其余为派生只读、后端 `set` 时同步）：
+
+| `IPBLK_MODE` | 含义 | 派生 `QUIC_MODE` | 派生 `IPBLOCK_ENABLE` |
+|---|---|---|---|
+| `0` | 关，UDP/443 不处理 | `0` | `0` |
+| `1`（默认） | 拒绝，REJECT 逼回落 TCP | `1` | `0` |
+| `2` | 解析 Initial + IP 拦截（解析失败放行；广告 IP 直丢） | `2` | `1` |
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -147,12 +164,25 @@ sh $M/adblock.sh <命令> [参数]
 | `DNS_CAPTURE_ROOT` | `0` | `1` 时让 53 端口在所有豁免（回环、uid 0）之前进队列；默认 0，与 BoxProxy 共存时不抢代理 DNS |
 | `SNI_FILTER` | `1` | SNI（443 等）拦截 |
 | `SNI_REASM` | `1` | 分段 ClientHello 重组；乱序立即放弃（等同放行） |
-| `QUIC_FILTER` | `1` | 旧键，等价于 `QUIC_MODE=1`，仍可用 |
-| `QUIC_MODE` | `1` | `0` 不处理 443；`1` filter 表 REJECT 逼回落 TCP；`2` 解析 QUIC Initial |
+| `QUIC_FILTER` | `1` | 旧键（派生/兼容读），默认与档位 `1` 对齐；改档位不要改它 |
+| `IPBLK_MODE` | `1` | **档位单一来源**：`0` 关；`1` 拒绝（默认）；`2` 解析 Initial + IP 拦截 |
+| `QUIC_MODE` | `1`（派生） | 派生只读，与 `IPBLK_MODE` 同值（`0/1/2` 对应）；手改不改档位 |
+| `IPBLOCK_ENABLE` | `0`（派生） | 派生只读：档位 `2` 时为 `1`，其余为 `0`；手改不启停 IP 层 |
+| `IPBLK_MAX` | `8192` | IP 链条数上限，`0` = 不截断（shell 读） |
+| `IPBLK_NET_BYPASS` | `1` | 解析走物理网络旁路，绕开代理 fake-ip（shell 读） |
+| `IPBLK_CHAIN4` / `IPBLK_CHAIN6` | `NORA_AD_IP` / `NORA_AD_IP6` | iptables 链名（shell 读）；须与 `IPBLOCK_SET4/6` 同值 |
+| `IPBLOCK_SET4` / `IPBLOCK_SET6` | `NORA_AD_IP` / `NORA_AD_IP6` | builder 写的集合名（`nora-ipblock` 二进制读）；须与 `IPBLK_CHAIN4/6` 同值 |
+| `IPBLOCK_UPSTREAM` / `_UPSTREAM2` | `223.5.5.5` / `119.29.29.29` | 解析拦截域名的上游 DNS（shell + builder 读） |
+| `IPBLOCK_TTL_MIN` / `_TTL_MAX` | `3600` / `86400` | 解析缓存 TTL 上下限秒（builder 读） |
+| `IPBLOCK_BUDGET_S` / `_CONCURRENCY` | `60` / `32` | 单轮解析预算秒 / 并发（shell 读并传给 builder；后台刷新有下限抬升） |
+| `IPBLOCK_ALLOW_MAX` | `3000` | 放行侧 IP 集合上限（builder 读） |
+| `IPBLOCK_INTERVAL_H` | `6` | IP 层周期刷新间隔小时（shell + builder 读） |
+| `IPBLOCK_NEG_SEED` | `0` | 无读者、已失效（负缓存默认开；关用运行时 `IPBLOCK_NEG_FORCE=0`） |
+| `IPBLOCK_DOH` | `1` | 允许刷新时拉起 `dohfill.sh`（shell 读；包内不带该文件时不起作用） |
 | `QUIC_EXEMPT_PACKAGES` | 空 | 逗号分隔包名，这些 App 的 UDP/443 完全豁免 |
 | `DOT_FILTER` | `0` | TCP 853（DoT）拦截；开前必须跑 `dot-precheck`，Android 私人 DNS 是 fail-closed |
 | `DOH_FILTER` | `0` | 拦 `doh_hosts.txt`（域名）与 `doh_nets.txt`（IP 兜底）；默认关，开了会误伤只用 DoH 的 App |
-| `DOH_WATCH` | `1` | 只记录见过的 DoH 端点（`doh_watch.log`），供观察榜，不拦 |
+| `DOH_WATCH` | `1` | 只记录见过的 DoH 端点（`doh_watch.log`），不拦（面板观察榜已删） |
 | `LOGGING` | `1` | 写 `daemon.log` 与 `blocked.log` 明细；拦截计数不受这个开关影响 |
 | `CLOUD_RULES` | `1` | 允许 `update-rules` 拉取新规则；`0` 时已下载的规则继续生效 |
 | `CLOUD_AUTO` | `1` | 开机后及每隔 `CLOUD_INTERVAL_HOURS` 小时自动更新 |
@@ -169,35 +199,70 @@ sh $M/adblock.sh <命令> [参数]
 | `CONN_LOG_KEEP` / `CONN_LOG_MAX` | `3600` / `200` | 保留秒数 / 环形条数 |
 | `THEME_MODE` / `MONET` / `LIQUID_GLASS` / `BLUR` | `auto` / `1` / `1` / `1` | 面板外观 |
 
-## 目录结构
+## 数据存放（目录结构）
 
-模块目录 `/data/adb/modules/nora_adblock`：
+全部数据分四处，升级保留、卸载删除的范围以此为准：
+
+### 1. 模块代码 `/data/adb/modules/nora_adblock/`
+
+刷包写入，升级整目录替换（`data/` 除外，见下）。不要手动改。
 
 ```
-module.prop             模块信息（name / version / versionCode / author / updateJson）
-adblock.sh              WebUI 后端与命令行入口
-service.sh              开机启动守护
-post-fs-data.sh         早期挂载阶段钩子
-action.sh               管理器里「操作」按钮的入口
-customize.sh            安装脚本（架构校验、播种、版本一致性检查）
-uninstall.sh            卸载清理
-bin/nora-adblockd-arm64 arm64 守护二进制
-bin/nora-adblockd-amd64 x86_64 守护二进制
-webroot/index.html      面板（单文件，无外部依赖）
-data/config             默认配置（只在缺失时播种）
-data/blocklist.txt      云端拦截名单（安装后为空占位，由 update-rules 写入）
-data/whitelist.txt      云端放行名单（同上）
-data/block_wildcard.txt / allow_wildcard.txt   云端通配符
-data/user_blocklist.txt / user_whitelist.txt   我的拦截 / 我的放行（升级不覆盖）
-data/safety_whitelist.txt   安全白名单（支付 / 系统服务 / 时间同步等保险丝，不从云端拉取）
-data/doh_hosts.txt      DoH / HTTPDNS / DoT 端点表（15 条域名）
-data/doh_nets.txt       IP 兜底（8 条 CIDR，v4 ≥ /24、v6 ≥ /64）
-data/rule_sources.txt   规则源（固定 https，block / allow 两类）
+module.prop          模块信息（id=nora_adblock，name=nora-adblockd）
+adblock.sh           面板后端与命令行入口
+ipblk.sh             IP 拦截层（ipset/nft/iptables 分桶、CIDR 聚合、刷新/诊断）
+ecom-guard.sh        电商/支付域名守卫（防误杀支付链路）
+migrate.sh           旧数据目录迁移（一次性，幂等）
+daemon-run.sh        守护拉起包装
+service.sh           开机启动守护与看护
+post-fs-data.sh      开机早期钩子（装链、清毒目录）
+action.sh            管理器「操作」按钮入口
+customize.sh         安装脚本（播种、备份、自愈脚本写入）
+uninstall.sh         卸载清理
+skip_mount           告诉管理器不挂载 system 文件（本模块无 system 覆盖）
+nora-adblockd        守护二进制（安装时按架构从 bin/ 复制）
+nora-ipblock         IP 层建表器（同上）
+ipset                内置静态 ipset（同上）
+bin/                 双架构二进制源（arm64/amd64，装完只留另一架构）
+webroot/index.html   面板（单文件，无外部依赖）
+META-INF/            Magisk 兼容安装模板（KernelSU 不走这里）
 ```
 
-运行期数据目录 `/data/adb/nora_adblock`：`config`、上面这些名单、`daemon.log`、`blocked.log`、
-`blocked_stats`、`block_observe.tsv`、`doh_watch.log`、`conn.log`、`appeals.log`、`cloud_status.txt`、
-`doh_state.txt`、`panel_perf.log`、`nora-adblockd.pid`。
+### 2. 运行数据 `/data/adb/modules/nora_adblock/data/`
+
+所有运行期数据只存这里（r29 起统一，旧 `/data/adb/nora_adblock/` 已弃用，
+安装时抢救配置后删除）。升级不覆盖用户文件，卸载随模块目录删除。按类分：
+
+| 类别 | 文件 | 说明 |
+|---|---|---|
+| 配置 | `config` | 全部开关与参数，面板改的就是它；升级只补新键、不覆盖已有值 |
+| 云端名单 | `blocklist.txt`、`whitelist.txt`、`block_wildcard.txt`、`allow_wildcard.txt` | 面板「立即更新」从云端下载，覆盖更新；删了会重新下载 |
+| 规则源 | `rule_sources.txt`、`rules.meta`、`rules.env`、`rules_sync.state`、`cloud_status.txt`、`cloud_progress.txt` | 订阅地址与上次同步状态 |
+| 我的名单 | `user_blocklist.txt`、`user_whitelist.txt`、`temp_allow.tsv` | 手动拦截/放行与临时放行，升级永不覆盖 |
+| 内置保险表 | `safety_whitelist.txt`、`doh_hosts.txt`、`doh_nets.txt` | 支付/系统/连通性放行与 DoH/DoT 端点，升级合并补齐 |
+| IP 层 | `ipblock.list`、`ipcache.tsv`、`ipblock.state`、`ipblock.apply`、`ipblock.backend`、`iprev.*`、`quic.state` | 解析出的 IP 清单、缓存与后端状态，删了会自动重建 |
+| 统计 | `blocked_stats`、`block_observe.tsv`、`counts.env`、`app_labels.tsv` | 今日拦截计数、域名聚合、名单条数缓存、应用名缓存 |
+| 日志 | `daemon.log`、`blocked.log`、`panel.log`、`panel_perf.log`、`ipblock.log`、`update-rules.log`、`conn.log`、`appeals.log`、`migrate.log` | 均有大小上限自动轮转，见「日志与诊断」 |
+| 状态/缓存 | `boxproxy.state`、`.panel_core.cache`、`.panel_tools.cache`、`.status_slow.env`、`src_probe_cache.txt` | 面板与探测缓存，删了自动重建 |
+| 锁/临时 | `.maintain-stop`、`.service.lock`、`.cloud_update.lock`、`.cloud_tmp.*` 等点文件 | 运行中短暂存在，正常退出自清；不要手动建删 |
+
+### 3. 自愈备份（模块目录外）
+
+```
+/data/adb/.nora_adblock_restore/module/   代码+关键名单备份（安装时写入）
+/data/adb/post-fs-data.d/nora-adblock-restore.sh
+                                          开机自检：先删毒目录（见下），
+                                          模块目录被删空时从备份恢复
+```
+
+真卸载时两者一并删除，不留残留。
+
+### 4. 禁区：`/data/adb/modules_update/`
+
+这是管理器的待更新暂存区。**任何脚本都不要在这里建 `nora_adblock` 目录**：
+管理器开机时会用它替换正式模块，里面只有空 `data/` 就会把模块换成空壳
+（1.5.1-r2 已修复旧版维护标志双写误建此目录的根因，并自清残留）。
+只有刷包安装时管理器自己写入的完整模块（带 `module.prop`）才是合法的。
 
 ## 日志与诊断
 
@@ -206,7 +271,7 @@ data/rule_sources.txt   规则源（固定 https，block / allow 两类）
 | `daemon.log` | 守护启停、规则重载、判决失败 | 单文件 512 KB，超限自动轮转 |
 | `blocked.log` | 每次拦截的明细 | 受 `LOGGING` 控制 |
 | `blocked_stats` | 今日拦截计数（总数 / 唯一域名） | 不受 `LOGGING` 影响 |
-| `block_observe.tsv` | 域名 + 小时 + uid 聚合 | 趋势图与排行的数据源 |
+| `block_observe.tsv` | 域名 + 小时 + uid 聚合 | 观测数据文件（面板趋势图已删，`get-observe` 仍可查） |
 | `doh_watch.log` | 见过的 DoH 端点 | 仅 `DOH_WATCH=1` |
 | `conn.log` | 已解析的连接 | 仅 `CONN_LOG=1`，环形保留 |
 | `appeals.log` | 本地申诉 | 只写本地，不上传 |
@@ -247,10 +312,24 @@ sh /data/adb/modules/nora_adblock/adblock.sh diag-export   # 打包现场到 Dow
 - **DoH 拦截默认关**，开启后只用 DoH 的 App 可能直接没网——这正是默认关的原因。
 - **DoT 默认关**：Android 私人 DNS 是 fail-closed，开启前必须 `dot-precheck`，否则可能「连着但没网」。
 - **加密 SNI（ECH）看不到域名**，这类连接不会被 SNI 规则命中，等同放行。
-- **QUIC 模式 2** 依赖 1.4.1 的守护二进制；旧内核/旧二进制下会被钳回 1。
+- **档位 2（解析 Initial + IP 拦截）** 依赖守护 + `nora-ipblock` 建表器（双架构均有）；
+  IP 层起不来时会回落到「拒绝」并在面板黄条说明，修好后重选第 2 项。
+- **建表器是反推重写版**：原 `nora-ipblock` 源码遗失，fix54r3 按原二进制实测行为
+  重写（0.1.0-beta23-r3，双架构）；与原版的已知差异见
+  `CHANGELOG-1.4.2-fix54r3.md`，档位 2 建链条数尚未与原版真机对比。
 - 云端规则来自公共拦截列表，**可能误杀**：安全白名单兜住支付/系统服务，其余请在「最近拦截」里放行或申诉。
 - 面板与守护通过管理器的 `exec` 通信：宿主 exec 冷启动慢时，**首次**取数会慢一些（1.4.1 已改成
   切页不等数据、先显示缓存再后台刷新）。
+
+## 卸载与残留
+
+- 卸载脚本会停守护、清全部自家 iptables 链（含 IP 层链与旁路路由/MARK）并删除
+  数据目录 `/data/adb/nora_adblock`；用户名单与 config 会先备份到
+  `/data/local/tmp/nora_adblock_backup_<时间>`，重装后可拷回。
+- iptables 链、策略路由等内核运行时状态本来就不跨重启保留；若卸载后仍怀疑有残留
+  （例如 QUIC 仍被拒），重启一次即可回到系统默认。
+- 本模块不持久化改写 sysctl；个别运行时内核参数（如转发/反向路径类）即使被其它
+  工具改过，卸载脚本也不会逐项还原，重启后由系统恢复默认值。
 
 ## 免责声明与出处
 
@@ -266,6 +345,16 @@ sh /data/adb/modules/nora_adblock/adblock.sh diag-export   # 打包现场到 Dow
 
 ## 版本记录
 
+- **1.4.2-fix54r3**（versionCode 56）：守护 Go 源码审查修复（畸形包 panic、QUIC
+  包号长度与 SNI 解析、单例锁、stop 保证、配置竞态与热重载、DNS_CAPTURE_ROOT、
+  通配符封网防护等，逐条见 `CHANGELOG-1.4.2-fix54r3.md`）；守护双架构同版重编
+  （amd64 不再是 1.4.1 旧版）；IP 层建表器反推重写并补 amd64 版。
+- **1.4.2-fix54r2**（versionCode 55）：fix54 审查修复版——总开关关闭后不再被面板/看护
+  自动拉起；默认 `DOT_FILTER=0`/`DOH_FILTER=0`（不再静默开启绕过 precheck）；
+  运行时数据目录统一 `/data/adb/nora_adblock`；档位只认 `IPBLK_MODE`
+  （默认 `1` 拒绝，`QUIC_MODE`/`IPBLOCK_ENABLE` 为派生）；面板修 iprev-diag 无限循环、
+  线路名注入、假成功与两个 ReferenceError；卸载清全部自家链与旁路。
+  arm64 守护仍为 1.4.2-fix54，amd64 仍为 1.4.1 旧版且无 IP 层建表器。
 - **1.4.1**（build 48）：面板三页重排；切页不再等 shell（点击即切换 + 180 ms 合成层动画，
   数据异步补上，切回用缓存 + 空闲预热）；趋势数据服务端聚合，下发体积与前端解析耗时大幅下降；
   「更新规则」的日志 / 面板 / 磁盘结论统一同源，修复每次显示失败并用旧配置的问题；

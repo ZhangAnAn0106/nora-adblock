@@ -34,6 +34,16 @@ nora_enabled() { _ne_v=$(nora_cfg ENABLED); [ -z "$_ne_v" ] || [ "$_ne_v" = "1" 
 # （DATA 里已有的数据照常能用），但记进 migrate.log 供面板/排障看，
 # 下次开机或重装时 migrate 会幂等重试；源文件从不删除，不会越搬越少。
 mkdir -p "$DATA" 2>/dev/null
+# 1.5.1-r2: 同 service.sh，清 modules_update 毒目录（无 module.prop
+# 的残留），防管理器下次开机把正式模块换成空壳。
+case "$MODDIR" in
+  */modules/*)
+    _pfd_upd=$(printf '%s' "$MODDIR" | sed 's|/modules/|/modules_update/|')
+    if [ -d "$_pfd_upd" ] && [ ! -f "$_pfd_upd/module.prop" ]; then
+      rm -rf "$_pfd_upd" 2>/dev/null
+    fi
+    ;;
+esac
 if [ -f "$MODDIR/migrate.sh" ]; then
   ( . "$MODDIR/migrate.sh"; nora_migrate_data )
   _mig_rc=$?

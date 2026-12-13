@@ -34,6 +34,18 @@ export NORA_DATA_DIR="$DATA" NORA_ADBLOCK_DIR="$DATA" NORA_LIST_DIR="$DATA"
 # 看护停守护的收敛判断 "$BIN" --status 永远跑不起来）。
 BIN="$MODDIR/nora-adblockd"
 mkdir -p "$DATA" 2>/dev/null
+# 1.5.1-r2: 清旧版维护标志双写留下的毒目录——modules_update 下无
+# module.prop 的残留会被 KernelSU 当待更新模块，开机换掉正式模块
+# 只剩空 data（模块掉失根因，真机实锤）。有 module.prop 是真待装
+# 更新，不动。
+case "$MODDIR" in
+  */modules/*)
+    _svc_upd=$(printf '%s' "$MODDIR" | sed 's|/modules/|/modules_update/|')
+    if [ -d "$_svc_upd" ] && [ ! -f "$_svc_upd/module.prop" ]; then
+      rm -rf "$_svc_upd" 2>/dev/null
+    fi
+    ;;
+esac
 
 # fix54r2: 精确读 config 键（取末行、剥 CR/空白）。旧 grep '^ENABLED=1'
 # 会把 ENABLED=10、重复键里靠前的一行也认成开。
@@ -246,7 +258,11 @@ cloud_check() {
       return 0
     fi
   fi
-  rules_n=$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "${NORA_LIST_DIR:-$MODDIR/data}/blocklist.txt" 2>/dev/null | wc -l | tr -d ' ')
+  # 1.5.1-r2: 条数先读 counts.env 缓存，不再 grep 15 万行名单。
+  rules_n=$(grep -m1 '^block=' "$DATA/counts.env" 2>/dev/null | cut -d= -f2 | tr -dc '0-9')
+  if [ -z "$rules_n" ]; then
+    rules_n=$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "${NORA_LIST_DIR:-$MODDIR/data}/blocklist.txt" 2>/dev/null | wc -l | tr -d ' ')
+  fi
   [ -z "$rules_n" ] && rules_n=0
   if [ "$rules_n" -lt 100 ]; then
     sh "$MODDIR/adblock.sh" update-rules >/dev/null 2>&1 &
@@ -498,7 +514,15 @@ while true; do
   fi
   now_s=$(date '+%s' 2>/dev/null)
   case "$now_s" in ''|*[!0-9]*) now_s=0 ;; esac
-  if [ "$now_s" -gt 0 ] && [ $((now_s - last_cloud_check)) -ge 3600 ]; then
+  # 1.5.1-r2 自动更新调度：检查间隔从固定 1 小时改为——时钟未就绪
+  # （开机 1970）不消耗检查名额、60 秒后再看；上轮更新失败时 10 分
+  # 钟重试（开机网络没起来/瞬时抖动不用等满 1 小时）；正常成功后
+  # 仍每小时检查是否到期。cloud_check 内部到期判断不变，不会刷屏
+  # 下载：没到期直接返回。
+  _cloud_gap=3600
+  _cloud_result=$(grep -m1 '^result=' "$DATA/cloud_status.txt" 2>/dev/null | cut -d= -f2)
+  case "$_cloud_result" in ok|running|'') ;; *) _cloud_gap=600 ;; esac
+  if [ "$now_s" -gt 1704067200 ] && [ $((now_s - last_cloud_check)) -ge "$_cloud_gap" ]; then
     last_cloud_check=$now_s
     cloud_check
   fi
