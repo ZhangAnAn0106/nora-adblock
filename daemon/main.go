@@ -86,7 +86,7 @@ func boolInt(v bool) int {
 // daemonVersion is stamped into the startup log line so daemon.log alone
 // proves which binary is actually running on the device (a cover-install
 // without reboot keeps the old process alive — this is how you tell).
-const daemonVersion = "1.5.1"
+const daemonVersion = "1.6.0"
 
 const defaultDataDir = "/data/adb/modules/nora_adblock/data"
 
@@ -1220,7 +1220,7 @@ func (d *daemon) dnsDecide(name string, cfg Config) (blocked, dohOnly, dohMatch 
 			d.dnsCache = make(map[string]dnsVerdict)
 		}
 	}
-	d.dnsCache[name] = dnsVerdict{blocked, dohOnly, dohMatch, cfg.DOHFilter, cfg.DOHWatch, now + int64(15*time.Second)}
+	d.dnsCache[name] = dnsVerdict{blocked, dohOnly, dohMatch, cfg.DOHFilter, cfg.DOHWatch, now + int64(60*time.Second)}
 	d.dnsCacheMu.Unlock()
 	return blocked, dohOnly, dohMatch
 }
@@ -3515,6 +3515,9 @@ func main() {
 		// eBPF IP-block program. Pure subcommand like parse-rules:
 		// no pidfile, log file or version gate.
 		os.Exit(ebpfProbeCmd())
+	case "fetch":
+		// 1.5.1: 内置 HTTPS 下载器（无 curl/wget 时云端下载兜底）。
+		os.Exit(fetchCmd(os.Args[2:]))
 	case "app-label":
 		// fix54r55: APK 应用名解析（拦截名单显示应用名）。纯子命令。
 		os.Exit(appLabelCmd(os.Args[2:]))

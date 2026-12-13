@@ -2777,7 +2777,7 @@ ipblk_flush() {
 }
 
 # 面板要的一份合并输出：后端可用性 + 表条目/刷新时间 + 分项计数 + 不可用原因。
-ipblk_status() {
+ipblk_status_compute() {
   # fix54r2 (P1-19): status 只读探测缓存，不再真往 OUTPUT 插跳转探测
   _bk=$(ipblk_backend_cached)
   echo "ipblk_mode=$(ipblk_mode)"
@@ -3075,4 +3075,19 @@ $_o"
   # 1.4.1-beta32 修：诊断内容要真的打出来（面板读的就是这条命令的 stdout）
   printf '%s\n' "$cmd_out"
   return 0
+}
+
+# 1.5.2-r5: ipblk 状态段缓存 20s。原实现每轮几十次子 shell fork，
+# 是 panel-data status 段 1.4s 的大头；字段变化慢，20s 缓存无感。
+ipblk_status() {
+  _isc="$DATA/.ipblk_status.cache"
+  if [ -z "${NORA_STATUS_FRESH:-}" ] && [ -f "$_isc" ]; then
+    _its=$(cat "$_isc.ts" 2>/dev/null); case "$_its" in ''|*[!0-9]*) _its=0 ;; esac
+    _iage=$(( $(date '+%s' 2>/dev/null || echo 0) - _its ))
+    cat "$_isc"; if [ "$_iage" -ge 60 ]; then ( ipblk_status_compute > "$_isc.tmp.$$" 2>/dev/null && mv -f "$_isc.tmp.$$" "$_isc" && date '+%s' > "$_isc.ts" ) & fi; return 0
+  fi
+  ipblk_status_compute > "$_isc.tmp.$$" 2>/dev/null
+  mv -f "$_isc.tmp.$$" "$_isc" 2>/dev/null
+  date '+%s' > "$_isc.ts" 2>/dev/null
+  cat "$_isc"
 }

@@ -360,6 +360,13 @@ svc_cooldown() {
       fi
     done
     svc_guard_poll
+    # 1.5.2-r5: 面板缓存预热（50s 一轮后台刷新 core/tools，
+    # TTL 60s，打开面板永远命中缓存，不等 status 段 1.4s 计算）
+    _po=$(cat "$DATA/.panel_open" 2>/dev/null); case "$_po" in ''|*[!0-9]*) _po=0 ;; esac
+    if [ $((_loop_now - ${_last_panel_warm:-0})) -ge 50 ] && [ $((_loop_now - _po)) -lt 600 ]; then
+      _last_panel_warm=$_loop_now
+      ( nice -n 10 sh "$MODDIR/adblock.sh" panel-data core >/dev/null 2>&1 ) &
+    fi
   done
   _cooldown_until=0
   svc_log "crash-loop breaker: cooldown over, half-open retry"
@@ -374,6 +381,11 @@ while true; do
     # r47: 存活时长记账。旧版 ensure 一成功就 fail=0，守护起来
     # 几秒就崩、再被拉起的循环永远不触发退避。活满 120s 才清 fail；
     # 短命死亡记一次 fail（ensure 连败也记，见下）。
+    # 面板缓存常驻预热：30s 一轮，打开永远命中
+    if [ $((_loop_now - ${_last_panel_warm:-0})) -ge 30 ]; then
+      _last_panel_warm=$_loop_now
+      ( nice -n 10 sh "$MODDIR/adblock.sh" panel-data core >/dev/null 2>&1 ) &
+    fi
     if nora_daemon_alive; then
       [ "$_alive_since" = "0" ] && _alive_since=$_loop_now
       if [ "$fail" -gt 0 ] && [ $((_loop_now - _alive_since)) -ge 120 ]; then

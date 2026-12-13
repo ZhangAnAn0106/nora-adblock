@@ -124,7 +124,7 @@ IPBLOCK_TTL_MAX=86400
 #   秒数; shell 后台刷新时有下限抬升, 这里的 60 不会把整轮截断在 60 秒。
 IPBLOCK_BUDGET_S=60
 # IPBLOCK_CONCURRENCY(shell 读并 export 给 builder, builder 也读): 解析并发数。
-IPBLOCK_CONCURRENCY=96
+IPBLOCK_CONCURRENCY=64
 # IPBLOCK_ALLOW_MAX(builder 读, shell 不读): 放行侧单轮新查域名上限(veto 基数)。
 # fix55-taskB: 3000->6000, 任务序轮转后 cap 不再恒截字母尾部。
 IPBLOCK_ALLOW_MAX=6000

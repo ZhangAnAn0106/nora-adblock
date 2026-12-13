@@ -102,12 +102,11 @@ done
 # AArch64。注意：head -c 64 | grep 'AArch64' 在真机上永远匹配不到
 # （头里只有二进制字段，没有这串 ASCII），不能用那写法。
 [ -z "$ARCH" ] && ARCH=$(getprop ro.product.cpu.abi 2>/dev/null)
-# 1.4.0：双架构。arm64 与 x86_64 各带一个二进制，按设备 ABI 选。
-# e_machine（ELF 头偏移 18，2 字节小端）183=AArch64，62=x86-64。
+# 1.5.1-r4：只带 arm64（砍 x86_64 模拟器二进制减体积）。
+# e_machine（ELF 头偏移 18，2 字节小端）183=AArch64。
 case "$ARCH" in
   arm64*|aarch64) _TAG=arm64; _MACH=183 ;;
-  x86_64|amd64|x64) _TAG=amd64; _MACH=62 ;;
-  *) abort "不支持的架构（当前: $ARCH；只带 arm64 与 x86_64）" ;;
+  *) abort "不支持的架构（当前: $ARCH；本包只带 arm64）" ;;
 esac
 
 # P0 安装权限：1.3.5 包内脚本存的是 0660、无执行位，二进制 0770；
@@ -196,8 +195,8 @@ if [ ! -x "$_BIN" ]; then
 fi
 if command -v restorecon >/dev/null 2>&1; then
   ilog "- 修复文件标签…"
-  ( restorecon -RF "$MODPATH" >/dev/null 2>&1 & _rp=$!; _rw=0
-    while kill -0 "$_rp" 2>/dev/null && [ "$_rw" -lt 10 ]; do sleep 1; _rw=$((_rw+1)); done
+  ( restorecon "$MODPATH/nora-adblockd" "$MODPATH/nora-ipblock" "$MODPATH/ipset" "$MODPATH"/*.sh >/dev/null 2>&1 & _rp=$!; _rw=0
+    while kill -0 "$_rp" 2>/dev/null && [ "$_rw" -lt 50 ]; do sleep 0.2; _rw=$((_rw+1)); done
     kill -9 "$_rp" 2>/dev/null ) 2>/dev/null
 fi
 
@@ -778,7 +777,7 @@ if [ -x "$MODPATH/nora-adblockd" ]; then
   _fs_log="${TMPDIR:-/data/local/tmp}/nora_fs.$$"
   sh "$MODPATH/adblock.sh" force-stop >"$_fs_log" 2>&1 & _fs_pid=$!
   _fs_w=0
-  while kill -0 "$_fs_pid" 2>/dev/null && [ "$_fs_w" -lt 25 ]; do sleep 1; _fs_w=$((_fs_w+1)); done
+  while kill -0 "$_fs_pid" 2>/dev/null && [ "$_fs_w" -lt 125 ]; do sleep 0.2; _fs_w=$((_fs_w+1)); done
   if kill -0 "$_fs_pid" 2>/dev/null; then kill -9 "$_fs_pid" 2>/dev/null; _fs_rc=124; else wait "$_fs_pid"; _fs_rc=$?; fi
   _fs_out=$(head -c 300 "$_fs_log" 2>/dev/null); rm -f "$_fs_log" 2>/dev/null
   if [ "$_fs_rc" = "0" ]; then
@@ -812,7 +811,7 @@ elif [ -x "$MODPATH/nora-adblockd" ]; then
       sleep 10
       grep -q '^state_class=off' "$DATA/ipblk.apply" 2>/dev/null && sh "$MODPATH/adblock.sh" iprev-ensure >/dev/null 2>&1
     ) >/dev/null 2>&1 &
-    sleep 2
+    _sw=0; while [ "$_sw" -lt 10 ] && [ ! -f "$DATA/daemon.pid" ]; do sleep 0.2; _sw=$((_sw+1)); done
     if sh "$MODPATH/adblock.sh" status >/dev/null 2>&1; then
       ilog "- 守护进程已启动"
     else

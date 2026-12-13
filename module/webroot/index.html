@@ -430,7 +430,7 @@
   .stat3 span{font-size:11.5px;color:var(--lg-text-sub);margin-top:2px}
   .kv{gap:16px 14px;padding-top:4px} /* fix54r26 留白 */
   .kv > div{min-width:0}
-  .kv > div:nth-child(5){grid-column:1/-1}
+
   .kv span{font-size:var(--lg-label);color:var(--lg-text-sub);line-height:1.45}
   .kv b{font-size:13.5px;line-height:1.45;margin-top:3px;font-weight:650;white-space:normal;overflow-wrap:anywhere} /* fix54r21 不截断 */
   .kv .kv-time{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px;font-variant-numeric:tabular-nums;letter-spacing:-.2px}
@@ -951,10 +951,98 @@
     accent-color:var(--accent);background:transparent;cursor:pointer;touch-action:pan-y}
   .bg-opacity input[type="range"]:disabled{opacity:.4;cursor:default}
   .bg-opacity-scale{display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-top:-2px}
+/* 自适应低端机：关模糊/动画/阴影，屏外卡跳过渲染 */
+html.lowend *{animation:none!important;transition:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+html.lowend .card{content-visibility:auto;contain-intrinsic-size:auto 300px;box-shadow:none!important}
+html.lowend .bg-layer{display:none!important}
+/* 1.5.2-r5 整体布局优化：统一间距/圆角/行高/触摸区 */
+:root{--radius:20px;--lg-radius:20px;--lg-radius-sm:14px}
+main{padding-left:14px;padding-right:14px}
+.sect{font-weight:700;letter-spacing:.04em;text-transform:none;margin:18px 4px 8px}
+.card{border-radius:var(--radius)}
+.switch{min-height:56px;padding:10px 2px;align-items:center}
+.switch+.switch{border-top:1px solid var(--lg-line)}
+button{min-height:44px;border-radius:14px}
+.btnrow{gap:8px}
+input,select,textarea{border-radius:12px}
+.cardhead{min-height:32px}
+@media (max-width:430px){
+  main{padding-left:10px;padding-right:10px}
+  .card{padding:12px;border-radius:18px}
+  .sect{margin:14px 2px 6px}
+  header h1{font-size:23px}
+}
+@media (min-width:700px){
+  main{padding-left:20px;padding-right:20px}
+  .card{padding:18px}
+}
+/* 1.5.2-r5 hero 布局：小格等高两列，末格整行横排 */
+.hero-rate{padding:12px 14px}
+.stat3{gap:8px}
+.stat-cell{padding:12px 4px}
+.kv{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.kv>div{min-height:72px;display:flex;flex-direction:column;justify-content:center;padding:10px 12px}
+.kv>div:last-child{grid-column:1/-1;min-height:56px;flex-direction:row;align-items:center;gap:12px;flex-wrap:wrap}
+.kv>div:last-child span{flex:none}
+.hero-layers{margin-bottom:10px}
+/* 1.5.2-r5 云端/IP 卡布局 + 动画流畅 */
+.cloud-card .kv>div{min-height:64px}
+.src-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--lg-line)}
+.src-row .mono{flex:1 1 140px;min-width:0;word-break:break-all}
+.page.pg-in{animation:pgFade 160ms cubic-bezier(.25,.8,.35,1) both}
+@keyframes pgFade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.dock{will-change:transform;transform:translateX(-50%) translateZ(0)}
+.card{transform:translateZ(0)}
+button,.dock-tab{-webkit-tap-highlight-color:transparent}
+@media (prefers-reduced-motion:reduce){.page.pg-in{animation:none}}
+/* 切页时底栏降模糊，防合成卡顿 */
+html.switching .dock{-webkit-backdrop-filter:blur(4px)!important;backdrop-filter:blur(4px)!important}
+/* 云端规则行整改：文件名整行，条数/状态 pill 第二行靠右 */
+#cloudList .rowline{flex-wrap:wrap;row-gap:6px;padding:12px 0}
+#cloudList .rowline .dom{flex:1 1 100%;font-size:14px;line-height:1.5}
+#cloudList .rowline .cnt{margin-left:auto}
+.listmeta{line-height:1.6}
+#cloudList .rowline{justify-content:space-between}
+#cloudList .rowline .cnt{margin-left:0}
+.cloud-detail summary{font-size:12.5px;color:var(--muted);cursor:pointer;padding:4px 0}
+/* 纯黑/护眼/自定义色/背景模糊 */
+:root[data-theme-mode="oled"]{--bg:#000;--card:#000;--tile:#0d0d0d;--btn:#111;--glass-bg:rgba(0,0,0,.85);--glass-tint-card:rgba(0,0,0,.6)} :root[data-theme-mode="oled"] .card{background:#000!important} :root[data-theme-mode="oled"] #bgLayer{display:none}
+:root[data-theme-mode="warm"]{--bg:#f5ecd7;--card:#fdf6e3;--text:#433422;--tile:#efe3c8;--btn:#efe3c8}
+#bgLayer{filter:blur(var(--bg-blur,0px))}
+.accent-grid{display:flex;gap:10px;flex-wrap:wrap;padding:6px 0}
+.accent-dot{width:40px;height:40px;border-radius:50%;border:3px solid transparent;cursor:pointer;padding:0;min-height:40px}
+.accent-dot.on{border-color:var(--text)}
+/* 外观卡布局 */
+#themeModeRow{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+#themeModeRow button{min-height:44px;border-radius:14px}
+.bg-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+/* IP 卡布局整改 */
+.kv-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.kv-grid .kv{min-height:76px}
+/* 首帧先实底，玻璃延后挂，参数先显示 */
+html.booting .card,html.booting .dock{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+.card{content-visibility:auto;contain-intrinsic-size:auto 280px}
 </style>
 </head>
 <body>
 <div id="bgLayer" aria-hidden="true"></div>
+<script>
+/* 自适应设备：低内存/少核/上次加载慢 -> 低端模式（只影响面板渲染） */
+(function(){
+  try{
+    var low=false;
+    if(navigator.deviceMemory && navigator.deviceMemory<=4) low=true;
+    if(navigator.hardwareConcurrency && navigator.hardwareConcurrency<=4) low=true;
+    if(localStorage.getItem("nora_lowend")==="1") low=true;
+    if(low) document.documentElement.classList.add("lowend");
+    window.__nora_t0=performance.now();
+    document.addEventListener("DOMContentLoaded",function(){
+      var dt=performance.now()-window.__nora_t0;
+      if(dt>1500){ localStorage.setItem("nora_lowend","1"); document.documentElement.classList.add("lowend"); }
+    });
+  }catch(e){}
+})();
+</script>
 <script>
 /* fix54r57 背景首帧：不等 panel-data 回读，先按上次选择画背景，避免闪白。 */
 (function(){try{
@@ -1053,8 +1141,8 @@
       <div><span>链里条数</span><b id="iprevEntries">—</b></div>
       <div><span>最近刷新</span><b class="kv-time" id="iprevRefresh">—</b></div>
       <div><span>本轮失败域名</span><b id="iprevFail">—</b></div>
-      <div><span>IP 层丢弃</span><b id="iprevDrop">—</b></div>
       <div><span>连坐放过</span><b id="iprevAllow">—</b></div>
+      <div style="grid-column:1/-1"><span>IP 层丢弃</span><b id="iprevDrop">—</b></div>
     </div>
     <div class="btnrow three"><button id="btnIprevRefresh">立即刷新</button><button id="btnIprevDiag">诊断</button><button id="btnNetcheck">现场自检</button></div>
     <details style="margin-top:8px"><summary style="font-size:12px;color:var(--muted)">解析详情</summary><div class="listmeta" id="iprevMeta"></div></details>
@@ -1134,8 +1222,8 @@
       <button class="small" id="btnThemeAuto">跟随系统</button>
       <button class="small" id="btnThemeLight">浅色</button>
       <button class="small" id="btnThemeDark">深色</button>
+      <button class="small" id="btnThemeOled">纯黑</button>
     </div>
-    <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg></span><div class="t"><b>Monet 颜色</b></div><input type="checkbox" id="swMonet"></label>
     <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></span><div class="t"><b>液态玻璃</b></div><input type="checkbox" id="swLiquid"></label>
     <div class="cardhead" style="margin-top:12px"><b>背景图</b></div>
     <div class="bg-grid" id="bgGrid">
@@ -1153,6 +1241,10 @@
       <input type="range" id="bgOpacity" min="0" max="100" step="1" value="100" aria-label="背景不透明度">
       <div class="bg-opacity-scale"><span>淡</span><span>浓</span></div>
     </div>
+    <div class="bg-opacity">
+      <div class="bg-opacity-head"><span>背景模糊</span><b id="bgBlurVal">0%</b></div>
+      <input type="range" id="bgBlur" min="0" max="100" step="1" value="0" aria-label="背景模糊">
+    </div>
     <p class="hint" id="bgHint">点「自定义」从相册选图，只存本机面板。</p>
     <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg></span><div class="t"><b>界面动画</b></div><input type="checkbox" id="swAnim" checked></label>
   </div>
@@ -1161,13 +1253,7 @@
   <div class="card">
     <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></span><div class="t"><b>运行日志</b></div><input type="checkbox" id="swLog"></label>
     <label class="switch"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></span><div class="t"><b>连接明细</b></div><input type="checkbox" id="swConnLog"></label>
-    <div class="cardhead" style="margin-top:12px"><b>最近日志</b><button class="small" id="btnLog">刷新</button></div>
-    <div class="logfilter">
-      <input type="search" id="logFilter" placeholder="过滤关键字，如 domain 或 blocked" spellcheck="false">
-      <label class="logonly"><input type="checkbox" id="logOnlyBlock"> 仅拦截</label>
-      <button class="small" id="btnLogCopy">复制</button>
-    </div>
-    <div class="logview" id="logView">读取中…</div>
+    <p class="hint">日志不再在面板显示，排查问题用「诊断导出」打包。</p>
   </div>
 
   <div class="sect">配置与危险操作</div>
@@ -1185,7 +1271,7 @@
   <div class="sect">诊断</div>
   <div class="card">
     <div class="cardhead"><b>诊断导出</b><button class="small" id="btnDiag">打包现场</button></div>
-    <div class="btnrow one"><button id="btnClearDns">清理 DNS 缓存</button></div>
+    <div class="btnrow two"><button id="btnClearDns">清理 DNS 缓存</button><button id="btnClearPrivateDns">清私人 DNS 主机名</button></div>
     <p class="hint" id="diagHint"></p>
   </div>
   <div class="sect">自检</div>
@@ -1224,7 +1310,7 @@
    「页面没加载」「页面加载了但 exec 不可用」「exec 可用但 panel-data 没调」。
    这段必须在其它脚本之前，任何早期异常都要能留下痕迹。 */
 (function(){
-  var BUILD = "1.5.1"; // fix54r4
+  var BUILD = "1.6.0"; // fix54r4
   window.__noraBuild = BUILD; // fix54r2: 共享给第二个 IIFE, 修跨作用域 ReferenceError
   var DIR = "/data/adb/modules/nora_adblock";
   function tag(txt){
@@ -1272,8 +1358,7 @@
   // 1.5.1-r2: page-loaded 探针延后到空闲再发，不与首屏取数抢 shell；
   // JS 报错探针仍即时发（见上方 error 监听）。
   var _probeLater = function(){
-    if (window.requestIdleCallback) requestIdleCallback(function(){ send("page-loaded"); }, {timeout: 3000});
-    else setTimeout(function(){ send("page-loaded"); }, 1500);
+    /* page-loaded 探针已删：进面板少一条 exec 排队 */
   };
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", _probeLater);
@@ -1564,7 +1649,8 @@
   function api(args, timeoutMs){
     var ro = READONLY_RE.test(args);
     if (!ro && !CACHE_SAFE_RE.test(args)) cacheDrop();   // fix54r2: 写命令清缓存, panel-log 除外
-    var cmd = "sh '" + modDir.replace(/'/g, "'\\''") + "/adblock.sh' " + args;
+    var _script = /^panel-data(\s|$)/.test(args) ? "/panel.sh" : "/adblock.sh";
+    var cmd = "sh '" + modDir.replace(/'/g, "'\\''") + _script + "' " + args;
     return gateExec(apiKind(args), args, function(){
       return execCmd(cmd, {readOnly: ro, timeoutMs: timeoutMs || 8000});
     });
@@ -1700,7 +1786,7 @@
     var t0 = _now();
     // fix54r2: perfBar DOM 已删, 原 tick 计时与失败按钮都落空; 失败 UI 改落
     // 状态卡已有的 #restartResult, 一键启动/panel.log 按钮才够得着。
-    return panelData("core", CORE_TTL, 3000).then(function(d){
+    return panelData("core", CORE_TTL, 8000).then(function(d){
       perfPush("core", Math.round(_now() - t0));
       if (d._gen !== undefined && d._gen < dataGen) { scheduleRefresh("core", 400); return null; } // 操作前的旧数据，丢弃补刷
       pageSnap.core = { d: d, at: Date.now() };
@@ -1838,7 +1924,8 @@
   // fix54r2: apiLong 的 modDir 转义与 api 统一 (原来裸拼, 路径带单引号就断)
   function apiLong(args, ms){
     cacheDrop(); // 长操作后旧 TTL 一律作废（原来没清，重启后可能读到旧 status）
-    var cmd = "sh '" + modDir.replace(/'/g, "'\\''") + "/adblock.sh' " + args;
+    var _script = /^panel-data(\s|$)/.test(args) ? "/panel.sh" : "/adblock.sh";
+    var cmd = "sh '" + modDir.replace(/'/g, "'\\''") + _script + "' " + args;
     return gateExec("op", args, function(){ return execCmd(cmd, {readOnly: false, timeoutMs: ms || 180000}); });
   }
   // ---------- 合并刷新调度 ----------
@@ -2160,7 +2247,7 @@
       loggingState = s.logging !== "0";
       setChecked($("swLog"), loggingState);
       // v1.0.10 主题: 状态回读后同步主题设置并应用
-      themeState.mode = (s.theme_mode === "light" || s.theme_mode === "dark") ? s.theme_mode : "auto";
+      themeState.mode = ["light","dark","oled","warm"].indexOf(s.theme_mode) >= 0 ? s.theme_mode : "auto"; themeState.bgBlur = parseInt(s.panel_bg_blur,10) || 0; var _bb=$("bgBlur"); if(_bb && document.activeElement!==_bb) _bb.value=themeState.bgBlur; var _bv=$("bgBlurVal"); if(_bv) _bv.textContent=themeState.bgBlur+"%";
       themeState.monet = s.monet === "0" ? "0" : "1";
       themeState.liquid = s.liquid_glass === "0" ? "0" : "1";
       themeState.bg = /^(aurora|sunset|ocean|forest|graphite|none|custom)$/.test(s.panel_bg || "") ? s.panel_bg : "aurora";
@@ -2176,7 +2263,7 @@
       if (swL) swL.checked = themeState.liquid === "1";
       applyTheme();
       applyBgOpacity(); // fix54r58: 透明度不在主题签名里，回读后单独应用
-      if (!loggingState) $("logView").textContent = "运行日志关闭";
+      
       // §12/§14/§9：版本不一致、队列丢包、判决失败三项警告共用一行黄条
       var warns = [];
       if (running && s.daemon_bin_version && s.module_version && s.daemon_bin_version !== s.module_version) {
@@ -2316,8 +2403,8 @@
     catch(e){ return false; }
   }
   function isDarkScheme(){
-    if (themeState.mode === "dark") return true;
-    if (themeState.mode === "light") return false;
+    if (themeState.mode === "dark" || themeState.mode === "oled") return true;
+    if (themeState.mode === "light" || themeState.mode === "warm") return false;
     return sysDark === null ? sysDarkHint() : !!sysDark;
   }
   function probeSystemDark(force){
@@ -2418,8 +2505,8 @@
     lastThemeSig = sig;
     // 三档都写明确的 data-theme：管理器强制主题时 prefers-color-scheme 会
     // 跟管理器走，只有写死属性才能保证「跟随系统」真的是系统的深浅。
-    r.setAttribute("data-theme", dark ? "dark" : "light");
-    if (themeState.monet === "0") r.setAttribute("data-monet", "off"); else r.removeAttribute("data-monet");
+    r.setAttribute("data-theme", dark ? "dark" : "light"); r.setAttribute("data-theme-mode", themeState.mode || "auto");  r.style.setProperty("--bg-blur", ((themeState.bgBlur||0)/5)+"px");
+    r.setAttribute("data-monet", "off");
     if (themeState.blur === "0") r.setAttribute("data-blur", "off"); else r.removeAttribute("data-blur");
     if (themeState.liquid === "0") {
       r.setAttribute("data-liquid", "off");
@@ -2431,8 +2518,7 @@
     }
     try { localStorage.setItem("nora_liquid", themeState.liquid); } catch(e){}
     applyBg();
-    applyMonetTint();
-    ["Auto", "Light", "Dark"].forEach(function(k){
+    ["Auto", "Light", "Dark", "Oled", "Warm"].forEach(function(k){
       var b = $("btnTheme" + k);
       if (b) b.classList.toggle("primary", themeState.mode === k.toLowerCase());
     });
@@ -2507,43 +2593,9 @@
     });
   }
 
-  // ---------- 运行日志 ----------
-  var logRaw = "", logLines = [];
-  var LOG_SHOW_MAX = 300; // 日志文件上限 512KB，整份塞进 DOM 布局极贵；只显示最后 300 行，复制仍是全文
-  function applyLogFilter(){
-    var view = $("logView"); if (!view) return;
-    var kw = String(($("logFilter") || {}).value || "").trim().toLowerCase();
-    var only = $("logOnlyBlock") && $("logOnlyBlock").checked;
-    var lines = logLines;
-    if (kw || only) {
-      lines = logLines.filter(function(l){
-        if (only && !/(block|reject|拦截|REJECT)/i.test(l)) return false;
-        return !kw || l.toLowerCase().indexOf(kw) >= 0;
-      });
-    }
-    if (!lines.length) { setText(view, logRaw ? "（无匹配行）" : "（暂无日志）"); return; }
-    var shown = lines.length > LOG_SHOW_MAX ? lines.slice(-LOG_SHOW_MAX) : lines;
-    var txt = (lines.length > LOG_SHOW_MAX ? "（仅显示最后 " + LOG_SHOW_MAX + " 行，共 " + lines.length + " 行；复制为全文）\n" : "") + shown.join("\n");
-    setText(view, txt);
-  }
-  function loadLog(){
-    var view = $("logView");
-    if (loggingState === false) {
-      view.textContent = "运行日志关闭";
-      return Promise.resolve();
-    }
-    return api("log").then(function(r){
-      // 初始化时与 loadStatus 并行触发：若状态先回来且日志是关的，别用旧日志覆盖占位
-      if (loggingState === false) { view.textContent = "运行日志关闭"; return; }
-      // fix54r2 (P1-13): log 读取失败保留原日志, 不清空
-      if (r && r.errno) { toast("日志读取失败：" + cmdErrText(r) + "（保留上次内容）"); return; }
-      var txt = String(r.stdout || "").replace(/\s+$/, "");
-      logRaw = txt ? txt : "（暂无日志）";
-      logLines = txt ? txt.split("\n") : [];
-      applyLogFilter();
-      view.scrollTop = view.scrollHeight;
-    });
-  }
+  // ---------- 运行日志（1.5.1-r4 面板下线显示，日志文件保留给诊断包） ----------
+  function applyLogFilter(){}
+  function loadLog(){ return Promise.resolve(); }
 
   // ---------- 最近拦截 ----------
   // 相对时间规则: <60秒「刚刚」; <1小时「N 分钟前」; <6小时「N 小时前」;
@@ -3201,12 +3253,14 @@
           (st === "running" ? "更新中（开始于 " + (s.running_since || "?") + "）" : st)));
         var cls = st === "ok" ? "tag-ok" : (st === "partial" || st === "busy" || st === "running") ? "tag-warn" : "tag-bad";
         var diskB = numInt(s.disk_block || s.cloud_block), diskA = numInt(s.disk_allow || s.cloud_allow); // fix54r2
-        var html = '<div class="listmeta">最近一次 ' + esc(s.last_update) + ' · <span class="' + cls + '">' + esc(stTxt) + '</span>' +
-          ' · 源 ' + numInt(s.sources_ok) + '/' + numInt(s.sources_total) + ' 成功</div>' + // fix54r2
+        var html = '<div class="listmeta"><span class="' + cls + '">' + esc(stTxt) + '</span></div>' +
+          '<details class="cloud-detail"><summary>详情</summary>' +
+          '<div class="listmeta">最近一次 ' + esc(s.last_update) + ' · 源 ' + numInt(s.sources_ok) + '/' + numInt(s.sources_total) + ' 成功</div>' +
           '<div class="listmeta">磁盘实际 拦截 ' + diskB + ' 条 · 放行 ' + diskA + ' 条' + wildTxt + '</div>' +
           '<div class="listmeta">上次成功 ' + esc(s.last_success || "从未") +
           (s.rules_sync_ok === "1" ? ' · <span class="tag-ok">与云端一致</span>' : (s.rules_sync_reason ? ' · <span class="tag-warn">' + esc(s.rules_sync_reason) + '</span>' : '')) + '</div>';
         if (s.error) html += '<div class="listmeta">' + (st === "fail" ? "失败原因：" : "备注：") + esc(s.error) + '</div>';
+        html += '</details>';
         setHTML(sum, html);
       }
       var rows = [];
@@ -3634,7 +3688,6 @@
   // fix54r2: DoH 观察开关 DOM 已删, swDohWatch handler 死代码删除
   bindSwitch("swCloud", "CLOUD_RULES", false, function(){});
   bindSwitch("swCloudAuto", "CLOUD_AUTO", false, function(){});
-  bindSwitch("swMonet", "MONET", false, function(on){ themeState.monet = on ? "1" : "0"; applyTheme(); });
   bindSwitch("swLiquid", "LIQUID_GLASS", false, function(on){ themeState.liquid = on ? "1" : "0"; applyTheme(); });
   (function(){
     var grid = $("bgGrid"), file = $("bgFile");
@@ -3672,6 +3725,9 @@
   $("btnThemeAuto").addEventListener("click", function(){ setThemeMode("auto"); });
   $("btnThemeLight").addEventListener("click", function(){ setThemeMode("light"); });
   $("btnThemeDark").addEventListener("click", function(){ setThemeMode("dark"); });
+  $("btnThemeOled").addEventListener("click", function(){ setThemeMode("oled"); });
+  $("bgBlur").addEventListener("input", function(ev){ themeState.bgBlur=parseInt(ev.target.value,10)||0; $("bgBlurVal").textContent=themeState.bgBlur+"%"; applyTheme(true); });
+  $("bgBlur").addEventListener("change", function(ev){ api("set PANEL_BG_BLUR " + (parseInt(ev.target.value,10)||0)); });
   $("swLog").addEventListener("change", function(ev){
     var v = ev.target.checked ? "1" : "0";
     var prev = !ev.target.checked; // fix54r2: 保存失败回滚 UI 与 loggingState
@@ -3959,9 +4015,12 @@
     if (!document.hidden && themeState.mode === "auto") probeSystemDark(true).then(function(){ applyTheme(true); });
   });
   if ($("swAnim")) $("swAnim").addEventListener("change", function(){ applyAnim(this.checked); });
+  document.documentElement.classList.add("booting"); setTimeout(function(){document.documentElement.classList.remove("booting")},900);
   function showPage(which){
     if (!pageIds[which] || which === currentPage) return;
     lastInteractAt = Date.now();
+    document.documentElement.classList.add("switching");
+    setTimeout(function(){ document.documentElement.classList.remove("switching"); }, 220);
     pmark("tap");
     pageScroll[currentPage] = lastScrollY;
     currentPage = which;
@@ -4075,22 +4134,6 @@
   $("btnForceCancel").addEventListener("click", function(){ $("forceOverlay").hidden = true; });
   $("btnForceConfirm").addEventListener("click", function(){ runForceRestart(); });
   $("btnRestart").addEventListener("click", function(){ runRestart(); });
-  $("btnLog").addEventListener("click", function(){
-    if (loggingState === null) loadStatus().then(loadLog); else loadLog(); // 已知开关状态就只拉日志一条
-  });
-  if ($("logFilter")) {
-    var _logFilterTimer = null;
-    $("logFilter").addEventListener("input", function(){
-      clearTimeout(_logFilterTimer);
-      _logFilterTimer = setTimeout(applyLogFilter, 150); // 打字防抖，不逐键扫全日志
-    });
-  }
-  if ($("logOnlyBlock")) $("logOnlyBlock").addEventListener("change", applyLogFilter);
-  if ($("btnLogCopy")) $("btnLogCopy").addEventListener("click", function(){
-    var t = logRaw || $("logView").textContent || ""; // 显示封顶 300 行，复制仍是全文
-    try { navigator.clipboard.writeText(t); toast("已复制 " + t.length + " 字"); }
-    catch(e){ toast("复制失败，请长按选择"); }
-  });
   if ($("btnCfgExport")) $("btnCfgExport").addEventListener("click", function(){
     apiLong("config-export").then(function(r){
       var o = String(r.stdout || "").trim();
@@ -4129,6 +4172,7 @@
   $("btnUpdateRules").addEventListener("click", function(){ updateRules(); });
   $("btnClearCloud").addEventListener("click", function(){ clearCloud(); });
   $("btnClearDns").addEventListener("click", function(){ clearDnsCache(); });
+  $("btnClearPrivateDns").addEventListener("click", function(){ api("clear-private-dns").then(function(r){ toast(cmdOk(r) ? "私人 DNS 主机名已清，模式自动" : "清理失败"); }); });
   // 1.4.2-fix26：IP 拦截层两个按钮
   // 1.4.2-fix54：解析改后台跑。117k 域名一轮要 90 秒以上，同步等会被超时插件，
   // 进程被杀后清单和 apply 都不会落盘（卡上就永远是 0）。按钮只负责发起，
@@ -4464,7 +4508,7 @@
   // 探测期间开关先禁用但不显示黄条；只有桥始终没出现（探测彻底失败）
   // 才显示黄条判死。探测不出 exec 形态不阻塞，execCmd 有兜底分支。
   function setControlsEnabled(en){
-    ["swEnabled", "swDns", "swDnsCapture", "swSni", "swDot", "swDoh", "selQuicMode", "swLog", "swCloud", "swCloudAuto", "swMonet", "swLiquid", "btnThemeAuto", "btnThemeLight", "btnThemeDark", "btnLog", "btnRecent", "btnSaveWhite", "btnSaveBlock", "btnSaveDoh", "btnSelfCheck", "btnDiag", "btnUpdateRules", "btnClearCloud", "btnClearDns", "tabControl", "tabTools", "tabAdvanced", "btnForceRestart", "btnRestart", "btnAppeals", "swConnLog", "btnForceConfirm", "btnForceCancel", "quicSelect"].forEach(function(id){
+    ["swEnabled", "swDns", "swDnsCapture", "swSni", "swDot", "swDoh", "selQuicMode", "swLog", "swCloud", "swCloudAuto", "swLiquid", "btnThemeAuto", "btnThemeLight", "btnThemeDark", "btnRecent", "btnSaveWhite", "btnSaveBlock", "btnSaveDoh", "btnSelfCheck", "btnDiag", "btnUpdateRules", "btnClearCloud", "btnClearDns", "tabControl", "tabTools", "tabAdvanced", "btnForceRestart", "btnRestart", "btnAppeals", "swConnLog", "btnForceConfirm", "btnForceCancel", "quicSelect"].forEach(function(id){
       var el = $(id); if (el) el.disabled = !en;
     });
     syncQuicSelect();

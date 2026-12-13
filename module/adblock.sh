@@ -26,6 +26,14 @@ else
 fi
 case "$MODDIR" in /*) ;; *) MODDIR=$(pwd)/$MODDIR ;; esac
 MODDIR=${MODDIR%/}; [ -n "$MODDIR" ] || MODDIR=/
+# 1.5.1-r3: KernelSU service 上下文 PATH 极简，curl/wget 在
+# /data/adb/ksu/bin（或 magisk 目录）里找不到，真机实测云端下载
+# 16 次全报「没有 curl/wget」。统一补 PATH；仍找不到时 fetch_url
+# 回落守护内置 fetch 子命令，不再依赖系统下载器。
+case ":$PATH:" in
+  *:/data/adb/ksu/bin:*) ;;
+  *) PATH="/data/adb/ksu/bin:/data/adb/magisk:/system/bin:/system/xbin:$PATH"; export PATH ;;
+esac
 # 1.4.2：daemon 的 starting 行原来落 UTC（Go time.Local 没有 TZ），
 # migrate 行是 shell 本地时间，同一时刻差 8 小时。这里统一导出本地时区。
 TZ=$(getprop persist.sys.timezone 2>/dev/null)
@@ -704,7 +712,7 @@ cfg_known_key() { # $1=键
     IPBLOCK_NEG_FORCE|QUIC_INITIAL_KEEP|REQUIRE_EXACT_SYNC|RULE_DROP_GUARD|\
     BLOCK_OBSERVE_KEEP|IPBLK_MODE|IPBLK_MAX|TEMP_ALLOW_MIN|CONN_LOG_KEEP|\
     CONN_LOG_MAX|QUIC_MODE|QUIC_EXEMPT_PACKAGES|THEME_MODE|\
-    CLOUD_INTERVAL_HOURS|PANEL_BG|PANEL_BG_OPACITY|PROXY_UIDS|PROXY_PACKAGES|PROXY_MARKS|PANEL_PORT|\
+    CLOUD_INTERVAL_HOURS|PANEL_BG|PANEL_BG_OPACITY|PANEL_ACCENT|PANEL_BG_BLUR|PROXY_UIDS|PROXY_PACKAGES|PROXY_MARKS|PANEL_PORT|\
     RULE_DROP_GUARD_PCT|RULE_DROP_GUARD_MIN|IPBLK_CHAIN4|IPBLK_CHAIN6|\
     IPBLOCK_SET4|IPBLOCK_SET6|IPBLOCK_UPSTREAM|IPBLOCK_UPSTREAM2|\
     IPBLOCK_TTL_MIN|IPBLOCK_TTL_MAX|IPBLOCK_BUDGET_S|IPBLOCK_CONCURRENCY|\
@@ -726,12 +734,15 @@ cfg_value_ok() { # $1=键 $2=值；已知键且值在域内返回 0
     IPBLK_MODE|QUIC_MODE)
       case "$2" in 0|1|2) return 0 ;; *) return 1 ;; esac ;;
     THEME_MODE)
-      case "$2" in auto|light|dark) return 0 ;; *) return 1 ;; esac ;;
+      case "$2" in auto|light|dark|oled|warm) return 0 ;; *) return 1 ;; esac ;;
     PANEL_BG)
       case "$2" in aurora|sunset|ocean|forest|graphite|none|custom) return 0 ;; *) return 1 ;; esac ;;
-    PANEL_BG_OPACITY)
+    PANEL_BG_OPACITY|PANEL_BG_BLUR)
       case "$2" in ''|*[!0-9]*|????*) return 1 ;; esac
       [ "$2" -le 100 ] ;;
+    PANEL_ACCENT)
+      case "$2" in ''|*[!0-9a-fA-F]*|???????*) return 1 ;; esac
+      [ "${#2}" -eq 6 ] ;;
     QUIC_EXEMPT_PACKAGES|PROXY_PACKAGES)
       case "$2" in ''|*[!A-Za-z0-9._,]*|*,,*|,*|*,) [ -z "$2" ] && return 0; return 1 ;; *) return 0 ;; esac ;;
     PROXY_UIDS|PROXY_MARKS)
@@ -2213,6 +2224,8 @@ sec_status() {
       print "liquid_glass=" cfgv("LIQUID_GLASS", "1")
       print "panel_bg=" cfgv("PANEL_BG", "aurora")
       print "panel_bg_opacity=" cfgv("PANEL_BG_OPACITY", "100")
+      print "panel_accent=" cfgv("PANEL_ACCENT", "")
+      print "panel_bg_blur=" cfgv("PANEL_BG_BLUR", "0")
       print "blur=" cfgv("BLUR", "1")
       print "cloud_updated=" cs["last_update"]
       print "cloud_status=" cs["status"]
@@ -2584,7 +2597,7 @@ sec_conn_log() {
 
 # fix54r11: 写操作清 panel core 缓存，下一次取数必是新值。
 case "$1" in
-  panel-data|status|status-slow-refresh|iprev-status|iprev-diag|diag|get-*|*-status|*-check|recent|top|log|conn-log) ;;
+  panel-data|panel-probe|panel-log|status|status-slow-refresh|iprev-status|iprev-diag|diag|get-*|*-status|*-check|recent|top|log|conn-log) ;;
   *) rm -f "$DATA/.panel_core.cache" "$DATA/.panel_tools.cache" 2>/dev/null ;;
 esac
 
@@ -2720,6 +2733,56 @@ diag-export)
     ps -o pid,ppid,etime,args -p "$_pp" 2>/dev/null
   } > "$_tmp/process.txt" 2>/dev/null
   [ "$_with" = "1" ] && cp -f "$DATA/user_whitelist.txt" "$DATA/user_blocklist.txt" "$_tmp/" 2>/dev/null
+  # 1.5.1-r4 诊断全面化：这次下载故障靠猜 PATH/curl 猜了两轮。
+  # 环境、云端状态、目录、网络、更多日志一次打包。
+  {
+    echo "date=$(date '+%Y-%m-%d %H:%M:%S %s' 2>/dev/null) uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
+    echo "id=$(id 2>/dev/null)"
+    echo "PATH=$PATH"
+    echo "shell=$0"
+    for _t in curl wget busybox tar gzip sha256sum iptables ip6tables ipset; do
+      echo "$_t=$(command -v $_t 2>/dev/null || echo MISSING)"
+    done
+    echo "curl_version=$(curl --version 2>/dev/null | head -n 2 | tr '\n' ' ')"
+    curl -sS --compressed --proto =https --proto-redir =https --max-filesize 8388608 --connect-timeout 1 --max-time 2 -o /dev/null https://127.0.0.1:1/ >/dev/null 2>"$_tmp/.curl_preflight.err"
+    echo "curl_preflight_rc=$? err=$(head -c 200 "$_tmp/.curl_preflight.err" 2>/dev/null)"
+    rm -f "$_tmp/.curl_preflight.err"
+    echo "wget_version=$(wget --version 2>&1 | head -n 1)"
+    echo "daemon_version=$("$BIN" --version 2>/dev/null)"
+    echo "ksud=$(/data/adb/ksud --version 2>/dev/null || echo unknown)"
+    echo "android=$(getprop ro.build.version.release 2>/dev/null) sdk=$(getprop ro.build.version.sdk 2>/dev/null) model=$(getprop ro.product.model 2>/dev/null)"
+    echo "fingerprint=$(getprop ro.build.fingerprint 2>/dev/null)"
+    df -h /data 2>/dev/null | tail -n 1
+  } > "$_tmp/env.txt" 2>/dev/null
+  {
+    for _f in cloud_status.txt cloud_progress.txt rules_sync.state rule_sources.txt .src_last_ok ipblock.state ipblock.apply ipblock.backend boxproxy.state; do
+      echo "== $_f"; cat "$DATA/$_f" 2>/dev/null | head -c 4000; echo
+    done
+    echo "== src_probe_ms_direct.cache"; cat "$DATA/src_probe_ms_direct.cache" 2>/dev/null
+    echo "== src_probe_ms_proxy.cache"; cat "$DATA/src_probe_ms_proxy.cache" 2>/dev/null
+  } > "$_tmp/cloud.txt" 2>/dev/null
+  {
+    echo "== MODDIR $MODDIR"; ls -la "$MODDIR" 2>/dev/null
+    echo "== DATA $DATA"; ls -la "$DATA" 2>/dev/null
+    echo "== modules"; ls -la /data/adb/modules/ 2>/dev/null
+    echo "== modules_update"; ls -la /data/adb/modules_update/ 2>/dev/null
+    echo "== modules_update/nora_adblock"; ls -la /data/adb/modules_update/nora_adblock/ 2>/dev/null
+    echo "== restore backup"; ls -la /data/adb/.nora_adblock_restore/ /data/adb/.nora_adblock_restore/module/ 2>/dev/null
+    echo "== post-fs-data.d"; ls -la /data/adb/post-fs-data.d/ 2>/dev/null
+    echo "== service.d"; ls -la /data/adb/service.d/ 2>/dev/null
+  } > "$_tmp/dirs.txt" 2>/dev/null
+  {
+    echo "private_dns_mode=$(settings get global private_dns_mode 2>/dev/null)"
+    echo "private_dns_specifier=$(settings get global private_dns_specifier 2>/dev/null)"
+    echo "== ip addr"; ip addr 2>/dev/null | head -n 60
+    echo "== ip route"; ip route 2>/dev/null | head -n 30
+    echo "== ip -6 route"; ip -6 route 2>/dev/null | head -n 30
+    echo "== proxy env"; env 2>/dev/null | grep -i proxy
+    echo "== boxproxy proc"; ps -A 2>/dev/null | grep -i boxproxy | grep -v grep
+  } > "$_tmp/net.txt" 2>/dev/null
+  for _l in panel.log panel_perf.log ipblock.log update-rules.log install.log daemon.stderr migrate.log conn.log appeals.log; do
+    [ -f "$DATA/$_l" ] && tail -c 100000 "$DATA/$_l" > "$_tmp/$_l.tail" 2>/dev/null
+  done
   # fix54r2: 导出文件名加随机后缀，同秒两次导出不再互相覆盖，
   # 也不让别的 App 预占同名文件（审查 P2）。
   _tar="$_out/nora-diag-$_ts-$(nora_rand_token).tar.gz"
@@ -3242,6 +3305,11 @@ clear-cloud)
   nora_file_lock_release
   echo "ok"
   ;;
+clear-private-dns)
+  settings put global private_dns_mode opportunistic 2>/dev/null
+  settings put global private_dns_specifier "" 2>/dev/null
+  echo "ok"
+  ;;
 clear-dns-cache)
   # 清理系统 DNS 缓存 (抖音加载慢引出): 改规则/加白后, 之前被拦的
   # 域名可能还留在 netd 的缓存里 (NXDOMAIN 也会被缓存), 不清就得
@@ -3701,6 +3769,15 @@ update-rules)
   # 提前中止换线。单次超时还受整轮剩余预算钳制（留 20s 收尾）。
   # 失败分类写 FETCH_KIND/FETCH_DETAIL/FETCH_HTTP/FETCH_RC/
   # FETCH_REMOTE，面板与日志据此说人话，不再只有一个 download failed。
+  # 1.5.1-r3: curl 在但选项不支持（ksu curl rc=1 秒挂，真机实测）
+  # 时整轮下载全灭。预检一次：用正式选项集打本地 1 端口，rc 1/2/3
+  # = 选项/协议不支持，判不可用走内置下载器；rc 7 = 连不上（正常）。
+  _curl_usable() {
+    [ -n "${_CURL_USABLE:-}" ] && { [ "$_CURL_USABLE" = "1" ]; return; }
+    if ! command -v curl >/dev/null 2>&1; then _CURL_USABLE=0; return 1; fi
+    curl -sS --compressed --proto =https --proto-redir =https --max-filesize 8388608 --connect-timeout 1 --max-time 2 -o /dev/null https://127.0.0.1:1/ >/dev/null 2>&1
+    case "$?" in 1|2|3) _CURL_USABLE=0; return 1 ;; *) _CURL_USABLE=1; return 0 ;; esac
+  }
   fetch_url() {
     FETCH_KIND=""; FETCH_DETAIL=""; FETCH_HTTP=""; FETCH_RC=0; FETCH_REMOTE=""; FETCH_SRC_TIME=""; FETCH_ETAG=""
     [ -n "$1" ] || { FETCH_KIND=config; FETCH_DETAIL="空地址"; return 1; }
@@ -3729,7 +3806,7 @@ update-rules)
     # JSON 元数据，解析 0 条被判嫌疑）。其余线路不带此头。
     _fu_hdr=""
     case "$1" in https://api.github.com/*) _fu_hdr="Accept: application/vnd.github.raw" ;; esac
-    if command -v curl >/dev/null 2>&1; then
+    if _curl_usable; then
       # 不用 -f：要拿到 HTTP 状态码分类（403 被拦 / 404 源错 / 5xx
       # 服务端），-f 会把它们和超时压成同一个失败。状态码自己判。
       if [ "$ROUTE" = "proxy" ]; then
@@ -3741,6 +3818,16 @@ update-rules)
       FETCH_HTTP=${_fu_out%% *}; FETCH_REMOTE=${_fu_out##* }
       [ "$FETCH_REMOTE" = "$FETCH_HTTP" ] && FETCH_REMOTE=""
       case "$FETCH_HTTP" in ''|*[!0-9]*) FETCH_HTTP=000 ;; esac
+    elif [ -x "$MODDIR/nora-adblockd" ]; then
+      # 1.5.1-r3: 内置下载器兜底（https-only/8MB/重定向不降级）。
+      FETCH_NOTE="builtin-fetch"
+      if [ "$ROUTE" = "proxy" ]; then _fu_proxy="http://127.0.0.1:7890"; else _fu_proxy="-"; fi
+      _fu_out=$("$MODDIR/nora-adblockd" fetch "$1" "$2" "$_fu_max" "$_fu_proxy" "$_fu_hdr" 2>>"$DATA/daemon.log")
+      FETCH_RC=$?
+      FETCH_HTTP=${_fu_out%% *}; FETCH_REMOTE=${_fu_out##* }
+      [ "$FETCH_REMOTE" = "$FETCH_HTTP" ] && FETCH_REMOTE=""
+      case "$FETCH_HTTP" in ''|*[!0-9]*) FETCH_HTTP=000 ;; esac
+      [ "$FETCH_HTTP" != "000" ] && FETCH_RC=0
     elif command -v wget >/dev/null 2>&1; then
       FETCH_NOTE="wget-no-proto-limit"
       echo "$now cloud update: warn no curl, wget cannot limit redirect protocol; size checked after download" >> "$DATA/daemon.log" 2>/dev/null
@@ -3778,7 +3865,7 @@ update-rules)
         35|51|58|59|60|77|83) FETCH_KIND=tls; FETCH_DETAIL="TLS 握手/证书失败（curl $FETCH_RC）" ;;
         63) FETCH_KIND=too_big; FETCH_DETAIL="文件超过 8MB 上限，已拒绝" ;;
         47) FETCH_KIND=http; FETCH_DETAIL="重定向次数过多" ;;
-        *) FETCH_KIND=network; FETCH_DETAIL="下载失败（curl $FETCH_RC，HTTP $FETCH_HTTP）" ;;
+        *) FETCH_KIND=network; FETCH_DETAIL="下载失败（rc $FETCH_RC，HTTP $FETCH_HTTP）" ;;
       esac
       # HTTP 状态比 curl 码更具体时以状态为准（403/404/5xx）。
       case "$FETCH_HTTP" in
@@ -4212,7 +4299,7 @@ update-rules)
         [ -s "$tmpdir/probe_ms.txt" ] && _oc_cache_hit=1
       fi
     fi
-    if [ "$_oc_cache_hit" = "0" ] && [ -z "${PREF_SRC:-}" ] && command -v curl >/dev/null 2>&1 && [ -s "$tmpdir/cands_${_oc_probe_kind}.txt" ]; then
+    if [ "$_oc_cache_hit" = "0" ] && [ -z "${PREF_SRC:-}" ] && _curl_usable && [ -s "$tmpdir/cands_${_oc_probe_kind}.txt" ]; then
       _oc_pids=""
       while IFS="$(printf '\t')" read -r _oc_n _oc_u; do
         [ -n "$_oc_u" ] || continue
@@ -5356,15 +5443,18 @@ set)
       case "$val" in *[!A-Za-z0-9._,]*|*,,*) echo "error: bad value"; exit 1 ;; esac
       ;;
     THEME_MODE)
-      case "$val" in auto|light|dark) ;; *) echo "error: bad value"; exit 1 ;; esac
+      case "$val" in auto|light|dark|oled|warm) ;; *) echo "error: bad value"; exit 1 ;; esac
       ;;
     PANEL_BG)
       case "$val" in aurora|sunset|ocean|forest|graphite|none|custom) ;; *) echo "error: bad value"; exit 1 ;; esac
       ;;
-    PANEL_BG_OPACITY)
-      # fix54r58: 背景不透明度 0-100（0=全透只剩底色，100=最浓）
+    PANEL_BG_OPACITY|PANEL_BG_BLUR)
       case "$val" in ''|*[!0-9]*|????*) echo "error: bad value"; exit 1 ;; esac
       if [ "$val" -gt 100 ]; then echo "error: bad value"; exit 1; fi
+      ;;
+    PANEL_ACCENT)
+      case "$val" in ''|*[!0-9a-fA-F]*|???????*) echo "error: bad value"; exit 1 ;; esac
+      if [ "${#val}" -ne 6 ]; then echo "error: bad value"; exit 1; fi
       ;;
     CLOUD_SOURCE)
       # r39: 手动下载源落 config（auto=自动测速选；其余为线路名白名单字符）
@@ -6233,7 +6323,7 @@ panel-data)
   if [ -n "$_pd_cache" ] && [ "$_pd_fmt" = "sections" ] && [ -f "$_pd_cache" ]; then
     _pd_cts=$(cat "$_pd_cache.ts" 2>/dev/null </dev/null); case "$_pd_cts" in ''|*[!0-9]*) _pd_cts=0 ;; esac
     _pd_cage=$(( $(date '+%s' 2>/dev/null || echo 0) - _pd_cts ))
-    if [ "$_pd_cage" -ge 0 ] && [ "$_pd_cage" -lt 12 ]; then
+    if [ "$_pd_cage" -ge 0 ] && [ "$_pd_cage" -lt 60 ]; then
       cat "$_pd_cache" 2>/dev/null </dev/null
       exit 0
     fi
