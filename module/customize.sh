@@ -1,4 +1,13 @@
 #!/system/bin/sh
+# r76: 立刻关 stdin。管理器 libsu 持久 shell 把完成标记写进
+# 同一条 stdin 管道，安装期任一子进程读 stdin 就会吃掉标记，
+# ksud 已退出、界面却永远等不到完成、停在「刷写中」
+# (vivo 越狱实测: 无 adblock/getevent 进程、安装器已消失)。
+# customize 不需要 stdin，安装器后续步骤也不读。
+# r79: customize 是被安装器 shell source 的，裸 exec </dev/null
+# 会把安装器 shell 的 stdin 永久关死，libsu 完成标记再也读不到、
+# 界面停刷写中。保存原 stdin 到 fd9，脚本结束前恢复。
+exec 9<&0 </dev/null
 # nora-adblockd 安装脚本
 # 配置与名单只在缺失时播种，已有文件一律不覆盖。
 # 安装界面只留注意事项与检测：播种、补行静默进行，不逐条打印。
@@ -12,6 +21,122 @@ case "$MODPATH" in
   *) MODPATH=$(cd "$MODPATH" 2>/dev/null && pwd) || abort "MODPATH 无法解析为绝对路径：$MODPATH" ;;
 esac
 
+# r62: 关掉全部继承 fd（不只 3-20）。安装器/管理器进程常带
+# 21 以上的管道/socket fd，r61 只关 3-20，长驻子进程仍占着
+# 安装管道写端，customize 已结束界面却读不到 EOF、停在
+# 「刷写中」。只在子 shell 里调用（关掉脚本 fd 不影响父 shell
+# 继续读脚本）；/proc/self/fd 枚举，glob 目录 fd 已关的跳过。
+nora_close_fds() {
+  # r69: mksh FDBASE=10，用户重定向只认单数字 fd 0-9。旧版对
+  # /proc/self/fd 里每个 fd 都 eval "exec N>&-"，N>=10 时 mksh
+  # 把 N 当命令名（或重定向越界），exec 特殊内建失败直接退出
+  # 整个子 shell——脚本 fd 本身就在 >=10，测速/下载/看门狗等
+  # 后台子 shell 一调用就死且无结果文件（2026-12-16 18:10
+  # 云端更新 sources_ok=0、通配新名单 0、DoH 0 即此因）。
+  # shell 里只关 3-9；>=10 的继承管道靠守护 --detach 关
+  # （长驻进程走 nora_detach），短命子 shell 由父进程 wait
+  # 收尾，不占管道 EOF。
+  for _cf in /proc/self/fd/*; do
+    _cfn=${_cf##*/}
+    case "$_cfn" in [3-9]) ;; *) continue ;; esac
+    [ -e "/proc/self/fd/$_cfn" ] || continue
+    eval "exec $_cfn>&-" 2>/dev/null
+  done
+}
+# r62: 后台任务 detach——0/1/2 全重定向、关全部继承 fd、
+# setsid 脱离进程组（无 setsid 退 nohup，再退普通后台）。
+nora_detach() { # $@=外部命令
+  # r68: mksh 关不掉 fd>=10，shell 版 detach 漏管理器管道；
+  # 走守护二进制 --detach（setsid+关全部 fd>2+exec）。
+  # r69: 候选补包内 bin/ 源二进制（customize 早期 MODPATH 下
+  # 还没有 nora-adblockd 副本时也能走 --detach，不退 shell 版）。
+  for _nd_b in "${MODPATH:-}/nora-adblockd" "${MODPATH:-}/bin/nora-adblockd-arm64" "${MODDIR:-}/nora-adblockd" "${BIN:-}" "${SELFDIR:-}/nora-adblockd" "${DEST:-}/nora-adblockd" /data/adb/modules/nora_adblock/nora-adblockd; do
+    if [ -n "$_nd_b" ] && [ -x "$_nd_b" ]; then
+      "$_nd_b" --detach -- "$@" </dev/null >/dev/null 2>&1 9<&- &
+      return 0
+    fi
+  done
+  ( exec </dev/null >/dev/null 2>&1 9<&-; nora_close_fds
+    if command -v setsid >/dev/null 2>&1; then setsid "$@" &
+    elif command -v nohup >/dev/null 2>&1; then nohup "$@" &
+    else "$@" & fi
+  )
+}
+# r69: 有界运行。$1=秒数 $2=日志文件（输出落这里，/dev/null 丢弃）
+# 其余=命令；返回命令 rc，超时杀进程组返回 124。安装期一切
+# 外部命令（--version/root-mode/restorecon/force-stop/status）
+# 都走这里：旧版多处同步裸跑，任一卡住（xtables 锁/守护忙）
+# 安装界面就无限停在刷写中，且占着安装管道。
+nora_bounded_log() {
+  _nb_secs=$1; _nb_log=$2; shift 2
+  [ "$_nb_log" != "/dev/null" ] && : > "$_nb_log" 2>/dev/null
+  _nb_bin=""
+  for _nb_b in "${MODPATH:-}/nora-adblockd" "${MODPATH:-}/bin/nora-adblockd-arm64" /data/adb/modules/nora_adblock/nora-adblockd; do
+    [ -x "$_nb_b" ] && { _nb_bin=$_nb_b; break; }
+  done
+  # r75: 前台有界运行，不在安装 shell 留后台 job；子进程独立会话、
+  # 继承 fd 全 CLOEXEC，管理器管道不进子进程。旧二进制无 --bounded
+  # 会误入守护模式，先验字符串再用。
+  if [ -n "$_nb_bin" ] && grep -q -- '--bounded' "$_nb_bin" 2>/dev/null; then
+    "$_nb_bin" --bounded "$_nb_secs" --log "$_nb_log" -- "$@" </dev/null >/dev/null 2>&1
+    return $?
+  fi
+  # 无可用 helper 时前台直跑（不后台、不占管道），靠命令自身有界。
+  "$@" </dev/null >"$_nb_log" 2>&1
+  return $?
+}
+
+
+# r61: 先校验、后动 data/标记。旧顺序先删 remove/disable 标记、
+# 清 DATA 种子文件、截断 install.log，之后才验架构/二进制——
+# 坏包/错架构 abort 时旧模块标记已被清、DATA 已被动过，半装
+# 状态还把已标记卸载的模块复活。这里把全部包校验前置：架构、
+# 二进制存在/ELF/大小/parse-rules/可执行版本、module.prop、
+# 种子文件齐全；任一失败 abort 时 data 与标记原样未动。
+[ -z "$ARCH" ] && ARCH=$(getprop ro.product.cpu.abi 2>/dev/null)
+case "$ARCH" in
+  arm64*|aarch64) _TAG=arm64; _MACH=183 ;;
+  *) abort "不支持的架构（当前: $ARCH；本包只带 arm64）" ;;
+esac
+_SRC="$MODPATH/bin/nora-adblockd-$_TAG"
+[ -f "$_SRC" ] || abort "缺少 $_TAG 二进制（包损坏：bin/nora-adblockd-$_TAG）"
+_mach=$(dd if="$_SRC" bs=1 skip=18 count=2 2>/dev/null | od -An -tu2 2>/dev/null | tr -d ' ')
+[ "$_mach" = "$_MACH" ] || abort "二进制架构与设备不符（e_machine=$_mach，期望 $_MACH / $_TAG，包损坏？）"
+_cls=$(dd if="$_SRC" bs=1 skip=4 count=1 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' ')
+[ "$_cls" = "2" ] || abort "二进制不是 ELF64（EI_CLASS=$_cls，包损坏？）"
+_sz=$(wc -c < "$_SRC" 2>/dev/null | tr -d ' ')
+case "$_sz" in ''|*[!0-9]*) abort "读不到二进制大小（包损坏？）" ;; esac
+[ "$_sz" -ge 1000000 ] || abort "二进制只有 $_sz 字节，明显截断（包损坏）"
+grep -q "parse-rules" "$_SRC" 2>/dev/null || abort "二进制不含 parse-rules（包损坏？）"
+_MV=$(grep -m1 '^version=' "$MODPATH/module.prop" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
+[ -n "$_MV" ] || abort "module.prop 缺少 version（包损坏？）"
+for _vf in config blocklist.txt whitelist.txt block_wildcard.txt allow_wildcard.txt safety_whitelist.txt rule_sources.txt doh_hosts.txt doh_nets.txt user_blocklist.txt user_whitelist.txt; do
+  [ -f "$MODPATH/data/$_vf" ] || abort "包内缺少 data/$_vf（包损坏）"
+done
+for _vf in adblock.sh service.sh uninstall.sh post-fs-data.sh action.sh ipblk.sh migrate.sh daemon-run.sh panel.sh temproot.sh emulated-soft-reboot.sh ecom-guard.sh; do
+  [ -f "$MODPATH/$_vf" ] || abort "包内缺少 $_vf（包损坏）"
+done
+# 可执行性预检（只动包内源文件执行位，不动 data/标记）：
+# 权限/SELinux/noexec 类失败留给后面静态兜底，真崩直接 abort。
+chmod 755 "$_SRC" 2>/dev/null
+_bv_pre_log="${TMPDIR:-/data/local/tmp}/nora_bv_pre.$$"
+rm -f "$_bv_pre_log" 2>/dev/null
+nora_bounded_log 5 "$_bv_pre_log" "$_SRC" --version
+_bv_pre_rc=$?
+_bv_pre=$(head -1 "$_bv_pre_log" 2>/dev/null | tr -d ' \r\n')
+case "$_bv_pre" in
+  [0-9]*.[0-9]*.[0-9]*) ;;
+  *)
+    _bv_err=$(head -1 "$_bv_pre_log" 2>/dev/null)
+    [ "$_bv_pre_rc" = "124" ] && _bv_err="--version 5 秒超时" 
+    case "$_bv_err" in
+      *[Pp]ermission*|*denied*|*permitted*|"") : ;; # 静态兜底在后面
+      *) rm -f "$_bv_pre_log" 2>/dev/null; abort "二进制无法执行 --version（$_bv_err）；不是权限问题，拒绝安装" ;;
+    esac
+    ;;
+esac
+rm -f "$_bv_pre_log" 2>/dev/null
+
 # r29: 全部数据存模块目录 data/。staging 时 MODPATH 是 modules_update，
 # 重启后管理器整体换到 modules/，data/ 随模块走；旧 /data/adb/nora_adblock
 # 安装时全部迁入并删除（见 migrate.sh，force-stop 后再同步一轮）。
@@ -23,11 +148,36 @@ mkdir -p "$DATA" 2>/dev/null || abort "无法创建数据目录 $DATA"
 ilog() { printf '%s\n' "$*" >> "$DATA/install.log" 2>/dev/null; }
 : > "$DATA/install.log" 2>/dev/null
 ui_print "- nora-adblockd 安装中…"
-ilog "install start r38"
+ilog "install start versionCode=$(grep -m1 '^versionCode=' "$MODPATH/module.prop" 2>/dev/null | cut -d= -f2 | tr -d ' \r')"
+# r61: 一次性迁移标记随升级保留。staging 的新 DATA 只有种子，
+# 旧标记在已装模块 data/ 里；不带过来 r27/r13/fix55 一次性
+# 迁移会在升级后重跑（用户关掉的 DNS_CAPTURE_ROOT 被强开、
+# 改回旧默认的值被再改）。空标记文件 cp 保留，只补缺失。
+for _mk in .r27_dns_capture_migrated .r13_ip_defaults_migrated .fix55_defaults_migrated .datadir_migrated root_mode.user; do
+  [ -e "$DATA/$_mk" ] && continue
+  for _mk_src in "/data/adb/modules/nora_adblock/data/$_mk" "/data/adb/nora_adblock/$_mk"; do
+    if [ -f "$_mk_src" ] && [ "$_mk_src" != "$DATA/$_mk" ]; then
+      cp -f "$_mk_src" "$DATA/$_mk" 2>/dev/null && ilog "keep migration marker $_mk"
+      break
+    fi
+  done
+done
 # 1.5.1: staging（modules_update）期不拉守护/不后台更新名单——进程 exe 与
 # 名单写入 staging 目录会干扰管理器重启换目录，实测更新名单重启后模块掉。
 # dirty 标记照写，重启后 service 自动同步。原地安装（modules/）不受影响。
 case "$MODPATH" in */modules_update/*) _STAGING=1 ;; *) _STAGING=0 ;; esac
+# r69: 原地安装先落维护标志，看护在安装期间不 ensure/guard
+# 与数据迁移/force-stop 竞争（旧版只有 stop_daemon 自己落标志，
+# 标志落下前看护每 5 秒可能把守护/链拉回来）。staging 不落：
+# 旧轨守护要保持拦截等软重启。标志 180 秒自过期，abort 不残留；
+# 装完 start 前清除（start_daemon 本身也会清）。
+if [ "$_STAGING" = "0" ]; then
+  printf '%s %s\n' "$(date '+%s' 2>/dev/null)" "$$" > "$DATA/.maintain-stop" 2>/dev/null
+  if [ -f /data/adb/modules/nora_adblock/module.prop ]; then
+    mkdir -p /data/adb/modules/nora_adblock/data 2>/dev/null
+    printf '%s %s\n' "$(date '+%s' 2>/dev/null)" "$$" > /data/adb/modules/nora_adblock/data/.maintain-stop 2>/dev/null
+  fi
+fi
 # 1.5.1: 安装即启用——清 staging 与旧模块目录残留 remove/disable 标记，
 # 防重启被管理器当卸载/禁用把模块删掉。
 rm -f "$MODPATH/remove" "$MODPATH/disable" \
@@ -176,7 +326,8 @@ fi
 chmod 755 "$_BIN" "$MODPATH/adblock.sh" "$MODPATH/service.sh" \
   "$MODPATH/uninstall.sh" "$MODPATH/post-fs-data.sh" "$MODPATH/action.sh" \
   "$MODPATH/ipblk.sh" "$MODPATH/ecom-guard.sh" "$MODPATH/migrate.sh" \
-  "$MODPATH/daemon-run.sh" 2>/dev/null
+  "$MODPATH/daemon-run.sh" "$MODPATH/panel.sh" "$MODPATH/temproot.sh" \
+  "$MODPATH/emulated-soft-reboot.sh" 2>/dev/null
 [ -f "$MODPATH/nora-ipblock" ] && chmod 755 "$MODPATH/nora-ipblock" 2>/dev/null
 [ -f "$MODPATH/ipset" ] && chmod 755 "$MODPATH/ipset" 2>/dev/null
 if [ ! -x "$_BIN" ]; then
@@ -195,9 +346,7 @@ if [ ! -x "$_BIN" ]; then
 fi
 if command -v restorecon >/dev/null 2>&1; then
   ilog "- 修复文件标签…"
-  ( restorecon "$MODPATH/nora-adblockd" "$MODPATH/nora-ipblock" "$MODPATH/ipset" "$MODPATH"/*.sh >/dev/null 2>&1 & _rp=$!; _rw=0
-    while kill -0 "$_rp" 2>/dev/null && [ "$_rw" -lt 50 ]; do sleep 0.2; _rw=$((_rw+1)); done
-    kill -9 "$_rp" 2>/dev/null ) 2>/dev/null
+  nora_bounded_log 10 /dev/null restorecon "$MODPATH/nora-adblockd" "$MODPATH/nora-ipblock" "$MODPATH/ipset" "$MODPATH"/*.sh
 fi
 
 # 架构静态校验：ELF e_machine 在偏移 18，183=AArch64；同时要求 ELF64。
@@ -226,8 +375,11 @@ mkdir -p "$_bv_dir" 2>/dev/null || _bv_dir="$MODPATH"
 # fix54r2: 临时文件随机名（mktemp），不用固定名防别的进程预置/串读。
 _bv_err=$(mktemp "$_bv_dir/nora-adblock-bv-err.XXXXXX" 2>/dev/null) || _bv_err="$_bv_dir/nora-adblock-bv.$$.err"
 _bv_out=$(mktemp "$_bv_dir/nora-adblock-bv-out.XXXXXX" 2>/dev/null) || _bv_out="$_bv_dir/nora-adblock-bv.$$.out"
-"$_BIN" --version >"$_bv_out" 2>"$_bv_err"
+# r69: 有界 5 秒（stdout+stderr 合并落 _bv_out，版本行取首行；
+# 权限错误文本也在同一文件，_bv_err 指向它供下面判读）
+nora_bounded_log 5 "$_bv_out" "$_BIN" --version
 _rc=$?
+cp -f "$_bv_out" "$_bv_err" 2>/dev/null
 _BV=$(head -1 "$_bv_out" 2>/dev/null | tr -d ' \r\n')
 case "$_BV" in
   [0-9]*.[0-9]*.[0-9]*)
@@ -243,10 +395,11 @@ case "$_BV" in
       *:[Pp]ermission*|*denied*|*permitted*)
         # 有执行位但内核/挂载还是拒绝：可能是 SELinux context 或 noexec。
         # 再 restorecon + 755 重试一次；仍失败才静态兜底，并明确告知。
-        if command -v restorecon >/dev/null 2>&1; then restorecon -RF "$MODPATH" >/dev/null 2>&1; fi
+        if command -v restorecon >/dev/null 2>&1; then nora_bounded_log 10 /dev/null restorecon -RF "$MODPATH"; fi
         chmod 755 "$_BIN" 2>/dev/null
-        "$_BIN" --version >"$_bv_out" 2>"$_bv_err"
+        nora_bounded_log 5 "$_bv_out" "$_BIN" --version
         _rc=$?
+        cp -f "$_bv_out" "$_bv_err" 2>/dev/null
         _BV=$(head -1 "$_bv_out" 2>/dev/null | tr -d ' \r\n')
         case "$_BV" in
           [0-9]*.[0-9]*.[0-9]*) [ "$_BV" = "$_MV" ] || ui_print "! 提示：二进制版本 $_BV 与 module.prop $_MV 不同（不影响安装）" ;;
@@ -278,7 +431,9 @@ rm -f "$_bv_err" "$_bv_out" 2>/dev/null
 mkdir -p "$DATA" 2>/dev/null || abort "无法创建数据目录 $DATA"
 ilog "- 处理旧数据（只保留小配置，旧名单弃用）…"
 if [ -f "$MODPATH/migrate.sh" ]; then
-  ( . "$MODPATH/migrate.sh"; nora_migrate_data ) || ui_print "! 旧数据处理跳过，用种子全新装"
+  # r69: 迁移有界 20 秒（旧版同步跑，卡住拖死安装界面）
+  nora_bounded_log 20 /dev/null sh -c '. "$1/migrate.sh"; nora_migrate_data' _ "$MODPATH" \
+    || ui_print "! 旧数据处理跳过/超时，用种子全新装（下次开机重试迁移）"
 # r32: 安装时清旧缓存（用户令）：旧模块目录与新 DATA 里的 probe/tmp/
 # 旧名单缓存/更新锁/进度与计数缓存全清，防旧镜像名单与死锁带进新版；
 # 不清 config、user_blocklist/user_whitelist、safety_whitelist。
@@ -287,7 +442,13 @@ for _cc_dir in "$DATA" /data/adb/modules/nora_adblock/data; do
   [ -d "$_cc_dir" ] || continue
   rm -rf "$_cc_dir/.cloud_update.lock" "$_cc_dir/.status_slow.lock" \
     "$_cc_dir/config.lock" "$_cc_dir/.panel_core.cache" \
-    "$_cc_dir/.panel_core.cache.ts" 2>/dev/null
+    "$_cc_dir/.panel_core.cache.ts" "$_cc_dir/.panel_tools.cache" \
+    "$_cc_dir/.panel_tools.cache.ts" "$_cc_dir/.panel_core.lock" \
+    "$_cc_dir/.panel_tools.lock" "$_cc_dir/.panel_core.last" \
+    "$_cc_dir/.panel_core.last.ts" "$_cc_dir/.panel_tools.last" \
+    "$_cc_dir/.panel_tools.last.ts" "$_cc_dir/.status_slow.env" \
+    "$_cc_dir/.ipblk_status.cache" "$_cc_dir/.ipblk_status.cache.ts" \
+    "$_cc_dir/.status_slow.lock" "$_cc_dir/.ipblk_status.lock" 2>/dev/null
   rm -f "$_cc_dir"/probe_*.txt "$_cc_dir"/probe_r_*.txt \
     "$_cc_dir"/src_probe.* "$_cc_dir"/cloud_progress.txt \
     "$_cc_dir"/cloud_progress.txt.tmp.* "$_cc_dir"/*.tmp.* \
@@ -603,11 +764,88 @@ if [ ! -f "$DATA/.r27_dns_capture_migrated" ]; then
   : > "$DATA/.r27_dns_capture_migrated" 2>/dev/null
 fi
 
+# 1.6.0-r13: IP 层新默认吃存量 (一次性)。只改旧默认值本身:
+# IPBLOCK_INTERVAL_H=6 (fix54 旧默认) -> 2, IPBLOCK_CONCURRENCY=96
+# (旧默认) -> 64; 其它值视为用户手改, 不动。标记防重复强改,
+# 之后面板/手改不再被改回。
+if [ ! -f "$DATA/.r13_ip_defaults_migrated" ]; then
+  _r13_tmp=$(mktemp "$DATA/.config.r13.XXXXXX" 2>/dev/null) || _r13_tmp="$DATA/.config.r13.$$"
+  awk '
+    /^IPBLOCK_INTERVAL_H=6[ \t\r]*$/ { print "IPBLOCK_INTERVAL_H=2"; next }
+    /^IPBLOCK_CONCURRENCY=96[ \t\r]*$/ { print "IPBLOCK_CONCURRENCY=64"; next }
+    { print }' "$DATA/config" > "$_r13_tmp" 2>/dev/null
+  if [ -s "$_r13_tmp" ] && mv -f "$_r13_tmp" "$DATA/config" 2>/dev/null; then
+    ilog "- IP 层默认已更新（刷新间隔 2 小时、解析并发 64；手改过的值不动）"
+    printf '%s r13 migrate: IPBLOCK_INTERVAL_H 6->2 / CONCURRENCY 96->64 (old defaults only)\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" >> "$DATA/config.merge.log" 2>/dev/null
+  else
+    rm -f "$_r13_tmp" 2>/dev/null
+  fi
+  : > "$DATA/.r13_ip_defaults_migrated" 2>/dev/null
+fi
+
+# fix55: 存量新默认一次性迁移。只改旧默认值本身:
+# IPBLOCK_TTL_MIN=3600 -> 900（过期 CDN IP 不再留一小时）、
+# IPBLOCK_ALLOW_MAX=3000 -> 6000（放行侧 veto 基数翻倍）、
+# CLOUD_INTERVAL_HOURS=24 -> 12（云端规则半天一查，内容未变有
+# 指纹早退不解析不重启）；其它值视为用户手改, 不动。标记防
+# 重复强改, 之后面板/手改不再被改回。新装播种的旧默认同样
+# 在这里被迁到新值（包内默认表已是新值，缺键补齐也是新值）。
+if [ ! -f "$DATA/.fix55_defaults_migrated" ]; then
+  _f55_tmp=$(mktemp "$DATA/.config.fix55.XXXXXX" 2>/dev/null) || _f55_tmp="$DATA/.config.fix55.$$"
+  awk '
+    /^IPBLOCK_TTL_MIN=3600[ \t\r]*$/ { print "IPBLOCK_TTL_MIN=900"; next }
+    /^IPBLOCK_ALLOW_MAX=3000[ \t\r]*$/ { print "IPBLOCK_ALLOW_MAX=6000"; next }
+    /^CLOUD_INTERVAL_HOURS=24[ \t\r]*$/ { print "CLOUD_INTERVAL_HOURS=12"; next }
+    { print }' "$DATA/config" > "$_f55_tmp" 2>/dev/null
+  if [ -s "$_f55_tmp" ] && mv -f "$_f55_tmp" "$DATA/config" 2>/dev/null; then
+    ilog "- 默认已更新（IP 缓存 TTL 900 秒、放行基数 6000、云端规则 12 小时一查；手改过的值不动）"
+    printf '%s fix55 migrate: TTL_MIN 3600->900 / ALLOW_MAX 3000->6000 / CLOUD_INTERVAL_HOURS 24->12 (old defaults only)\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" >> "$DATA/config.merge.log" 2>/dev/null
+  else
+    rm -f "$_f55_tmp" 2>/dev/null
+  fi
+  : > "$DATA/.fix55_defaults_migrated" 2>/dev/null
+fi
+
+# r58: 自愈已去掉。升级时清掉旧自愈备份、恢复脚本与仪器化残留。
+rm -rf /data/adb/.nora_adblock_restore 2>/dev/null
+rm -f /data/adb/post-fs-data.d/nora-adblock-restore.sh \
+  /data/adb/service.d/nora-adblock-restore-service.sh 2>/dev/null
+
 seed safety_whitelist.txt
 # fix54r7: 老用户已有 safety 文件时 seed 不覆盖，靠合并把包内新增行
 # （如快手核心）补进去；首次播种时无缺失行，合并自动无操作。
 merge_safety_whitelist
 seed rule_sources.txt
+# r47: 规则仓库改名 ad-dns-AnAn，旧名 ad-dns-rules 的 jsDelivr 缓存停在
+# 旧名单（诊断实证 149347 vs 规范化 154072）。升级自动迁移已知旧默认源：
+# 仓库名替换、workers.dev relayw 行删除（relay 已是 rules.1006.ccwu.cc；
+# 无 relay 行时把 relayw 改成 relay）。用户手改的其它源行原样保留。
+if [ -f "$DATA/rule_sources.txt" ] && grep -qE 'ZhangAnAn0106/ad-dns-rules|nora-adblock-update\.wazjy041006\.workers\.dev' "$DATA/rule_sources.txt" 2>/dev/null; then
+  _rs_tmp=$(mktemp "$DATA/.rule_sources.XXXXXX" 2>/dev/null) || _rs_tmp="$DATA/.rule_sources.$$"
+  if awk '
+    /rules\.1006\.ccwu\.cc\/rules\// { has_relay=1 }
+    { lines[++n]=$0 }
+    END {
+      for (i=1;i<=n;i++) {
+        l=lines[i]
+        gsub(/ZhangAnAn0106\/ad-dns-rules/, "ZhangAnAn0106/ad-dns-AnAn", l)
+        if (l ~ /nora-adblock-update\.wazjy041006\.workers\.dev\/rules\//) {
+          if (has_relay) continue
+          sub(/https:\/\/nora-adblock-update\.wazjy041006\.workers\.dev/, "https://rules.1006.ccwu.cc", l)
+          sub(/ relayw$/, " relay", l)
+        }
+        print l
+      }
+    }' "$DATA/rule_sources.txt" > "$_rs_tmp" 2>/dev/null && [ -s "$_rs_tmp" ]; then
+    mv -f "$_rs_tmp" "$DATA/rule_sources.txt" 2>/dev/null \
+      && ilog "- 已把订阅源旧仓库名迁移为 ad-dns-AnAn，relay 切 rules.1006.ccwu.cc"
+  else
+    rm -f "$_rs_tmp" 2>/dev/null
+    ui_print "! 订阅源改名迁移失败，保留原 rule_sources.txt"
+  fi
+fi
 seed doh_hosts.txt
 merge_doh_hosts
 seed doh_nets.txt
@@ -619,7 +857,7 @@ merge_doh_nets
 if [ -f "$DATA/rule_sources.txt" ] && grep -qE '^(block|allow)[[:space:]]+https://raw\.githubusercontent\.com/ZhangAnAn0106/ad-dns-rules' "$DATA/rule_sources.txt" 2>/dev/null; then
   _rs_tmp=$(mktemp "$DATA/.rule_sources.XXXXXX" 2>/dev/null) || _rs_tmp="$DATA/.rule_sources.$$"
   # fix54r2: sed 分隔符用 #（| 会和 (block|allow) 的交替符冲突）。
-  if sed -E 's#^(block|allow)([[:space:]]+)https://raw\.githubusercontent\.com/ZhangAnAn0106/ad-dns-rules/main/#\1\2https://cdn.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-rules@main/#' "$DATA/rule_sources.txt" > "$_rs_tmp" 2>/dev/null && [ -s "$_rs_tmp" ]; then
+  if sed -E 's#^(block|allow)([[:space:]]+)https://raw\.githubusercontent\.com/ZhangAnAn0106/ad-dns-rules/main/#\1\2https://cdn.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-AnAn@main/#' "$DATA/rule_sources.txt" > "$_rs_tmp" 2>/dev/null && [ -s "$_rs_tmp" ]; then
     mv -f "$_rs_tmp" "$DATA/rule_sources.txt" 2>/dev/null \
       && ilog "- 已把订阅源主源 raw 地址迁移为 jsDelivr（mirror raw 兜底保留）"
   else
@@ -663,12 +901,15 @@ done
   echo "at=$(date '+%s' 2>/dev/null)"
 } > "$DATA/.rules_sync.state.$$" && mv -f "$DATA/.rules_sync.state.$$" "$DATA/rules_sync.state"
 ilog "- 已标记：开机后重新同步云端规则（dirty=1）"
-# r30: 安装后立刻后台云端下载黑白名单到模块目录，不卡安装；失败种子兜底、开机重试
+# r69: 云端下载推迟到装完守护启动之后再后台拉（见脚本尾）。
+# 旧版在这里就 spawn update-rules-bg，它与后面的 force-stop/
+# start 并发：更新成功触发的 restart 能把刚停掉的旧守护拉回、
+# 与 start 抢 pidfile。dirty=1 已标记，推迟几十秒无影响。
 if [ "$_STAGING" = "1" ]; then
   ilog "- staging 安装：名单重启后由 service 同步（dirty=1 已标记）"
-else
-  ( sh "$MODPATH/adblock.sh" update-rules-bg >/dev/null 2>&1 & )
-  ilog "- 云端名单后台下载中（不卡安装，成功才替换旧名单，失败旧名单继续生效）"
+elif [ -f "$DATA/.cloud_cleared" ]; then
+  # r61: 用户清过云端名单，升级不自动拉回（手动更新才恢复）
+  ilog "- 已清云端名单（.cloud_cleared）：不自动下载，手动更新恢复"
 fi
 
 # v1.2.12: 安装时检测 BoxProxy 核心是否在运行, 结果写运行状态 boxproxy.state
@@ -697,7 +938,8 @@ if [ -f "$BP_PID_FILE" ]; then
   fi
 fi
 if [ "$BP_STATE" = "absent" ]; then
-  if grep -q 'com.boxproxy.box/files/box/' /proc/[0-9]*/cmdline 2>/dev/null; then
+  # r69: /proc 全扫有界 5 秒（个别进程 cmdline 读阻塞不拖安装）
+  if nora_bounded_log 5 /dev/null sh -c "grep -q 'com.boxproxy.box/files/box/' /proc/[0-9]*/cmdline 2>/dev/null"; then
     BP_STATE=present
   fi
 fi
@@ -731,12 +973,66 @@ elif command -v magisk >/dev/null 2>&1; then
   ROOT_MGR=magisk
 fi
 echo "manager=$ROOT_MGR" > "$DATA/root_manager"
+# r52: root 模式识别落 install 日志 (越狱/LKM/GKI), 越狱模式提示软重启
+# r75: 不再音量键询问。已有选择存 $DATA/root_mode.user 沿用,
+# 无选择按自动识别 (官方 KSU_RUNTIME_MODE 信号)。
+if [ -f "$MODPATH/adblock.sh" ]; then
+  rm -f "$DATA/root_mode.state" 2>/dev/null
+  _rm_log="${TMPDIR:-/data/local/tmp}/nora_rootmode.$$"
+  nora_bounded_log 10 "$_rm_log" env NORA_DATA_DIR="$DATA" sh "$MODPATH/adblock.sh" root-mode
+  _rm=$(sed -n 's/^root_mode=//p' "$_rm_log" 2>/dev/null | head -n 1)
+  rm -f "$_rm_log" 2>/dev/null
+  ilog "- root 模式自动识别: ${_rm:-unknown}"
+  _choice=""
+  # r69: 已有有效用户选择就不再每次升级都等 10 秒音量键
+  # （选择升级保留是 r64 设计；要改选择删 root_mode.user 重装）。
+  _prev_choice=""
+  [ -f "$DATA/root_mode.user" ] && IFS= read -r _prev_choice < "$DATA/root_mode.user" 2>/dev/null
+  case "$_prev_choice" in
+    permanent|temporary) ilog "- root 模式沿用上次选择: $_prev_choice（不按键询问）" ;;
+    *) _prev_choice="" ;;
+  esac
+  # r75: 去掉音量键选择。getevent 后台进程是安装期唯一长驻 spawn，
+  # vivo 越狱下安装界面停刷写中与之相关；自动识别已用官方信号，
+  # 已有选择沿用，无选择按自动识别。
+  if [ -n "$_choice" ]; then
+    printf '%s\n' "$_choice" > "$DATA/root_mode.user" 2>/dev/null
+    rm -f "$DATA/root_mode.state" 2>/dev/null
+    _rm_log="${TMPDIR:-/data/local/tmp}/nora_rootmode.$$"
+    nora_bounded_log 10 "$_rm_log" env NORA_DATA_DIR="$DATA" sh "$MODPATH/adblock.sh" root-mode
+    _rm=$(sed -n 's/^root_mode=//p' "$_rm_log" 2>/dev/null | head -n 1)
+    rm -f "$_rm_log" 2>/dev/null
+    ui_print "- 已选择：$([ "$_choice" = permanent ] && echo 永久 root || echo 临时 root)"
+    ilog "- root 模式用户选择: $_choice -> ${_rm:-unknown}"
+  elif [ -n "$_prev_choice" ]; then
+    ilog "- root 模式按上次选择: $_prev_choice -> ${_rm:-unknown}"
+  else
+    ilog "- root 模式未按键, 按自动识别: ${_rm:-unknown}"
+  fi
+  if [ "$_rm" = "jailbreak" ]; then
+    # r76: 越狱走官方 hot install 立即生效，不等软重启；
+    # 管理器无需重启按钮，装完直接完成。旧 ksud 不支持时
+    # 仍走 staging+软重启老路。
+    if [ "${KSU_HAS_HOT_INSTALL:-}" = "true" ]; then
+      export MODULE_HOT_INSTALL_REQUEST=true
+      export MODULE_HOT_RUN_SCRIPT=hotinstall.sh
+      ui_print "- 越狱模式（临时 root）：装完立即生效，不要完整重启（临时 root 会失效）"
+    else
+      ui_print "- 越狱模式（临时 root）：装完选软重启生效，不要完整重启（临时 root 会失效）"
+    fi
+  fi
+fi
+# r70: 安装提示按 root 类型分开——永久 root 只说重启，
+# 临时 root（越狱）才说软重启，免得永久 root 被误导去选软重启。
+if [ "${_rm:-}" = "jailbreak" ]; then _RESTART_WORD="软重启"; else _RESTART_WORD="重启"; fi
 chmod 644 "$DATA/root_manager" 2>/dev/null
 
 WEBUI_PKG=io.github.a13e300.ksuwebui
 WEBUI_OK=0
 if [ "$ROOT_MGR" = "magisk" ]; then
-  if pm list packages 2>/dev/null | grep -qF "$WEBUI_PKG"; then
+  _pm_log="${TMPDIR:-/data/local/tmp}/nora_pm.$$"
+  nora_bounded_log 10 "$_pm_log" pm list packages
+  if grep -qF "$WEBUI_PKG" "$_pm_log" 2>/dev/null; then
     WEBUI_OK=1
   elif [ -f "$MODPATH/webui.apk" ]; then
     # fix54r2: 本包不含 webui.apk，此分支只在将来随包附带时才走；
@@ -744,9 +1040,10 @@ if [ "$ROOT_MGR" = "magisk" ]; then
     ilog "- Magisk 没有自带面板入口，正在安装随包附带的 KSU WebUI…"
     APK_TMP="${TMPDIR:-/data/local/tmp}/webui.$$.apk"
     cp "$MODPATH/webui.apk" "$APK_TMP" 2>/dev/null
-    pm install "$APK_TMP" >/dev/null 2>&1 || ilog "- KSU WebUI 安装失败（pm install 返回错误），请手动安装：https://github.com/5ec1cff/KsuWebUIStandalone/releases"
+    nora_bounded_log 90 /dev/null pm install "$APK_TMP" || ilog "- KSU WebUI 安装失败/超时，请手动安装：https://github.com/5ec1cff/KsuWebUIStandalone/releases"
     rm -f "$APK_TMP"
-    if pm list packages 2>/dev/null | grep -qF "$WEBUI_PKG"; then
+    nora_bounded_log 10 "$_pm_log" pm list packages
+    if grep -qF "$WEBUI_PKG" "$_pm_log" 2>/dev/null; then
       WEBUI_OK=1
     fi
   fi
@@ -756,6 +1053,7 @@ if [ "$ROOT_MGR" = "magisk" ]; then
     ilog "- 本包不含 KSU WebUI（webui.apk），Magisk 下没有面板入口；模块本身不受影响"
     ilog "  请手动安装 KSU WebUI 再打开面板：https://github.com/5ec1cff/KsuWebUIStandalone/releases"
   fi
+  rm -f "${_pm_log:-}" 2>/dev/null
 elif [ "$ROOT_MGR" = "kernelsu" ] || [ "$ROOT_MGR" = "apatch" ]; then
   ilog "- 检测到 $ROOT_MGR：面板在管理器模块页直接打开"
 else
@@ -766,25 +1064,51 @@ fi
 # 安装日志不再刷屏）。后端降级链保留：运行时静默选可用后端
 # （ipset 内置 > nft > iptables 分桶），原因面板诊断可见。
 
+# r63: 双轨互斥——先 temproot 独立轨后改 KSU 装包时，停掉 temproot
+# 看护与守护，防两轨抢 NFQUEUE/链；其数据保留在原目录不删。
+if [ -d /data/adb/nora_adblock_temproot ] && [ "$MODPATH" != "/data/adb/nora_adblock_temproot" ]; then
+  ilog "- 检测到 temproot 独立轨，停止其看护与守护（数据保留）"
+  for _tp_lock in /data/adb/nora_adblock_temproot/data/.service.lock/owner; do
+    [ -f "$_tp_lock" ] || continue
+    _tp_pid=$(cut -d' ' -f1 < "$_tp_lock" 2>/dev/null)
+    case "$_tp_pid" in ''|*[!0-9]*) continue ;; esac
+    _tp_cmd=$(tr '\0' ' ' < "/proc/$_tp_pid/cmdline" 2>/dev/null)
+    case "$_tp_cmd" in *nora_adblock_temproot/service.sh*) kill "$_tp_pid" 2>/dev/null ;; esac
+  done
+  if [ -f /data/adb/nora_adblock_temproot/adblock.sh ]; then
+    # 界限 40 秒盖过 clear_chain_shell 的 25 秒总时限+stop 阶梯：
+    # 旧 15 秒会在清链中途整组杀掉 force-stop，temproot 守护
+    # 可能残留，与新轨守护互 flush/删链（vivo REJ 117/364）。
+    nora_bounded_log 40 /dev/null env NORA_DATA_DIR=/data/adb/nora_adblock_temproot/data NORA_ADBLOCK_DIR=/data/adb/nora_adblock_temproot/data NORA_LIST_DIR=/data/adb/nora_adblock_temproot/data sh /data/adb/nora_adblock_temproot/adblock.sh force-stop
+    _tp_rc=$?
+    [ "$_tp_rc" != "0" ] && ilog "- temproot 旧守护停止未确认 rc=$_tp_rc（继续安装）"
+  fi
+fi
+
 # §12：升级时停掉旧守护--刷包只换文件不换进程，旧二进制会继续跑，
 # 脚本/面板已是新版（“脚本以为新版、行为是旧版”）。停掉后重启才由新版
 # 接管；刷完不重启就没有拦截，下面的提示会写明。
 # 1.3.4：force-stop 不再要求 pidfile 存在--pidfile 丢了/指死 pid 时
 # 旧进程照样要停（1.3.3 黄条的根因）；二进制已在上面校验过。
-if [ -x "$MODPATH/nora-adblockd" ]; then
-  # 只发 TERM + 等 5 秒不够；走 stop_daemon 的 TERM→等→KILL→清链→校验。
+if [ "$_STAGING" = "1" ]; then
+  # r68: staging 新版待软重启/重启才生效，旧守护保持拦截；
+  # 不再同步 force-stop 清链再 ensure 重建（rc=124 + 裸奔窗口）。
+  ilog "- staging 安装：旧守护保持拦截，${_RESTART_WORD}时替换"
+elif [ -x "$MODPATH/nora-adblockd" ]; then
   ilog "- 停止旧守护（最多等 25 秒）…"
   _fs_log="${TMPDIR:-/data/local/tmp}/nora_fs.$$"
-  sh "$MODPATH/adblock.sh" force-stop >"$_fs_log" 2>&1 & _fs_pid=$!
-  _fs_w=0
-  while kill -0 "$_fs_pid" 2>/dev/null && [ "$_fs_w" -lt 125 ]; do sleep 0.2; _fs_w=$((_fs_w+1)); done
-  if kill -0 "$_fs_pid" 2>/dev/null; then kill -9 "$_fs_pid" 2>/dev/null; _fs_rc=124; else wait "$_fs_pid"; _fs_rc=$?; fi
+  nora_bounded_log 25 "$_fs_log" sh "$MODPATH/adblock.sh" force-stop
+  _fs_rc=$?
   _fs_out=$(head -c 300 "$_fs_log" 2>/dev/null); rm -f "$_fs_log" 2>/dev/null
   if [ "$_fs_rc" = "0" ]; then
     ilog "- 已停止旧守护进程；重启后由新版本接管（未重启前不拦截）"
   else
     ui_print "! 旧守护未能停止（rc=$_fs_rc）：$_fs_out"
-    ui_print "! 请重启手机，开机后 service.sh 会强制替换"
+    if [ "${_rm:-}" = "jailbreak" ]; then
+      ui_print "! 请选软重启（不要完整重启），软重启后 service.sh 会强制替换"
+    else
+      ui_print "! 请重启手机，开机后 service.sh 会强制替换"
+    fi
   fi
 fi
 
@@ -799,23 +1123,79 @@ rm -rf "$_SEED" 2>/dev/null
 # 守护数据/pidfile/状态都在 DATA，不依赖模块目录，所以现在就能起；
 # 进程 exe 在 modules_update 下，重启后管理器把目录换到 modules/，
 # service.sh 会用新路径重新拉起，不受影响。
+_started_ok=0
 if [ "$_STAGING" = "1" ]; then
-  ilog "- staging 安装：守护重启后由 service 拉起（不在 modules_update 起进程）"
+  ilog "- staging 安装：新版待${_RESTART_WORD}生效（不在 modules_update 起进程）"
+  # r63: staging 期清维护标志并恢复旧版守护拦截（旧 modules 代码+数据），
+  # 不让用户在等软重启期间裸奔；新版仍待软重启换入，面板横幅会提示。
+  rm -f "$DATA/.maintain-stop" /data/adb/modules/nora_adblock/data/.maintain-stop 2>/dev/null
+  if [ -f /data/adb/modules/nora_adblock/adblock.sh ] && nora_enabled; then
+    # r74: staging 安装期绝不拉任何后台/长驻进程。旧版 ensure/
+    # panel-data 在安装期 spawn（哪怕经 --detach），vivo 越狱下
+    # 其子进程链仍占安装器管道，Done 后界面停「刷写中」。
+    # 旧守护本就在跑保持拦截；没在跑等软重启 service 拉起。
+    # r69: 有界确认旧守护真在跑（旧版 spawn 完就报已恢复，
+    # ensure 挂住/失败时用户等软重启期间一直裸奔还不知道）。
+    _sw=0
+    while [ "$_sw" -lt 40 ]; do
+      _old_pid=""
+      [ -f /data/adb/modules/nora_adblock/data/daemon.pid ] && read -r _old_pid _old_d < /data/adb/modules/nora_adblock/data/daemon.pid 2>/dev/null
+      case "$_old_pid" in ''|*[!0-9]*) _old_pid="" ;; esac
+      if [ -n "$_old_pid" ] && kill -0 "$_old_pid" 2>/dev/null; then
+        _old_cmd=""; IFS= read -r _old_cmd < "/proc/$_old_pid/cmdline" 2>/dev/null
+        case "$_old_cmd" in *nora-adblockd*) _started_ok=1; break ;; esac
+      fi
+      sleep 0.2; _sw=$((_sw + 1))
+    done
+    if [ "$_started_ok" = "1" ]; then
+      ilog "- staging 期旧版守护拦截中 (pid=$_old_pid)，新版待${_RESTART_WORD}生效"
+    else
+      if [ "${_rm:-}" = "jailbreak" ]; then
+        ui_print "! 旧版守护未确认运行：等软重启期间可能不拦截，请尽快软重启让新版生效"
+      else
+        ui_print "! 旧版守护未确认运行：重启前可能不拦截，请尽快重启让新版生效"
+      fi
+      ilog "- staging 期旧版守护未确认运行（软重启后 service 拉起）"
+    fi
+  elif nora_enabled; then
+    ilog "- staging 首次安装：无旧版守护，${_RESTART_WORD}后新版生效"
+  else
+    ilog "- 总开关为关（ENABLED!=1）：不恢复旧守护"
+  fi
 elif [ -x "$MODPATH/nora-adblockd" ]; then
+  # r69: 清安装期维护标志再启动（start_daemon 也会清，双保险；
+  # ENABLED 关时也要清，免得看护被压 180 秒）。
+  rm -f "$DATA/.maintain-stop" /data/adb/modules/nora_adblock/data/.maintain-stop 2>/dev/null
   if nora_enabled; then
-    ( sh "$MODPATH/adblock.sh" start >/dev/null 2>&1 & )
+    nora_detach sh "$MODPATH/adblock.sh" start
     # fix54r10: force-stop 已把 IP 层拆掉（apply 写 off 墓碑），
     # 装完后台 ensure 从现有清单重灌并复查：仍 off 再补一轮，
     # 与 service tick 并发由 sync 单飞锁串行，不打架。
-    ( sleep 3; sh "$MODPATH/adblock.sh" iprev-ensure >/dev/null 2>&1
-      sleep 10
-      grep -q '^state_class=off' "$DATA/ipblk.apply" 2>/dev/null && sh "$MODPATH/adblock.sh" iprev-ensure >/dev/null 2>&1
-    ) >/dev/null 2>&1 &
-    _sw=0; while [ "$_sw" -lt 10 ] && [ ! -f "$DATA/daemon.pid" ]; do sleep 0.2; _sw=$((_sw+1)); done
-    if sh "$MODPATH/adblock.sh" status >/dev/null 2>&1; then
-      ilog "- 守护进程已启动"
+    nora_detach sh -c 'sleep 3; sh "$1" iprev-ensure >/dev/null 2>&1; sleep 10; grep -q "^state_class=off" "$2/ipblk.apply" 2>/dev/null && sh "$1" iprev-ensure >/dev/null 2>&1' _ "$MODPATH/adblock.sh" "$DATA"
+    # r69: 有界真验证。旧版等 pidfile 2 秒后同步跑 status，
+    # status rc 恒 0 就报已启动（running=0 也报成功），且
+    # status 本身能挂住安装界面。现在轮询 pidfile 判活最多
+    # 15 秒，活了才算启动；没活明确报错+下一步。
+    _sw=0
+    while [ "$_sw" -lt 75 ]; do
+      _new_pid=""
+      [ -f "$DATA/daemon.pid" ] && read -r _new_pid _new_d < "$DATA/daemon.pid" 2>/dev/null
+      case "$_new_pid" in ''|*[!0-9]*) _new_pid="" ;; esac
+      if [ -n "$_new_pid" ] && kill -0 "$_new_pid" 2>/dev/null; then
+        _new_cmd=""; IFS= read -r _new_cmd < "/proc/$_new_pid/cmdline" 2>/dev/null
+        case "$_new_cmd" in *nora-adblockd*) _started_ok=1; break ;; esac
+      fi
+      sleep 0.2; _sw=$((_sw + 1))
+    done
+    if [ "$_started_ok" = "1" ]; then
+      ilog "- 守护进程已启动 (pid=$_new_pid)"
     else
-      ui_print "! 守护未起来：重启手机，或执行 sh $MODPATH/adblock.sh start"
+      ilog "- 守护 15 秒内未确认启动（看护后台重试中）"
+      if [ "${_rm:-}" = "jailbreak" ]; then
+        ui_print "! 守护未起来：选软重启（不要完整重启），或执行 sh $MODPATH/adblock.sh start；原因看 $DATA/daemon.log 末尾"
+      else
+        ui_print "! 守护未起来：重启手机，或执行 sh $MODPATH/adblock.sh start；原因看 $DATA/daemon.log 末尾"
+      fi
     fi
   else
     ilog "- 总开关为关（ENABLED!=1）：不启动守护，重启后也不会自动拉起"
@@ -824,56 +1204,45 @@ fi
 
 chmod 644 "$DATA/config" "$MODPATH/data/blocklist.txt" "$MODPATH/data/whitelist.txt" "$MODPATH/data/block_wildcard.txt" "$MODPATH/data/allow_wildcard.txt" "$DATA/safety_whitelist.txt" "$DATA/rule_sources.txt" "$DATA/user_blocklist.txt" "$DATA/user_whitelist.txt" "$DATA/doh_hosts.txt" "$DATA/doh_nets.txt" 2>/dev/null
 
-# 1.5.1-r1: 自愈备份 + 开机守护。实测重启后模块目录被删空只剩空壳
-# （管理器按残留 remove 标记卸载/换目录误跑 uninstall）。模块目录
-# 外留一份代码备份，post-fs-data.d 守护脚本每开机检查：模块目录
-# 缺 module.prop 且无待装更新时自动恢复，并清 remove/disable。
-# 真卸载时 uninstall.sh 会删守护与备份，不留残留。
+# r58: 不再写自愈备份/恢复脚本。只清重装时残留的 remove/disable 标记。
 rm -f "$MODPATH/remove" "$MODPATH/disable" \
   /data/adb/modules/nora_adblock/remove /data/adb/modules/nora_adblock/disable \
   /data/adb/modules_update/nora_adblock/remove /data/adb/modules_update/nora_adblock/disable 2>/dev/null
-_RB=/data/adb/.nora_adblock_restore
-if mkdir -p "$_RB/module/data" "$_RB/module/webroot" /data/adb/post-fs-data.d 2>/dev/null; then
-  for _rf in module.prop customize.sh adblock.sh service.sh post-fs-data.sh \
-             uninstall.sh action.sh ipblk.sh ecom-guard.sh migrate.sh \
-             daemon-run.sh nora-adblockd nora-ipblock ipset skip_mount; do
-    [ -f "$MODPATH/$_rf" ] && cp -f "$MODPATH/$_rf" "$_RB/module/$_rf" 2>/dev/null
-  done
-  [ -f "$MODPATH/webroot/index.html" ] && cp -f "$MODPATH/webroot/index.html" "$_RB/module/webroot/index.html" 2>/dev/null
-  for _rf in config safety_whitelist.txt rule_sources.txt doh_hosts.txt doh_nets.txt \
-             user_blocklist.txt user_whitelist.txt blocklist.txt whitelist.txt \
-             block_wildcard.txt allow_wildcard.txt; do
-    [ -f "$DATA/$_rf" ] && cp -f "$DATA/$_rf" "$_RB/module/data/$_rf" 2>/dev/null
-  done
-  chmod 755 "$_RB/module/nora-adblockd" "$_RB/module/nora-ipblock" "$_RB/module/ipset" \
-    "$_RB/module/"*.sh 2>/dev/null
-  cat > /data/adb/post-fs-data.d/nora-adblock-restore.sh <<'EOS'
-#!/system/bin/sh
-# nora-adblockd 自愈：模块目录被删空时从备份恢复（1.5.1-r1）
-_MOD=/data/adb/modules/nora_adblock
-_RB=/data/adb/.nora_adblock_restore/module
-# 1.5.1-r2 根因：旧版维护标志双写在 modules_update 下建了只有空
-# data 的目录，管理器开机用它替换正式模块。post-fs-data.d 在管理
-# 器处理更新之前跑，先删毒目录（无 module.prop 的残留）保模块。
-if [ -d /data/adb/modules_update/nora_adblock ] && [ ! -f /data/adb/modules_update/nora_adblock/module.prop ]; then
-  rm -rf /data/adb/modules_update/nora_adblock 2>/dev/null
-fi
-[ -f "$_RB/module.prop" ] || exit 0
-# 有待装更新时不抢，管理器换目录优先
-[ -f /data/adb/modules_update/nora_adblock/module.prop ] && exit 0
-if [ ! -f "$_MOD/module.prop" ]; then
-  mkdir -p "$_MOD/data" "$_MOD/webroot" 2>/dev/null
-  cp -rf "$_RB/." "$_MOD/" 2>/dev/null
-  chmod 755 "$_MOD/nora-adblockd" "$_MOD/nora-ipblock" "$_MOD/ipset" "$_MOD/"*.sh 2>/dev/null
-fi
-rm -f "$_MOD/remove" "$_MOD/disable" 2>/dev/null
-exit 0
-EOS
-  chmod 755 /data/adb/post-fs-data.d/nora-adblock-restore.sh 2>/dev/null
-  ilog "- 自愈备份已写入 $_RB（模块目录被删空时开机自动恢复）"
-fi
+rm -rf /data/adb/.nora_adblock_restore 2>/dev/null
+rm -f /data/adb/post-fs-data.d/nora-adblock-restore.sh 2>/dev/null
 
-ui_print "- 安装完成，重启后生效"
+# r69: 装完后台预热面板缓存（安装清了旧缓存，首开面板不等
+# 同步重算）+ 推迟的云端名单下载（守护已启动/ staging 已确认
+# 后才拉，不与 force-stop/start 并发）。全部 detach 不占管道。
+if [ "$_STAGING" = "1" ]; then
+  : # r74: staging 不预热面板（不 spawn 后台进程占安装管道）
+else
+  nora_detach sh "$MODPATH/adblock.sh" panel-data core
+  nora_detach sh "$MODPATH/adblock.sh" panel-data tools
+  if [ ! -f "$DATA/.cloud_cleared" ]; then
+    nora_detach sh "$MODPATH/adblock.sh" update-rules-bg
+    ilog "- 云端名单后台下载中（不卡安装，成功才替换旧名单，失败旧名单继续生效）"
+  fi
+fi
+if [ "${_rm:-}" = "jailbreak" ]; then
+  if [ "$_STAGING" = "1" ] && [ "${MODULE_HOT_INSTALL_REQUEST:-}" = "true" ]; then
+    ui_print "- 安装完成：新版立即生效（不要完整重启，临时 root 会失效）"
+  elif [ "$_STAGING" = "1" ]; then
+    ui_print "- 安装完成：新版待软重启生效，请选软重启（不要完整重启，临时 root 会失效）"
+  elif [ "$_started_ok" = "1" ]; then
+    ui_print "- 安装完成，守护已启动（越狱模式：完整重启后需重跑临时 root 再软重启）"
+  else
+    ui_print "- 安装完成，但守护未确认启动（见上；越狱模式完整重启后需重跑临时 root 再软重启）"
+  fi
+elif [ "$_STAGING" = "1" ]; then
+  ui_print "- 安装完成，重启后生效"
+elif [ "$_started_ok" = "1" ]; then
+  ui_print "- 安装完成，守护已启动"
+elif nora_enabled; then
+  ui_print "- 安装完成，但守护未确认启动（见上，看护后台重试中）"
+else
+  ui_print "- 安装完成（总开关关着，守护未启动）"
+fi
 ilog "- 首次安装需联网拉一次规则：开机后自动更新，或进 WebUI「云端规则」点立即更新；拉取前不拦截"
 if [ "$BP_STATE" = "present" ]; then
   ilog "- BoxProxy 正在运行：代理核心(uid 0)/应用 uid/代理 mark 豁免已启用"
@@ -881,3 +1250,6 @@ else
   ilog "- BoxProxy 未运行：代理豁免未启用（开 Box 后自动生效，无需重刷）"
 fi
 
+
+# r79: 恢复安装器 shell stdin，libsu 完成标记靠它读。
+exec <&9 9<&-

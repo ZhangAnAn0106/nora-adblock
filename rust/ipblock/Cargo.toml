@@ -1,0 +1,19 @@
+[package]
+name = "nora-ipblock"
+version = "0.1.0"
+edition = "2021"
+description = "IP-layer blocklist builder for nora-adblock (Rust port of the Go builder, zero dependencies)"
+
+[[bin]]
+name = "nora-ipblock"
+path = "src/main.rs"
+
+# Zero dependencies by design: std only, so the aarch64 musl static
+# build needs nothing but rustc + a linker.
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

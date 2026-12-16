@@ -58,7 +58,7 @@ export TZ
 # 打通，mv 覆盖软链即断链、两边各写一份（审查 P1-7）。NORA_DATA_DIR
 # 仅供沙箱测试覆盖，默认不变。
 DATA="${NORA_DATA_DIR:-$MODDIR/data}"
-export NORA_DATA_DIR="$DATA" NORA_ADBLOCK_DIR="$DATA"
+export NORA_DATA_DIR="$DATA" NORA_ADBLOCK_DIR="$DATA" NORA_ADBLOCK_MODULE_PROP="$MODDIR/module.prop"
 # r29: 云端黑/白名单（含通配）存模块目录 data/，卸载随模块删；
 # 其余运行时状态仍在 DATA。NORA_LIST_DIR 仅供沙箱测试覆盖。
 LISTDIR="${NORA_LIST_DIR:-$MODDIR/data}"
@@ -80,6 +80,148 @@ nora_now() {
   esac
 }
 
+# fix55: uptime 内建读（间隔判定零 fork）。面板缓存 .ts/打开戳/
+# ensure 节流戳统一记 uptime 秒，与 panel.sh/service 同口径；
+# 旧 epoch 戳算出负年龄按过期处理、重算后重写。
+nora_uptime() {
+  _nu=0; read -r _nu _nu_d < /proc/uptime 2>/dev/null; _nu=${_nu%%.*}
+  case "$_nu" in ''|*[!0-9]*) _nu=0 ;; esac
+  printf '%s' "$_nu"
+}
+# r62: 单调毫秒（/proc/uptime 内建读）。panel-data 耗时旧用
+# date %s%N 墙钟，校时回跳时出现 ms=-2025/secs cloud=-351，
+# 日志误导且任何按耗时判超时的逻辑都会误判。单调钟只增。
+nora_uptime_ms() {
+  _nm_u=0; read -r _nm_u _nm_d < /proc/uptime 2>/dev/null
+  _nm_i=${_nm_u%%.*}; _nm_f=${_nm_u#*.}
+  case "$_nm_i" in ''|*[!0-9]*) _nm_i=0 ;; esac
+  case "$_nm_f" in ''|*[!0-9]*) _nm_f=0 ;; esac
+  while [ ${#_nm_f} -lt 3 ]; do _nm_f=${_nm_f}0; done
+  while [ ${#_nm_f} -gt 3 ]; do _nm_f=${_nm_f%?}; done
+  case "$_nm_f" in 0[0-9][0-9]) _nm_f=${_nm_f#0} ;; esac
+  case "$_nm_f" in 0[0-9]) _nm_f=${_nm_f#0} ;; esac
+  printf '%s' $(( _nm_i * 1000 + ${_nm_f:-0} ))
+}
+# fix55: 面板过期重算单飞锁（与 panel.sh 同一把 $DATA/.panel_<段>.lock）。
+# panel.sh 后台重算时经 env 声明已持锁（其 wrapper trap 负责清锁），
+# 这里不再抢；直调（service 预热/无缓存首算）自己抢、自己清。
+# 死锁回收：锁龄 >120 秒，或 >15 秒且 owner pid 已死。
+# 返回 0=可重算（_pd_lock_own=1 表示本进程抢到、收尾要清），1=别人在算。
+# r62: 关全部继承 fd（不只 3-20，管理器/安装器管道常在
+# 21+；r61 只关 3-20 长驻子进程仍占管道，安装界面读不到
+# EOF 停在「刷写中」）。只在子 shell 调用，不伤父 shell 脚本 fd。
+nora_close_fds() {
+  # r69: mksh FDBASE=10，用户重定向只认单数字 fd 0-9。旧版对
+  # /proc/self/fd 里每个 fd 都 eval "exec N>&-"，N>=10 时 mksh
+  # 把 N 当命令名（或重定向越界），exec 特殊内建失败直接退出
+  # 整个子 shell——脚本 fd 本身就在 >=10，测速/下载/看门狗等
+  # 后台子 shell 一调用就死且无结果文件（2026-12-16 18:10
+  # 云端更新 sources_ok=0、通配新名单 0、DoH 0 即此因）。
+  # shell 里只关 3-9；>=10 的继承管道靠守护 --detach 关
+  # （长驻进程走 nora_detach），短命子 shell 由父进程 wait
+  # 收尾，不占管道 EOF。
+  for _cf in /proc/self/fd/*; do
+    _cfn=${_cf##*/}
+    case "$_cfn" in [3-9]) ;; *) continue ;; esac
+    [ -e "/proc/self/fd/$_cfn" ] || continue
+    eval "exec $_cfn>&-" 2>/dev/null
+  done
+}
+# r62: 后台 detach：0/1/2 重定向 + 关全部继承 fd + setsid。
+nora_detach() { # $@=外部命令
+  # r68: mksh 关不掉 fd>=10，shell 版 detach 漏管理器管道；
+  # 走守护二进制 --detach（setsid+关全部 fd>2+exec）。
+  for _nd_b in "${MODPATH:-}/nora-adblockd" "${MODDIR:-}/nora-adblockd" "${BIN:-}" "${SELFDIR:-}/nora-adblockd" "${DEST:-}/nora-adblockd"; do
+    if [ -n "$_nd_b" ] && [ -x "$_nd_b" ]; then
+      "$_nd_b" --detach -- "$@" </dev/null >/dev/null 2>&1 9<&- &
+      return 0
+    fi
+  done
+  ( exec </dev/null >/dev/null 2>&1 9<&-; nora_close_fds
+    if command -v setsid >/dev/null 2>&1; then setsid "$@" &
+    elif command -v nohup >/dev/null 2>&1; then nohup "$@" &
+    else "$@" & fi
+  )
+}
+# r61: 后台任务单飞锁（探速/update-bg 共用）。owner="pid epoch
+# token"；stale 回收：owner pid 已死且龄>10 秒（启动竞态窗口
+# 内 launcher pid 先死、wrapper 还没改写 owner，不能误抢），
+# 或龄超上限（$2），或 owner 异常且锁目录 mtime 龄>15 秒。
+# 旧探速锁只有 mkdir：后台被杀锁永存，探速恒 busy。
+# 成功返回 0 并设 _bg_lock_token；忙返回 1。
+_bg_lock_token=""
+nora_bg_lock_try() { # $1=锁目录 $2=stale 上限秒
+  _bl_dir=$1; _bl_max=$2
+  _bg_lock_token="$$-$(date '+%s' 2>/dev/null)-$RANDOM"
+  if mkdir "$_bl_dir" 2>/dev/null; then
+    printf '%s %s %s\n' "$$" "$(date '+%s' 2>/dev/null)" "$_bg_lock_token" > "$_bl_dir/owner" 2>/dev/null
+    return 0
+  fi
+  _bl_pid=0; _bl_at=0; _bl_tok=""
+  [ -f "$_bl_dir/owner" ] && read -r _bl_pid _bl_at _bl_tok < "$_bl_dir/owner" 2>/dev/null
+  case "$_bl_pid" in ''|*[!0-9]*) _bl_pid=0 ;; esac
+  case "$_bl_at" in ''|*[!0-9]*) _bl_at=0 ;; esac
+  _bl_now=$(date '+%s' 2>/dev/null); case "$_bl_now" in ''|*[!0-9]*) _bl_now=0 ;; esac
+  _bl_age=$((_bl_now - _bl_at))
+  _bl_dead=0
+  if [ "$_bl_pid" -le 0 ] || [ "$_bl_at" -le 0 ] || [ "$_bl_age" -lt 0 ]; then
+    _bl_mt=$(stat -c %Y "$_bl_dir" 2>/dev/null); case "$_bl_mt" in ''|*[!0-9]*) _bl_mt=0 ;; esac
+    if [ "$_bl_mt" -gt 0 ] && [ "$_bl_now" -gt 0 ] && [ $((_bl_now - _bl_mt)) -gt 15 ]; then
+      _bl_dead=1
+    fi
+  elif [ "$_bl_age" -gt "$_bl_max" ]; then
+    _bl_dead=1
+  elif [ "$_bl_age" -gt 10 ] && ! kill -0 "$_bl_pid" 2>/dev/null; then
+    _bl_dead=1
+  fi
+  [ "$_bl_dead" = "1" ] || return 1
+  rm -rf "$_bl_dir" 2>/dev/null
+  if mkdir "$_bl_dir" 2>/dev/null; then
+    printf '%s %s %s\n' "$$" "$(date '+%s' 2>/dev/null)" "$_bg_lock_token" > "$_bl_dir/owner" 2>/dev/null
+    return 0
+  fi
+  return 1
+}
+_pd_lock=""; _pd_lock_own=0
+nora_panel_lock_try() { # $1=core|tools
+  _pd_lock="$DATA/.panel_$1.lock"; _pd_lock_own=0
+  [ "${NORA_PANEL_LOCK_HELD:-}" = "$1" ] && return 0
+  _plt_now=$(nora_uptime)
+  if mkdir "$_pd_lock" 2>/dev/null; then
+    printf '%s %s\n' "$$" "$_plt_now" > "$_pd_lock/owner" 2>/dev/null
+    _pd_lock_own=1; return 0
+  fi
+  _plt_pid=0; _plt_at=0
+  [ -f "$_pd_lock/owner" ] && read -r _plt_pid _plt_at < "$_pd_lock/owner" 2>/dev/null
+  case "$_plt_pid" in ''|*[!0-9]*) _plt_pid=0 ;; esac
+  case "$_plt_at" in ''|*[!0-9]*) _plt_at=0 ;; esac
+  _plt_age=$((_plt_now - _plt_at))
+  # r61: owner 异常（缺失/垃圾 pid=0/at=0/at 在未来——重启后
+  # 旧锁 at 是上次开机的 uptime，年龄为负）旧条件永不回收，
+  # 面板重算永久被这把死锁挡住。异常时以锁目录 mtime 的
+  # epoch 年龄为门：>15 秒回收（mkdir 后写 owner 的竞态窗口
+  # 只有毫秒级，15 秒足够防误抢活锁）。pid=0 时 kill -0 0
+  # 查的是进程组恒成功，必须先排除。
+  _plt_dead=0
+  if [ "$_plt_pid" -le 0 ] || [ "$_plt_at" -le 0 ] || [ "$_plt_at" -gt "$_plt_now" ]; then
+    _plt_mt=$(stat -c %Y "$_pd_lock" 2>/dev/null); case "$_plt_mt" in ''|*[!0-9]*) _plt_mt=0 ;; esac
+    _plt_epoch=$(date '+%s' 2>/dev/null); case "$_plt_epoch" in ''|*[!0-9]*) _plt_epoch=0 ;; esac
+    if [ "$_plt_mt" -gt 0 ] && [ "$_plt_epoch" -gt 0 ] && [ $((_plt_epoch - _plt_mt)) -gt 15 ]; then
+      _plt_dead=1
+    fi
+  elif [ "$_plt_age" -gt 120 ] || { [ "$_plt_age" -gt 15 ] && ! kill -0 "$_plt_pid" 2>/dev/null; }; then
+    _plt_dead=1
+  fi
+  if [ "$_plt_dead" = "1" ]; then
+    rm -rf "$_pd_lock" 2>/dev/null
+    if mkdir "$_pd_lock" 2>/dev/null; then
+      printf '%s %s\n' "$$" "$_plt_now" > "$_pd_lock/owner" 2>/dev/null
+      _pd_lock_own=1; return 0
+    fi
+  fi
+  return 1
+}
+
 # 1.4.2-fix54：KSU 面板/exec 环境里 TZ 常为空，date 就输出 UTC，于是「最近刷新」
 # 比手机时间慢 8 小时（03:59 显示成 19:59，被当成「五小时没跑」）。这里补一次。
 if [ -z "$TZ" ]; then
@@ -91,11 +233,14 @@ BIN="$MODDIR/nora-adblockd"
 # 1.5.1-r2 读取优化：ipblk.sh 164KB，每次 exec 都解析。面板高频只读
 # 命令（日志/进度/名单/工具页取数）用不到 IP 层，跳过 source；其余
 # 命令照常加载。跳过名单外的命令行为不变。
+# fix55: minute-tick 每分钟跑，原来白解析 164KB ipblk.sh；夜间档位
+# 真切换时 nora_mode_converge 懒加载，不切换零成本。
 _nora_need_ipblk=1
 case "$1" in
   panel-log|panel-timing|panel-probe|panel-log-tail|update-rules-state|\
   sources-progress|probe-sources-poll|probe-sources|get-*|save-*|\
-  recent|top|log|conn-log|appeals|doh-watch|sources-status|dot-source)
+  recent|top|log|conn-log|appeals|doh-watch|sources-status|dot-source|app-list|app-labels-warm|\
+  minute-tick|private-dns-auto-tick|wifi-captive-tick)
     _nora_need_ipblk=0 ;;
   panel-data)
     case "${2:-core}" in tools|settings) _nora_need_ipblk=0 ;; esac ;;
@@ -223,19 +368,27 @@ nora_mode_apply_config() { # $1=0|1|2；写 IPBLK_MODE 并同步派生键
 # 从现有清单秒级重灌（ensure 含 restore/缺清单才建表 + sync，sync
 # 有单飞锁），到期刷新交给 service tick/worker，不再等建表。
 nora_ipblk_reapply_bg() {
-  [ "$(nora_ipblk_mode)" = "2" ] || return 0
+  # r60: 不再只限档位 2——按应用 uid 链独立于 IP 档位，restart 后
+  # clear_chain_shell 拆掉的 app 链也要靠 ensure 装回（档位 0/1 时
+  # ensure 只对齐 app 链+收敛 IP 层，不会把 IP 名单链装回来）。
+  nora_enabled || return 0
   if command -v setsid >/dev/null 2>&1; then
-    setsid sh -c 'sh "$1" iprev-ensure; echo "$(date "+%Y-%m-%d %H:%M:%S") ensure-all: iprev-ensure rc=$?" >> "$2"' _ "$MODDIR/adblock.sh" "$DATA/daemon.log" </dev/null >/dev/null 2>&1 &
+    nora_detach sh -c 'sh "$1" iprev-ensure; echo "$(date "+%Y-%m-%d %H:%M:%S") ensure-all: iprev-ensure rc=$?" >> "$2"' _ "$MODDIR/adblock.sh" "$DATA/daemon.log"
   else
-    ( sh "$MODDIR/adblock.sh" iprev-ensure >>"$DATA/daemon.log" 2>&1; echo "$(nora_now) ensure-all: iprev-ensure rc=$?" >> "$DATA/daemon.log" 2>/dev/null & )
+    ( exec </dev/null >/dev/null 2>&1 9<&-; nora_close_fds; trap '' HUP; sh "$MODDIR/adblock.sh" iprev-ensure >>"$DATA/daemon.log" 2>&1; echo "$(nora_now) ensure-all: iprev-ensure rc=$?" >> "$DATA/daemon.log" 2>/dev/null ) &
   fi
   return 0
 }
 nora_mode_converge() { # $1=0|1|2
+  # fix55: 懒加载 ipblk.sh（minute-tick 跳过预解析，档位真切换才读）
+  if ! command -v ipblk_quic_guard >/dev/null 2>&1 && [ -f "$MODDIR/ipblk.sh" ]; then
+    . "$MODDIR/ipblk.sh"
+  fi
   if [ "$1" != "2" ] || ! nora_enabled; then
     nora_ipblk_call ipblk_off >/dev/null 2>&1
   fi
   nora_enabled || return 0
+  nora_ipblk_call ipblk_app_sync >/dev/null 2>&1 # r60: 换档位/开总开关即时对齐 uid 链
   if [ "$1" = "2" ]; then
     nora_ipblk_reapply_bg
   fi
@@ -305,29 +458,127 @@ nora_file_lock_release() {
   _NFL_DIR=""; _NFL_TOKEN=""
   return 0
 }
-nora_ensure_all() { # 1.4.2-fix54：装包后没任何一方拉起守护（service.sh 常不在 ps 里），
+
+# r73 紧急修 ensure 死循环（vivo 越狱 CPU 吃满，8 个 ensure 41-93%）：
+# ensure/ensure-all 入口无单实例锁，多路看护（软重启后旧 service 未退、
+# 面板、post-fs-data、customize）并发进来各自全扫 /proc、抢 start 锁、
+# 失败立刻被下一路重试。现入口一把非阻塞单实例锁：别人正在 ensure
+# 直接 ok busy 退出不排队；守护已在跑走快速路径直接退出；启动失败
+# 写全局退避戳（15/30/60s），退避期内 ensure 直接退出不重试。
+_ENSURE_LOCK_HELD=0
+nora_ensure_lock_acquire() {
+  [ "${_ENSURE_LOCK_HELD:-0}" = "1" ] && return 0
+  _el_dir="$DATA/.ensure.lock"; _el_try=0
+  while ! mkdir "$_el_dir" 2>/dev/null; do
+    _el_try=$((_el_try + 1))
+    [ "$_el_try" -gt 6 ] && return 1
+    _el_pid=0; _el_at=0
+    [ -f "$_el_dir/owner" ] && read -r _el_pid _el_at _el_d < "$_el_dir/owner" 2>/dev/null
+    case "$_el_pid" in ''|*[!0-9]*) _el_pid=0 ;; esac
+    case "$_el_at" in ''|*[!0-9]*) _el_at=0 ;; esac
+    _el_now=$(nora_uptime); _el_age=$((_el_now - _el_at))
+    if [ "$_el_pid" -gt 0 ] && [ "$_el_pid" != "$$" ] && kill -0 "$_el_pid" 2>/dev/null \
+       && [ "$_el_age" -ge 0 ] && [ "$_el_age" -lt 120 ]; then
+      # owner 活着还要验身份：僵尸/pid 复用不算在跑（越狱软重启常见）
+      _el_stat=""; IFS= read -r _el_stat < "/proc/$_el_pid/stat" 2>/dev/null
+      _el_rest=${_el_stat##*) }; _el_state=${_el_rest%% *}
+      _el_cmd=$(tr '\0' ' ' < "/proc/$_el_pid/cmdline" 2>/dev/null)
+      case "$_el_state" in Z|'') : ;; *)
+        case "$_el_cmd" in *adblock.sh*) return 1 ;; esac ;;
+      esac
+    fi
+    # owner 缺失先等写完（mkdir 后写 owner 有窗口），其余按死锁回收；
+    # 回收/等待每轮都睡，绝不紧循环。
+    if [ "$_el_pid" -le 0 ] && [ "$_el_try" -lt 4 ]; then sleep 0.5; continue; fi
+    _el_pid2=0; _el_at2=0
+    [ -f "$_el_dir/owner" ] && read -r _el_pid2 _el_at2 _el_d < "$_el_dir/owner" 2>/dev/null
+    if [ "$_el_pid2" = "$_el_pid" ] && [ "$_el_at2" = "$_el_at" ]; then
+      mv "$_el_dir" "$_el_dir.stale.$$" 2>/dev/null && rm -rf "$_el_dir.stale.$$" 2>/dev/null
+    fi
+    sleep 0.5
+  done
+  printf '%s %s\n' "$$" "$(nora_uptime)" > "$_el_dir/owner" 2>/dev/null
+  _ENSURE_LOCK_HELD=1
+  return 0
+}
+nora_ensure_lock_release() {
+  [ "${_ENSURE_LOCK_HELD:-0}" = "1" ] || return 0
+  _ENSURE_LOCK_HELD=0
+  _el_pid=0; [ -f "$DATA/.ensure.lock/owner" ] && read -r _el_pid _el_d < "$DATA/.ensure.lock/owner" 2>/dev/null
+  [ "$_el_pid" = "$$" ] && rm -rf "$DATA/.ensure.lock" 2>/dev/null
+  return 0
+}
+# 守护已在跑且版本一致：快速退出（只看 pidfile+exe+版本缓存，不全扫）
+nora_daemon_fast_ok() {
+  current_daemon_ok || return 1
+  pidfile_version >/dev/null; _df_rv=$_PIDFILE_VERSION
+  binary_version >/dev/null; _df_bv=${_BVC:-}
+  [ -z "$_df_rv" ] || [ -z "$_df_bv" ] || [ "$_df_rv" = "$_df_bv" ]
+}
+nora_ensure_backoff_active() {
+  _eb_next=0; _eb_fail=0
+  [ -f "$DATA/.ensure_backoff" ] && read -r _eb_next _eb_fail _eb_d < "$DATA/.ensure_backoff" 2>/dev/null
+  case "$_eb_next" in ''|*[!0-9]*) return 1 ;; esac
+  _eb_now=$(nora_uptime)
+  [ "$_eb_now" -lt "$_eb_next" ] && [ $((_eb_next - _eb_now)) -le 60 ]
+}
+nora_ensure_backoff_record() { # $1=0 成功清退避，1 失败记退避
+  if [ "$1" = "0" ]; then rm -f "$DATA/.ensure_backoff" 2>/dev/null; return 0; fi
+  _eb_next=0; _eb_fail=0
+  [ -f "$DATA/.ensure_backoff" ] && read -r _eb_next _eb_fail _eb_d < "$DATA/.ensure_backoff" 2>/dev/null
+  case "$_eb_fail" in ''|*[!0-9]*) _eb_fail=0 ;; esac
+  _eb_fail=$((_eb_fail + 1)); _eb_delay=15
+  [ "$_eb_fail" -ge 2 ] && _eb_delay=30
+  [ "$_eb_fail" -ge 3 ] && _eb_delay=60
+  printf '%s %s\n' "$(( $(nora_uptime) + _eb_delay ))" "$_eb_fail" > "$DATA/.ensure_backoff" 2>/dev/null
+  return 0
+}
+nora_ensure_all_inner() { # 1.4.2-fix54：装包后没任何一方拉起守护（service.sh 常不在 ps 里），
 # 面板每打开一次就自愈一次：没跑就 start，名单缺失就拉云端。120s 节流防抖。
   # fix54r2: ENABLED=0 直接返回（审查 P0-1）：关了总开关再打开面板，
   # ensure_all 不许拉起守护、不许改配置。显式 start/set ENABLED 1 除外。
   nora_enabled || return 0
-  nora_logs_gate
   _ea_st="$DATA/.ensure_all"
-  _ea_last=$(cat "$_ea_st" 2>/dev/null </dev/null)
+  _ea_last=0; [ -f "$_ea_st" ] && read -r _ea_last _ea_d < "$_ea_st" 2>/dev/null
   case "$_ea_last" in ''|*[!0-9]*) _ea_last=0 ;; esac
-  _ea_now=$(date +%s)
-  [ $(( _ea_now - _ea_last )) -lt 120 ] && return 0
+  _ea_now=$(nora_uptime)
+  _ea_age=$((_ea_now - _ea_last))
+  # r69: 节流分档。旧版 120 秒一刀切且戳在尝试前写：守护没起来时
+  # 面板打开/刷新 2 分钟内不再重试，裸奔无提示（diag1734 面板三轮
+  # running=0 无自愈）。守护在跑维持 120 秒防抖；未运行 15 秒重试。
+  # 戳改 uptime 秒（旧 epoch 戳年龄为负，按过期处理自动重写）。
+  if [ "$_ea_age" -ge 0 ] && [ "$_ea_age" -lt 15 ]; then return 0; fi
+  if [ "$_ea_age" -ge 0 ] && [ "$_ea_age" -lt 120 ] && is_running >/dev/null 2>&1; then return 0; fi
   printf '%s\n' "$_ea_now" > "$_ea_st" 2>/dev/null
+  nora_logs_gate
   # fix54r2: 以前调 start 子命令，它先 cfg_set ENABLED 1——总开关关掉后
   # 打开面板就自动复活（审查 P0-1）。改调 start_daemon（自带 ENABLED 门）。
-  is_running >/dev/null 2>&1 || start_daemon >/dev/null 2>&1
+  if ! is_running >/dev/null 2>&1; then
+    if start_daemon >/dev/null 2>&1; then
+      rm -f "$DATA/.daemon_down" 2>/dev/null
+      echo "$(nora_now) ensure-all: 守护已拉起 pid=${_RUNNING_PID:-}" >> "$DATA/daemon.log" 2>/dev/null
+      # 守护恢复后 IP 层/443 链一并对齐，不等 service tick
+      nora_ipblk_reapply_bg
+      nora_ipblk_call ipblk_quic_guard fast >/dev/null 2>&1
+    else
+      printf 'at=%s\nreason=ensure start failed\n' "$(nora_now)" > "$DATA/.daemon_down" 2>/dev/null
+      echo "$(nora_now) ensure-all: 守护拉起失败（15 秒后面板/看护重试，见 daemon.stderr）" >> "$DATA/daemon.log" 2>/dev/null
+    fi
+  else
+    rm -f "$DATA/.daemon_down" 2>/dev/null
+  fi
   nora_lists_ensure >/dev/null 2>&1
   # 1.4.2-fix54：装包后没有任何一方跑过解析建表，NORA_AD_IP 链根本不存在，
   # 面板就只能显示「0 条生效 / idle」。名单够长而链不在时自动拉起一轮解析。
   _ea_ip="$DATA/.ensure_iprev"
-  _ea_il=$(cat "$_ea_ip" 2>/dev/null </dev/null)
+  _ea_il=0; [ -f "$_ea_ip" ] && read -r _ea_il _ea_d < "$_ea_ip" 2>/dev/null
   case "$_ea_il" in ''|*[!0-9]*) _ea_il=0 ;; esac
-  _ea_bn2=$(wc -l < "$LISTDIR/blocklist.txt" 2>/dev/null | tr -d ' ')
+  # 旧 epoch 戳与 uptime 不可比：年龄为负/过大一律按过期
+  [ $((_ea_now - _ea_il)) -lt 0 ] && _ea_il=0
+  # fix55: 大小门代替 wc -l 扫 15 万行（真名单 MB 级、占位几百字节）
+  _ea_bn2=$(stat -c %s "$LISTDIR/blocklist.txt" 2>/dev/null)
   case "$_ea_bn2" in ''|*[!0-9]*) _ea_bn2=0 ;; esac
+  [ "$_ea_bn2" -ge 20000 ] && _ea_bn2=1000 || _ea_bn2=0
   # fix54r2: 只有档位 2（IP 拦截）才需要解析建表；mode!=2 不拉
   # iprev-refresh（审查 P1-8），免得关档位后链又被建回来。
   if [ "$(nora_ipblk_mode)" = "2" ] && [ "$_ea_bn2" -ge 1000 ] && [ $(( _ea_now - _ea_il )) -ge 120 ]; then
@@ -355,34 +606,77 @@ nora_ensure_all() { # 1.4.2-fix54：装包后没任何一方拉起守护（servi
   fi
   return 0
 }
+nora_ensure_all() {
+  # r73: 单实例。别人正在 ensure/ensure-all 直接返回，不并发第二份。
+  nora_ensure_lock_acquire || return 0
+  nora_ensure_all_inner; _ea_rc=$?
+  nora_ensure_lock_release
+  return $_ea_rc
+}
+# r69: 面板打开/刷新触发 ensure（后台 detach，不阻塞取数）。
+# 旧版只在 panel-data 缓存未命中且 60 秒节流到期时触发，缓存命中
+# 直接回 running=0、守护没人拉。节流：15 秒内不重复；守护在跑
+# （pidfile pid 存活，内建判定零 fork）60 秒内不重复。
+nora_panel_ensure_trigger() {
+  _pe_stamp="$DATA/.panel_ensure.stamp"
+  _pe_at=0; [ -f "$_pe_stamp" ] && read -r _pe_at _pe_d < "$_pe_stamp" 2>/dev/null
+  case "$_pe_at" in ''|*[!0-9]*) _pe_at=0 ;; esac
+  _pe_up=$(nora_uptime)
+  _pe_age=$((_pe_up - _pe_at))
+  if [ "$_pe_age" -ge 0 ] && [ "$_pe_age" -lt 15 ]; then return 0; fi
+  if [ "$_pe_age" -ge 0 ] && [ "$_pe_age" -lt 60 ]; then
+    pidfile_pid >/dev/null
+    if [ -n "$_PIDFILE_PID" ] && kill -0 "$_PIDFILE_PID" 2>/dev/null; then return 0; fi
+  fi
+  printf '%s\n' "$_pe_up" > "$_pe_stamp" 2>/dev/null
+  nora_detach sh "$MODDIR/adblock.sh" ensure-all
+  return 0
+}
 nora_lists_ensure() {
+  # r61: 用户 clear-cloud 后不自愈撤销（标记在就跳过 .bak
+  # 恢复与自动云端更新，直到手动 update-rules 落盘清标记）。
+  [ -f "$DATA/.cloud_cleared" ] && return 0
   # r47: 四份云名单一起查（旧版只查 blocklist：whitelist/通配损坏
   # 或被冲成占位时没人恢复，白名单缺失=正常域名被误杀、通配缺失
   # =整族广告漏拦，都要等下轮定时更新才好）。恢复走 tmp+mv 原子
-  # 落盘（旧版 cp 直写，守护热重载可能读到写一半的文件）并复验
-  # 条数；本地备份救不回才触发云端更新（600s 节流，旧版节流戳在
-  # 恢复尝试前就写，恢复失败也要等满 600s 才重试云端）。
+  # 落盘（旧版 cp 直写，守护热重载可能读到写一半的文件）并复验；
+  # 本地备份救不回才触发云端更新（600s 节流）。
+  # fix55: 不再 wc -l 扫大名单——counts.env 比名单新时读缓存条数，
+  # 否则用文件大小门（真名单与空占位差几个数量级：block 真名单
+  # MB 级/占位 349B，whitelist 真名单 ~12KB/占位 400B，通配真
+  # 名单 KB 级/占位 64B；门槛取中间，截断到几百行也会触发）。
+  _le_ok() { # $1=路径 $2=counts 键 $3=最小条数 $4=最小字节
+    [ -f "$1" ] || return 1
+    if [ -f "$DATA/counts.env" ] && [ ! "$1" -nt "$DATA/counts.env" ]; then
+      _le_cv=""
+      while IFS='=' read -r _le_ck _le_cvv; do
+        [ "$_le_ck" = "$2" ] && _le_cv=${_le_cvv%"$_CR"}
+      done < "$DATA/counts.env" 2>/dev/null
+      case "$_le_cv" in ''|*[!0-9]*) ;; *) [ "$_le_cv" -ge "$3" ] && return 0 || return 1 ;; esac
+    fi
+    _le_sz=$(stat -c %s "$1" 2>/dev/null)
+    case "$_le_sz" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_le_sz" -ge "$4" ]
+  }
   _le_need_cloud=0
-  for _le_spec in "blocklist.txt 1000" "whitelist.txt 20" \
-                  "block_wildcard.txt 5" "allow_wildcard.txt 5"; do
+  for _le_spec in "blocklist.txt block 1000 20000" "whitelist.txt allow 20 1000" \
+                  "block_wildcard.txt wild_block 5 300" "allow_wildcard.txt wild_allow 5 300"; do
     set -- $_le_spec
-    _le_f=$1; _le_min=$2; _le_path="$LISTDIR/$_le_f"
-    _le_n=0
-    [ -f "$_le_path" ] && _le_n=$(wc -l < "$_le_path" 2>/dev/null | tr -d ' ')
-    case "$_le_n" in ''|*[!0-9]*) _le_n=0 ;; esac
-    [ "$_le_n" -ge "$_le_min" ] && continue
+    _le_f=$1; _le_key=$2; _le_min=$3; _le_bytes=$4; _le_path="$LISTDIR/$_le_f"
+    _le_ok "$_le_path" "$_le_key" "$_le_min" "$_le_bytes" && continue
     _le_fixed=0
     for _le_bk in "$_le_path.bak" "$_le_path.guard.bak"; do
+      # 备份不看 counts.env（那是现名单的计数），只看大小门
       [ -f "$_le_bk" ] || continue
-      _le_bn=$(wc -l < "$_le_bk" 2>/dev/null | tr -d ' ')
-      case "$_le_bn" in ''|*[!0-9]*) _le_bn=0 ;; esac
-      [ "$_le_bn" -ge "$_le_min" ] || continue
+      _le_bsz=$(stat -c %s "$_le_bk" 2>/dev/null)
+      case "$_le_bsz" in ''|*[!0-9]*) continue ;; esac
+      [ "$_le_bsz" -ge "$_le_bytes" ] || continue
       if cp -f "$_le_bk" "$_le_path.restore.$$" 2>/dev/null \
          && mv -f "$_le_path.restore.$$" "$_le_path" 2>/dev/null; then
-        _le_vn=$(wc -l < "$_le_path" 2>/dev/null | tr -d ' ')
-        case "$_le_vn" in ''|*[!0-9]*) _le_vn=0 ;; esac
-        if [ "$_le_vn" -ge "$_le_min" ]; then
-          echo "$(nora_now) lists-ensure: $_le_f 已从 $_le_bk 恢复 $_le_vn 行" >> "$DATA/daemon.log" 2>/dev/null
+        _le_vsz=$(stat -c %s "$_le_path" 2>/dev/null)
+        case "$_le_vsz" in ''|*[!0-9]*) _le_vsz=0 ;; esac
+        if [ "$_le_vsz" -ge "$_le_bytes" ]; then
+          echo "$(nora_now) lists-ensure: $_le_f 已从 $_le_bk 恢复 $_le_vsz 字节" >> "$DATA/daemon.log" 2>/dev/null
           _le_fixed=1
           break
         fi
@@ -393,7 +687,7 @@ nora_lists_ensure() {
   done
   [ "$_le_need_cloud" = "1" ] || return 0
   _le_st="$DATA/.lists_ensure"
-  _le_last=$(cat "$_le_st" 2>/dev/null </dev/null)
+  _le_last=0; [ -f "$_le_st" ] && read -r _le_last < "$_le_st" 2>/dev/null
   case "$_le_last" in ''|*[!0-9]*) _le_last=0 ;; esac
   _le_now=$(date +%s)
   [ $(( _le_now - _le_last )) -lt 600 ] && return 1
@@ -444,13 +738,106 @@ ensure_bin_exec() {
   [ -x "$BIN" ] || return 1
 }
 
-CFG="$DATA/config"
-# 1.4.2-fix24：包内 data/config 是 57 键的完整默认表；$DATA/config 只有面板
-# 写过的几键（真机 5 键）。读配置时模块目录优先、缺键用包内默认补全。
-CFG_DEFAULT="$MODDIR/data/config"
-SOURCES="$DATA/rule_sources.txt"
-CLOUD_STATUS="$DATA/cloud_status.txt"
+# 云端测速/下载共用探测（update-rules 与 probe-sources 同口径）。
+# 旧版测速只认 curl：curl 缺失/选项不支持时整轮测速被跳过、全线
+# 记 999999ms；curl 在但其解析器/CA 在 vivo 越狱（late-load）上下文
+# 里坏掉时同样全线 000——而下载侧明明有守护内置 fetch 兜底（自带
+# DNS 池+安卓 CA+SelfMark 豁免自家队列）。测速改双路：curl 先探，
+# 失败/不可用时同线立刻用守护 probe 子命令复测，任一路通即算通。
+# nora_probe_one <direct|proxy> <url> 输出 "<ms> <http_code> <rc> <via> <curl_rc>"，
+# ms=-1 为失败；rc/via 供日志定位（旧版全丢弃，只剩 999999 分不清
+# 是没 curl、DNS 挂、TLS 挂还是真超时）。
+_CURL_USABLE=""
+nora_curl_usable() {
+  [ -n "${_CURL_USABLE:-}" ] && { [ "$_CURL_USABLE" = "1" ]; return; }
+  if ! command -v curl >/dev/null 2>&1; then _CURL_USABLE=0; return 1; fi
+  # 预检只验选项集（打本地 1 端口）：rc 1/2/3=选项/协议不支持判
+  # 不可用；rc 7=连不上（正常）。注意预检不验 DNS/CA——那类坏法
+  # 靠 nora_probe_one 的内置复测兜底，不在这里假装测得出。
+  curl -sS --compressed --proto =https --proto-redir =https --max-filesize 8388608 --connect-timeout 1 --max-time 2 -o /dev/null https://127.0.0.1:1/ >/dev/null 2>&1
+  case "$?" in 1|2|3) _CURL_USABLE=0; return 1 ;; *) _CURL_USABLE=1; return 0 ;; esac
+}
+_BUILTIN_PROBE=""
+nora_builtin_probe_ok() {
+  [ -n "${_BUILTIN_PROBE:-}" ] && { [ "$_BUILTIN_PROBE" = "1" ]; return; }
+  # 旧二进制没有 probe 子命令，直接跑会落进默认分支起守护；
+  # 先 grep 独有字串确认新版（与 parse-rules 同法）。
+  if ensure_bin_exec && grep -aq "probe error:" "$BIN" 2>/dev/null; then
+    _BUILTIN_PROBE=1; return 0
+  fi
+  _BUILTIN_PROBE=0; return 1
+}
+nora_probe_one() { # $1=direct|proxy $2=url
+  _np_hdr=""; case "$2" in https://api.github.com/*) _np_hdr="Accept: application/vnd.github.raw" ;; esac
+  _np_code=000; _np_rc=127; _np_via=none; _np_crc=-
+  if nora_curl_usable; then
+    if [ "$1" = "proxy" ]; then
+      _np_r=$(curl -sL --proto =https --proto-redir =https ${_np_hdr:+-H "$_np_hdr"} -o /dev/null --connect-timeout 2 -m 3 -r 0-1023 --proxy http://127.0.0.1:7890 -w '%{http_code} %{time_total}' "$2" 2>/dev/null)
+    else
+      _np_r=$(curl -sL --proto =https --proto-redir =https ${_np_hdr:+-H "$_np_hdr"} -o /dev/null --connect-timeout 2 -m 3 -r 0-1023 --noproxy '*' -w '%{http_code} %{time_total}' "$2" 2>/dev/null)
+    fi
+    _np_rc=$?; _np_crc=$_np_rc; _np_code=${_np_r%% *}; _np_t=${_np_r##* }; _np_via=curl
+    case "$_np_code" in
+      2??|3??)
+        _np_ms=$(printf '%s' "$_np_t" | awk '{printf "%d", $1*1000}')
+        case "$_np_ms" in ''|*[!0-9]*) _np_ms=-1 ;; esac
+        [ "$_np_ms" -ge 0 ] && { printf '%s %s %s %s %s\n' "$_np_ms" "$_np_code" "$_np_rc" "$_np_via" "$_np_crc"; return 0; }
+        ;;
+    esac
+    case "$_np_code" in ''|*[!0-9]*) _np_code=000 ;; esac
+  fi
+  # curl 不可用或本线失败：守护内置 probe 复测（自带 DNS/CA，
+  # socket 打 SelfMark 不被自家队列判定）。6 秒封顶与 curl 的
+  # 3 秒串行、八线并行，整轮最坏约 9 秒，只在 curl 全灭时付。
+  if nora_builtin_probe_ok; then
+    if [ "$1" = "proxy" ]; then _np_proxy="http://127.0.0.1:7890"; else _np_proxy="-"; fi
+    _np_r=$("$BIN" probe "$2" 6 "$_np_proxy" "$_np_hdr" 2>>"$DATA/daemon.log")
+    _np_rc=$?
+    _np_bcode=$(printf '%s' "$_np_r" | awk '{print $1}')
+    _np_bms=$(printf '%s' "$_np_r" | awk '{print $2}')
+    case "$_np_bcode" in
+      2??|3??)
+        case "$_np_bms" in ''|*[!0-9]*) _np_bms=-1 ;; esac
+        if [ "$_np_bms" -ge 0 ] && [ "$_np_bms" -lt 999999 ]; then
+          printf '%s %s %s %s %s\n' "$_np_bms" "$_np_bcode" "$_np_rc" builtin "$_np_crc"; return 0
+        fi
+        ;;
+    esac
+    case "$_np_bcode" in ''|*[!0-9]*) ;; *) _np_code=$_np_bcode ;; esac
+    _np_via=builtin
+  fi
+  printf '%s %s %s %s %s\n' -1 "$_np_code" "$_np_rc" "$_np_via" "$_np_crc"
+  return 1
+}
 
+CFG="$DATA/config"
+# r69: 定向 cfg 快照。cfg_get 单次全扫 config（真机 163 行含注释）零 fork
+# 但一轮 status/ipblk_status 调十余次就是十余遍全扫；全量快照 61 键 eval
+# 同样不便宜。只快照调用方点名的键：一趟读 $CFG、缺键再一趟读默认表，
+# 值落 _CFG_<KEY>，cfg_get 命中快照直接打印（子 shell 继承变量）。
+# 语义与 cfg_get 一致：用户表优先、重复键末行优先、显式空值不退默认。
+_CFG_SNAP=0; _CFG_SNAP_KEYS=""
+cfg_snapshot_keys() { # $@=键名（[A-Z0-9_]）
+  _cs_want=" $* "
+  for _cs_k in "$@"; do eval "_CFG_$_cs_k=''; _CFGSET_$_cs_k=''"; done
+  for _cs_f in "$CFG" "$CFG_DEFAULT"; do
+    [ -f "$_cs_f" ] || continue
+    while IFS= read -r _cs_line || [ -n "$_cs_line" ]; do
+      case "$_cs_line" in *=*) ;; *) continue ;; esac
+      _cs_k=${_cs_line%%=*}
+      case "$_cs_want" in *" $_cs_k "*) ;; *) continue ;; esac
+      if [ "$_cs_f" = "$CFG_DEFAULT" ]; then
+        eval "_cs_set=\$_CFGSET_$_cs_k"
+        [ -n "$_cs_set" ] && continue
+      fi
+      _cs_v=${_cs_line#*=}; _cs_v=${_cs_v%"$_CR"}
+      eval "_CFG_$_cs_k=\$_cs_v; _CFGSET_$_cs_k=1"
+    done < "$_cs_f" 2>/dev/null
+  done
+  _CFG_SNAP=1; _CFG_SNAP_KEYS=$_cs_want
+  return 0
+}
+cfg_snapshot_invalidate() { _CFG_SNAP=0; _CFG_SNAP_KEYS=""; }
 cfg_get() {
   # 1.4.2-fix24：先 $DATA/config，取不到再退包内 data/config 的默认值。
   # fix54r2: 重复键末行优先（与 sec_status 的 awk cfg[] 一致，旧版 head -1
@@ -460,6 +847,11 @@ cfg_get() {
   # fix54r10: 内建 read 逐行找（config 约 60 行），零 fork。旧版
   # grep|tail 两 fork/次，status 一轮调几十次 cfg_get，真机 fork
   # 慢是 panel-data status 段 1.85s 的大头之一。
+  if [ "${_CFG_SNAP:-0}" = "1" ]; then
+    case "$_CFG_SNAP_KEYS" in
+      *" $1 "*) eval "printf '%s\\n' \"\$_CFG_$1\""; return 0 ;;
+    esac
+  fi
   _cg_found=0; _cg_raw=""
   for _cg_f in "$CFG" "$CFG_DEFAULT"; do
     [ -f "$_cg_f" ] || continue
@@ -472,8 +864,179 @@ cfg_get() {
   done
   _cg_raw=${_cg_raw%"$_CR"}
   printf '%s\n' "$_cg_raw"
-
 }
+
+# r52: root 模式识别——越狱 (jailbreak, late-load 临时 root) / LKM /
+# GKI (内建) / Magisk / APatch。
+# r66: 优先 KernelSU 官方信号。内核 ksu_late_loaded (加载者 pid!=1
+# 即越狱) 经 supercall KSU_GET_INFO_FLAG_LATE_LOAD 上报 ksud, ksud
+# 给模块脚本设 KSU_RUNTIME_MODE=built-in|lkm|late-load 与
+# KSU_LATE_LOAD=1 (官方文档)。ksud 无现成子命令输出该标志, env
+# 就是官方通道; 脚本入口 (post-fs-data/service/customize 经
+# root-mode) 捕获后按 boot_id 落盘 .ksu_runtime, 面板等无 env
+# 上下文同 boot 读落盘值。
+# BL 锁定信号已去掉: 有伪回锁 (完全 root 报 locked/green), 不可靠,
+# 不再参与判定 (root_boot_locked 恒 not_used)。
+# 官方信号缺失 (旧 ksud/非模块上下文) 才走启发式兜底, 只用时刻
+# 证据: post-fs-data 开机早期标记 (同 boot_id uptime<=120 = 随冷
+# 开机加载, 持久); dmesg 只认 kernelsu 加载行时刻; ksud 全部进程
+# 最早启动时刻。早 (<=120s) = 持久, 晚 = late-load 越狱; 无任何
+# 证据不硬判越狱。音量键用户选择仍压过自动识别。
+# 结果按 boot_id 缓存。env 覆盖仅供沙箱测试: NORA_PROC_MODULES/
+# NORA_SYS_MODULE_KERNELSU/NORA_DMESG_FILE/NORA_UID/
+# NORA_KSUD_START_S/NORA_KSU_RUNTIME_MODE/NORA_KSU_LATE_LOAD。
+nora_root_info() {
+  _ri_cache="$DATA/root_mode.state"
+  _ri_choice=""
+  [ -f "$DATA/root_mode.user" ] && IFS= read -r _ri_choice < "$DATA/root_mode.user" 2>/dev/null
+  case "$_ri_choice" in permanent|temporary) ;; *) _ri_choice="" ;; esac
+  _ri_boot=""
+  [ -f /proc/sys/kernel/random/boot_id ] && IFS= read -r _ri_boot < /proc/sys/kernel/random/boot_id 2>/dev/null
+  # r66: 官方信号: env 优先, 无 env 读同 boot 落盘捕获值
+  _ri_official="${NORA_KSU_RUNTIME_MODE:-${KSU_RUNTIME_MODE:-}}"
+  _ri_late="${NORA_KSU_LATE_LOAD:-${KSU_LATE_LOAD:-}}"
+  [ "$_ri_late" = "1" ] && _ri_official=late-load
+  case "$_ri_official" in built-in|lkm|late-load) ;; *) _ri_official="" ;; esac
+  if [ -n "$_ri_official" ] && [ -n "$_ri_boot" ] && [ -d "$DATA" ]; then
+    # r69: 内容没变不重写（旧版带 env 上下文每轮 status 都 tmp+mv 写盘）
+    _ri_kb=""; _ri_km=""
+    if [ -f "$DATA/.ksu_runtime" ]; then
+      while IFS='=' read -r _ri_k _ri_v; do case "$_ri_k" in boot_id) _ri_kb=$_ri_v ;; mode) _ri_km=$_ri_v ;; esac; done < "$DATA/.ksu_runtime" 2>/dev/null
+    fi
+    if [ "$_ri_kb" != "$_ri_boot" ] || [ "$_ri_km" != "$_ri_official" ]; then
+      printf 'boot_id=%s\nmode=%s\n' "$_ri_boot" "$_ri_official" > "$DATA/.ksu_runtime.tmp.$$" 2>/dev/null && mv -f "$DATA/.ksu_runtime.tmp.$$" "$DATA/.ksu_runtime" 2>/dev/null
+    fi
+  elif [ -z "$_ri_official" ] && [ -n "$_ri_boot" ] && [ -f "$DATA/.ksu_runtime" ]; then
+    _ri_kb=""; _ri_km=""
+    while IFS='=' read -r _ri_k _ri_v; do case "$_ri_k" in boot_id) _ri_kb=$_ri_v ;; mode) _ri_km=$_ri_v ;; esac; done < "$DATA/.ksu_runtime" 2>/dev/null
+    [ "$_ri_kb" = "$_ri_boot" ] && case "$_ri_km" in built-in|lkm|late-load) _ri_official=$_ri_km ;; esac
+  fi
+  if [ -z "${NORA_ROOT_NOCACHE:-}" ] && [ -n "$_ri_boot" ] && [ -f "$_ri_cache" ]; then
+    # r69: 一趟读完（旧版校验读一遍、打印再读一遍）
+    _ri_cb=""; _ri_cv=""; _ri_cc=""; _ri_co=""; _ri_body=""
+    while IFS= read -r _ri_l || [ -n "$_ri_l" ]; do
+      case "$_ri_l" in
+        boot_id=*) _ri_cb=${_ri_l#boot_id=} ;;
+        root_info_v=*) _ri_cv=${_ri_l#root_info_v=}; _ri_body="${_ri_body}${_ri_l}
+" ;;
+        root_user_choice=*) _ri_cc=${_ri_l#root_user_choice=}; _ri_body="${_ri_body}${_ri_l}
+" ;;
+        root_official_mode=*) _ri_co=${_ri_l#root_official_mode=}; _ri_body="${_ri_body}${_ri_l}
+" ;;
+        *) _ri_body="${_ri_body}${_ri_l}
+" ;;
+      esac
+    done < "$_ri_cache" 2>/dev/null
+    if [ "$_ri_cb" = "$_ri_boot" ] && [ "$_ri_cv" = "4" ] && [ "$_ri_cc" = "$_ri_choice" ] && [ "$_ri_co" = "$_ri_official" ]; then
+      printf '%s' "$_ri_body"
+      return 0
+    fi
+  fi
+  _ri_pm="${NORA_PROC_MODULES:-/proc/modules}"
+  _ri_sys="${NORA_SYS_MODULE_KERNELSU:-/sys/module/kernelsu}"
+  _ri_loaded=0; _ri_builtin=0
+  grep -q '^kernelsu ' "$_ri_pm" 2>/dev/null && _ri_loaded=1
+  [ -d "$_ri_sys" ] && [ "$_ri_loaded" = "0" ] && _ri_builtin=1
+  # post-fs-data 开机阶段标记: 同 boot_id uptime<=120 随冷开机加载
+  _ri_boot_early=0; _ri_boot_late=0
+  _ri_bs="${NORA_BOOT_STAGE_FILE:-$DATA/.boot_stage}"
+  if [ -n "$_ri_boot" ] && [ -f "$_ri_bs" ]; then
+    _ri_bsb=""; _ri_bsu=""
+    while IFS='=' read -r _ri_k _ri_v; do case "$_ri_k" in boot_id) _ri_bsb=$_ri_v ;; uptime) _ri_bsu=$_ri_v ;; esac; done < "$_ri_bs" 2>/dev/null
+    case "$_ri_bsu" in ''|*[!0-9]*) ;; *)
+      if [ "$_ri_bsb" = "$_ri_boot" ]; then
+        if [ "$_ri_bsu" -le 120 ]; then _ri_boot_early=1; else _ri_boot_late=1; fi
+      fi ;; esac
+  fi
+  _ri_uid="${NORA_UID:-$(id -u 2>/dev/null)}"
+  _ri_mode=unknown; _ri_mgr=none; _ri_persist=unknown; _ri_reason=no_evidence
+  if [ -n "$_ri_official" ]; then
+    # r66: 官方信号定案, 不看 BL/时刻
+    _ri_mgr=kernelsu
+    case "$_ri_official" in
+      late-load) _ri_mode=jailbreak; _ri_persist=0; _ri_reason=ksu_official_late_load ;;
+      built-in) _ri_mode=gki; _ri_persist=1; _ri_reason=ksu_official_built_in ;;
+      lkm) _ri_mode=lkm; _ri_persist=1; _ri_reason=ksu_official_lkm ;;
+    esac
+  elif [ "$_ri_loaded" = "1" ] || [ "$_ri_builtin" = "1" ] || [ "$KSU" = "true" ]; then
+    _ri_mgr=kernelsu
+    if [ "$_ri_builtin" = "1" ]; then
+      _ri_mode=gki; _ri_persist=1; _ri_reason=builtin_no_proc_module
+    elif [ "$_ri_loaded" = "1" ]; then
+      if [ -n "${NORA_DMESG_FILE:-}" ]; then _ri_dm=$(cat "$NORA_DMESG_FILE" 2>/dev/null)
+      else _ri_dm=$(dmesg 2>/dev/null); fi
+      # 只认加载行时刻; 运行日志时刻必晚, 不能判 late-load
+      _ri_load_s=$(printf '%s\n' "$_ri_dm" | grep -iE 'kernelsu: (loading|module verification)|loading out-of-tree module.*kernelsu|kernelsu.*(driver init|init done|loaded)' | head -n 1 | sed -n 's/^\[[[:space:]]*\([0-9][0-9]*\)\..*/\1/p')
+      case "$_ri_load_s" in ''|*[!0-9]*) _ri_load_s="" ;; esac
+      _ri_ksud_s="${NORA_KSUD_START_S:-}"
+      if [ -z "$_ri_ksud_s" ]; then
+        # 取全部 ksud 最早启动 (安装器 ksud 刚拉起必晚)
+        for _ri_p in $(pidof ksud 2>/dev/null); do
+          _ri_st=$(sed -n 's/^.*) [A-Z] \(.*\)$/\1/p' "/proc/$_ri_p/stat" 2>/dev/null | cut -d' ' -f20)
+          case "$_ri_st" in ''|*[!0-9]*) ;; *)
+            _ri_s=$(( _ri_st / 100 ))
+            case "$_ri_ksud_s" in ''|*[!0-9]*) _ri_ksud_s=$_ri_s ;; *) [ "$_ri_s" -lt "$_ri_ksud_s" ] && _ri_ksud_s=$_ri_s ;; esac
+            ;; esac
+        done
+      fi
+      case "$_ri_ksud_s" in ''|*[!0-9]*) _ri_ksud_s="" ;; esac
+      if [ "$_ri_boot_early" = "1" ]; then
+        _ri_mode=lkm; _ri_persist=1; _ri_reason=lkm_boot_stage_early
+      elif [ -n "$_ri_load_s" ]; then
+        if [ "$_ri_load_s" -gt 120 ]; then
+          _ri_mode=jailbreak; _ri_persist=0; _ri_reason="late_load_at_${_ri_load_s}s"
+        else
+          _ri_mode=lkm; _ri_persist=1; _ri_reason="lkm_loaded_at_${_ri_load_s}s"
+        fi
+      elif [ -n "$_ri_ksud_s" ]; then
+        if [ "$_ri_ksud_s" -gt 120 ]; then
+          _ri_mode=jailbreak; _ri_persist=0; _ri_reason="ksud_late_start_at_${_ri_ksud_s}s"
+        else
+          _ri_mode=lkm; _ri_persist=1; _ri_reason="ksud_early_start_at_${_ri_ksud_s}s"
+        fi
+      elif [ "$_ri_boot_late" = "1" ]; then
+        _ri_mode=jailbreak; _ri_persist=0; _ri_reason=boot_stage_late_soft_reboot
+      else
+        _ri_mode=lkm; _ri_persist=1; _ri_reason=lkm_loaded_load_time_unknown
+      fi
+    else
+      _ri_mode=persistent; _ri_persist=1; _ri_reason=ksu_env_driver_hidden
+    fi
+  elif [ "$APATCH" = "true" ] || [ -d /data/adb/apatch ]; then
+    _ri_mode=apatch; _ri_mgr=apatch; _ri_persist=1; _ri_reason=apatch_present
+  elif [ -n "$MAGISK_VER" ] || [ -n "$MAGISK_VER_CODE" ] || [ -d /data/adb/magisk ]; then
+    _ri_mode=magisk; _ri_mgr=magisk; _ri_persist=1; _ri_reason=magisk_present
+  elif [ "$_ri_uid" = "0" ]; then
+    _ri_mode=jailbreak; _ri_persist=0; _ri_reason=root_without_manager
+  fi
+  # 用户选择压过自动识别: 永久→非越狱持久, 临时→越狱
+  if [ "$_ri_choice" = "permanent" ]; then
+    [ "$_ri_mode" = "jailbreak" ] && _ri_mode=lkm
+    [ "$_ri_mode" = "unknown" ] && _ri_mode=persistent
+    _ri_persist=1; _ri_reason=user_choice_permanent
+  elif [ "$_ri_choice" = "temporary" ]; then
+    _ri_mode=jailbreak; _ri_persist=0; _ri_reason=user_choice_temporary
+  fi
+  _ri_out="root_mode=$_ri_mode
+root_manager=$_ri_mgr
+root_persistent=$_ri_persist
+root_mode_reason=$_ri_reason
+root_boot_locked=not_used
+root_official_mode=$_ri_official
+root_user_choice=$_ri_choice
+root_info_v=4"
+  printf '%s\n' "$_ri_out"
+  if [ -n "$_ri_boot" ] && [ -d "$DATA" ] && [ "$_ri_mode" != "unknown" ]; then
+    printf 'boot_id=%s\n%s\n' "$_ri_boot" "$_ri_out" > "$_ri_cache.tmp.$$" 2>/dev/null && mv -f "$_ri_cache.tmp.$$" "$_ri_cache" 2>/dev/null
+  fi
+}
+
+# 1.4.2-fix24：包内 data/config 是 57 键的完整默认表；$DATA/config 只有面板
+# 写过的几键（真机 5 键）。读配置时模块目录优先、缺键用包内默认补全。
+CFG_DEFAULT="$MODDIR/data/config"
+SOURCES="$DATA/rule_sources.txt"
+CLOUD_STATUS="$DATA/cloud_status.txt"
+
 
 # 1.4.2-fix24：把 $DATA/config（面板写过的键）与包内默认表合并，缺的键补全
 # 并落盘（原文件备份成 config.cfg.bak）。合并结果行数不少于原文件才替换。
@@ -485,11 +1048,17 @@ cfg_merge() {
   # r47: 签名带内容校验和。旧版只有 mtime(秒)+size：同秒同大小
   # 改档位（IPBLK_MODE=1->2 大小不变）会命中 stamp 跳过合并，
   # QUIC_MODE 等派生键不对齐，守护按旧档位跑=覆盖盲区。
-  _cm_sig="$(stat -c '%Y-%s' "$CFG" 2>/dev/null)|$(cksum < "$CFG" 2>/dev/null)|$(cksum < "$CFG_DEFAULT" 2>/dev/null)"
+  # r69: 签名一次 stat 取两文件 mtime(纳秒串)+size。旧版 stat+cksum x2
+  # 三 fork 且 cksum 读两份 9.6KB，panel-data 每轮未命中都付；cfg_set 是
+  # tmp+mv 替换，mtime 纳秒必变，同秒同大小改值也逃不过签名。
+  _cm_sig=$(stat -c '%y-%s' "$CFG" "$CFG_DEFAULT" 2>/dev/null)
   if [ -f "$DATA/.cfg_merge.stamp" ]; then
-    _cm_old=""; IFS= read -r _cm_old < "$DATA/.cfg_merge.stamp" 2>/dev/null
-    [ "$_cm_old" = "$_cm_sig" ] && return 0
+    _cm_old=""
+    while IFS= read -r _cm_l || [ -n "$_cm_l" ]; do _cm_old="${_cm_old:+$_cm_old
+}$_cm_l"; done < "$DATA/.cfg_merge.stamp" 2>/dev/null
+    [ -n "$_cm_sig" ] && [ "$_cm_old" = "$_cm_sig" ] && return 0
   fi
+  cfg_snapshot_invalidate
   mkdir -p "$DATA" 2>/dev/null
   # fix54r2: cfg_merge 进 cfg_lock（审查 P1-15）：旧版无锁，与 cfg_set
   # 并发时 merge 的 mv 会盖掉刚写的开关。拿不到锁就跳过本轮合并
@@ -529,11 +1098,9 @@ cfg_merge() {
     nora_mode_apply_config "$_cm_mode" >/dev/null 2>&1
   fi
   cfg_unlock
-  # r47: 签名带内容校验和。旧版只有 mtime(秒)+size：同秒同大小
-  # 改档位（IPBLK_MODE=1->2 大小不变）会命中 stamp 跳过合并，
-  # QUIC_MODE 等派生键不对齐，守护按旧档位跑=覆盖盲区。
-  _cm_sig="$(stat -c '%Y-%s' "$CFG" 2>/dev/null)|$(cksum < "$CFG" 2>/dev/null)|$(cksum < "$CFG_DEFAULT" 2>/dev/null)"
+  _cm_sig=$(stat -c '%y-%s' "$CFG" "$CFG_DEFAULT" 2>/dev/null)
   printf '%s\n' "$_cm_sig" > "$DATA/.cfg_merge.stamp" 2>/dev/null
+  cfg_snapshot_invalidate
   return $_cm_rc
 }
 _cfg_merge_locked() {
@@ -656,6 +1223,9 @@ cfg_lock() {
           if [ "$_h2" = "$holder" ]; then
             mv "$lock" "$lock.stale.$$" 2>/dev/null && rm -rf "$lock.stale.$$" 2>/dev/null
           fi
+          # r73: 回收失败（竞态/权限）也必须睡，旧 continue 跳过 sleep
+          # 紧循环吃满 CPU（vivo 越狱 ensure 8 进程 41-93%）。
+          sleep 0.1
           continue
         fi
         ;;
@@ -697,6 +1267,9 @@ cfg_set() {
   sync
   if ! mv "$tmp" "$CFG"; then rm -f "$tmp"; cfg_unlock; return 1; fi
   cfg_unlock
+  if [ "${_CFG_SNAP:-0}" = "1" ]; then
+    case "$_CFG_SNAP_KEYS" in *" $1 "*) _cs_v=$2; eval "_CFG_$1=\$_cs_v; _CFGSET_$1=1" ;; esac
+  fi
   return 0
 }
 
@@ -708,7 +1281,7 @@ cfg_known_key() { # $1=键
     ENABLED|DNS_FILTER|DNS_CAPTURE_ROOT|SNI_FILTER|QUIC_FILTER|LOGGING|\
     CLOUD_RULES|CLOUD_AUTO|MONET|LIQUID_GLASS|BLUR|DOT_FILTER|DOH_FILTER|\
     DOH_WATCH|SNI_REASM|BLOCK_OBSERVE|BLOCK_OBSERVE_UID|APPEAL_ENABLE|\
-    CONN_LOG|IPBLOCK_ENABLE|IPBLK_NET_BYPASS|IPBLOCK_NEG_SEED|IPBLOCK_DOH|\
+    CONN_LOG|IPBLOCK_ENABLE|IPBLK_NET_BYPASS|IPBLOCK_NEG_SEED|IPBLOCK_DOH|NIGHT_IP_OFF|PRIVATE_DNS_AUTO|WIFI_CAPTIVE_FIX|\
     IPBLOCK_NEG_FORCE|QUIC_INITIAL_KEEP|REQUIRE_EXACT_SYNC|RULE_DROP_GUARD|\
     BLOCK_OBSERVE_KEEP|IPBLK_MODE|IPBLK_MAX|TEMP_ALLOW_MIN|CONN_LOG_KEEP|\
     CONN_LOG_MAX|QUIC_MODE|QUIC_EXEMPT_PACKAGES|THEME_MODE|\
@@ -718,7 +1291,7 @@ cfg_known_key() { # $1=键
     IPBLOCK_TTL_MIN|IPBLOCK_TTL_MAX|IPBLOCK_BUDGET_S|IPBLOCK_CONCURRENCY|\
     IPBLOCK_ALLOW_MAX|IPBLOCK_INTERVAL_H|IPBLOCK_NEG_TTL_S|\
     IPBLOCK_NEG_JITTER_S|CLOUD_LOCK_STALE_S|CLOUD_PROXY_WAIT_S|\
-    CLOUD_UPDATE_MAX_S|RESTART_LOG_WAIT|QUICD_QUEUE) return 0 ;;
+    CLOUD_UPDATE_MAX_S|RESTART_LOG_WAIT|QUICD_QUEUE|NIGHT_START|NIGHT_END|NIGHT_SAVED_MODE|CLOUD_SOURCE) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -729,10 +1302,21 @@ cfg_value_ok() { # $1=键 $2=值；已知键且值在域内返回 0
     CLOUD_RULES|CLOUD_AUTO|MONET|LIQUID_GLASS|BLUR|DOT_FILTER|DOH_FILTER|\
     DOH_WATCH|SNI_REASM|BLOCK_OBSERVE|BLOCK_OBSERVE_UID|APPEAL_ENABLE|\
     CONN_LOG|IPBLOCK_ENABLE|IPBLK_NET_BYPASS|IPBLOCK_NEG_SEED|IPBLOCK_DOH|\
-    IPBLOCK_NEG_FORCE|QUIC_INITIAL_KEEP|REQUIRE_EXACT_SYNC|RULE_DROP_GUARD)
+    IPBLOCK_NEG_FORCE|QUIC_INITIAL_KEEP|REQUIRE_EXACT_SYNC|RULE_DROP_GUARD|NIGHT_IP_OFF|PRIVATE_DNS_AUTO|WIFI_CAPTIVE_FIX)
       case "$2" in 0|1) return 0 ;; *) return 1 ;; esac ;;
+    CLOUD_SOURCE)
+      case "$2" in auto) return 0 ;; ''|*[!A-Za-z0-9._-]*) return 1 ;; *) return 0 ;; esac ;;
+    NIGHT_START|NIGHT_END)
+      # 1.6.0-r14 夜间关 IP 层时段，HH:MM
+      case "$2" in [0-9][0-9]:[0-9][0-9]) ;; *) return 1 ;; esac
+      _nh=${2%%:*}; _nm=${2##*:}
+      _nh=${_nh#0}; _nm=${_nm#0}
+      [ "${_nh:-0}" -le 23 ] && [ "${_nm:-0}" -le 59 ] ;;
     IPBLK_MODE|QUIC_MODE)
       case "$2" in 0|1|2) return 0 ;; *) return 1 ;; esac ;;
+    NIGHT_SAVED_MODE)
+      # r16 夜间原档位记账（内部键）：空/1 基线/2 待恢复
+      case "$2" in ''|1|2) return 0 ;; *) return 1 ;; esac ;;
     THEME_MODE)
       case "$2" in auto|light|dark|oled|warm) return 0 ;; *) return 1 ;; esac ;;
     PANEL_BG)
@@ -900,17 +1484,19 @@ fi
 # §1：pid 文件有两种格式--旧 "123"、新 "123 987654"（pid +
 # /proc/<pid>/stat 的 starttime，1.3.0 起）。只取第一行、只去行尾
 # \r，绝不能 tr -d 空格：那会把 "123 987654" 并成 "123987654"。
+_PIDFILE_PID=""
 pidfile_pid() {
   # 1.4.2：原来是 sed + tr 两个子进程，每次状态轮询都要起。改用内建
   # read + 参数展开，0 fork；格式（旧 "123"、新 "123 987654 1.4.1"）
-  # 与 \r 容错都保持不变。
-  pid=""
+  # 与 \r 容错都保持不变。r69: 结果同时落 _PIDFILE_PID，直接调用
+  # （非 $( )）的热路径免子 shell。
+  _PIDFILE_PID=""
   [ -r "$PIDFILE" ] || return 0
-  IFS= read -r pid < "$PIDFILE" 2>/dev/null
-  pid=${pid%"$_CR"}
-  pid=${pid%% *}
-  case "$pid" in ''|*[!0-9]*) return 0 ;; esac
-  echo "$pid"
+  IFS= read -r _PIDFILE_PID < "$PIDFILE" 2>/dev/null
+  _PIDFILE_PID=${_PIDFILE_PID%"$_CR"}
+  _PIDFILE_PID=${_PIDFILE_PID%% *}
+  case "$_PIDFILE_PID" in ''|*[!0-9]*) _PIDFILE_PID=""; return 0 ;; esac
+  printf '%s\n' "$_PIDFILE_PID"
 }
 
 # 确认 pid 确实属于本模块守护进程：/proc/<pid>/exe 必须是本模块的
@@ -933,7 +1519,7 @@ daemon_pid_owned() {
   # modules_update/（反之亦然），只认 $BIN 会把旧守护看成不存在，
   # TERM/KILL 阶梯永远打不到它，它还在 slowTick 自愈重装 ip6 链。
   case "$_exe" in
-    */modules/nora_adblock/nora-adblockd|*/modules_update/nora_adblock/nora-adblockd) return 0 ;;
+    */modules/nora_adblock/nora-adblockd|*/modules_update/nora_adblock/nora-adblockd|*/nora_adblock_temproot/nora-adblockd) return 0 ;;
   esac
   return 1
 }
@@ -950,36 +1536,34 @@ daemon_pids() {
   # 现在：pidfile 路照旧（0 fork），pidof 路照旧，第三路改成一次
   # `ls -l /proc/[0-9]*/exe` 读完所有 exe 链接再由 awk 挑出本模块的
   # 那些 pid -- 同样覆盖全部 /proc，但只起 2 个进程，与进程数无关。
+  # r69: pidof 两路与 /proc 全扫完全重叠（全扫覆盖 pidof 能找到的
+  # 每一个 pid，且 pidof 结果还要过归属校验），删 pidof 两 fork；
+  # 去重并进同一个 awk，整函数只剩 ls+awk 两 exec。
   {
-    _pp=$(pidfile_pid)
-    if [ -n "$_pp" ] && daemon_pid_owned "$_pp"; then echo "$_pp"; fi
-    if command -v pidof >/dev/null 2>&1; then
-      for _n in nora-adblockd nora_adblockd; do
-        for _pf in $(pidof "$_n" 2>/dev/null); do
-          daemon_pid_owned "$_pf" && echo "$_pf"
-        done
-      done
-    fi
+    pidfile_pid >/dev/null
+    if [ -n "$_PIDFILE_PID" ] && daemon_pid_owned "$_PIDFILE_PID"; then echo "$_PIDFILE_PID"; fi
     ls -l /proc/[0-9]*/exe 2>/dev/null | awk -v want="$_BRP" -v want2="$BIN" '
       {
         p = index($0, " -> ")
         if (p == 0) next
         tgt = substr($0, p + 4)
         sub(/ \(deleted\)$/, "", tgt)
-        if (tgt != want && tgt != want2 && tgt !~ /\/modules(_update)?\/nora_adblock\/nora-adblockd$/) next
+        if (tgt != want && tgt != want2 && tgt !~ /\/(modules(_update)?\/nora_adblock|nora_adblock_temproot)\/nora-adblockd$/) next
         q = index($0, "/proc/")
         if (q == 0) next
         rest = substr($0, q + 6)
         sub(/\/exe.*$/, "", rest)
-        if (rest ~ /^[0-9]+$/) print rest
+        if (rest ~ /^[0-9]+$/ && !seen[rest]++) print rest
       }'
   } | awk 'NF && $1 ~ /^[0-9]+$/ && !seen[$1]++'
 }
 
+_CURRENT_PID=""
 current_pid() {
-  pid=$(pidfile_pid)
-  [ -n "$pid" ] || return 0
-  daemon_pid_owned "$pid" && echo "$pid"
+  _CURRENT_PID=""
+  pidfile_pid >/dev/null
+  [ -n "$_PIDFILE_PID" ] || return 0
+  if daemon_pid_owned "$_PIDFILE_PID"; then _CURRENT_PID=$_PIDFILE_PID; printf '%s\n' "$_CURRENT_PID"; fi
 }
 
 # 1.4.2：pidfile 不是唯一真相。并发 restart 时，后起的守护会先覆盖
@@ -1040,13 +1624,50 @@ port_listening() {
   fi
 }
 
+# r69: 判活节流。守护未运行时 pidfile 无效，旧版每轮 status 都付
+# daemon_pids 全扫（ls -l /proc/[0-9]*/exe，真机 1100+ 进程 + 两 awk）；
+# 面板 8 秒刷新、status_slow 后台、self-check 连调两次，全在重复全扫。
+# 进程内缓存 2 秒（同轮多调零成本）；跨进程负缓存落 .daemon_down.stamp
+# （uptime 秒），3 秒内直接判未运行不全扫——守护刚被拉起时 pidfile
+# 路径（current_pid）不受节流影响，立刻能发现；只有 pidfile 还没写
+# 的启动窗口最多迟 3 秒，面板下一轮刷新即见。显式 start/ensure 走
+# daemon_pids 直查，不受此节流。
+_ISRUN_VAL=""; _ISRUN_AT_MS=0; _RUNNING_PID=""
 is_running() {
-  [ -n "$(current_pid)" ] && return 0
+  _ir_now=$(nora_uptime_ms)
+  if [ -n "$_ISRUN_VAL" ] && [ $((_ir_now - _ISRUN_AT_MS)) -ge 0 ] && [ $((_ir_now - _ISRUN_AT_MS)) -lt 2000 ]; then
+    [ "$_ISRUN_VAL" = "1" ]
+    return $?
+  fi
+  current_pid >/dev/null
+  if [ -n "$_CURRENT_PID" ]; then
+    _ISRUN_VAL=1; _ISRUN_AT_MS=$_ir_now; _RUNNING_PID=$_CURRENT_PID
+    return 0
+  fi
+  _ir_stamp="$DATA/.daemon_down.stamp"
+  _ir_up=$((_ir_now / 1000))
+  if [ -f "$_ir_stamp" ]; then
+    _ir_at=0; read -r _ir_at _ir_d < "$_ir_stamp" 2>/dev/null
+    case "$_ir_at" in ''|*[!0-9]*) _ir_at=0 ;; esac
+    if [ "$_ir_at" -gt 0 ] && [ $((_ir_up - _ir_at)) -ge 0 ] && [ $((_ir_up - _ir_at)) -lt 3 ]; then
+      _ISRUN_VAL=0; _ISRUN_AT_MS=$_ir_now; _RUNNING_PID=""
+      return 1
+    fi
+  fi
   _live=$(daemon_pids)
-  [ -n "$_live" ] || return 1
-  pidfile_repair "$(printf '%s\n' "$_live" | head -n1)" >/dev/null 2>&1
+  if [ -z "$_live" ]; then
+    printf '%s\n' "$_ir_up" > "$_ir_stamp" 2>/dev/null
+    _ISRUN_VAL=0; _ISRUN_AT_MS=$_ir_now; _RUNNING_PID=""
+    return 1
+  fi
+  rm -f "$_ir_stamp" 2>/dev/null
+  _RUNNING_PID=${_live%%"
+"*}
+  pidfile_repair "$_RUNNING_PID" >/dev/null 2>&1
+  _ISRUN_VAL=1; _ISRUN_AT_MS=$_ir_now
   return 0
 }
+is_running_invalidate() { _ISRUN_VAL=""; _ISRUN_AT_MS=0; rm -f "$DATA/.daemon_down.stamp" 2>/dev/null; }
 
 # 最后一条 started 行才是“现在在跑什么”；旧版 grep -m1 取到最老一行，
 # 真机显示 1.0.6 就是这么来的。1.3.4 M1：daemon.log 轮转后回退读
@@ -1097,7 +1718,12 @@ binary_version() {
   if [ -n "${_BVC:-}" ]; then printf '%s\n' "$_BVC"; return 0; fi
   # 1.4.2-fix10：面板取数走缓存文件，没有缓存就直接空返回，不 spawn 二进制
   if [ -n "${NORA_NO_EXEC:-}" ]; then
-    [ -f "$_bvcf" ] && { _bvc=""; IFS= read -r _bvc < "$_bvcf" 2>/dev/null; printf '%s\n' "$_bvc"; }
+    # r62: 二进制比 .binver 新（刚刷包）时缓存是旧版号，宁可空
+    # 返回让调用方回退 module_version，也不报旧二进制版本。
+    if [ -f "$_bvcf" ] && { [ ! -f "$BIN" ] || [ ! "$BIN" -nt "$_bvcf" ]; }; then
+      _bvc=""; IFS= read -r _bvc < "$_bvcf" 2>/dev/null; _bvc=${_bvc%"$_CR"}
+      case "$_bvc" in [0-9]*.[0-9]*.[0-9]*) _BVC=$_bvc; printf '%s\n' "$_bvc" ;; esac
+    fi
     return 0
   fi
   if [ -f "$BIN" ] && [ -f "$_bvcf" ] && [ ! "$BIN" -nt "$_bvcf" ]; then
@@ -1120,47 +1746,85 @@ binary_version() {
   esac
 }
 
+_MODULE_VERSION=""
 module_version() {
   # fix54r10: 内建 read，零 fork（status 每轮调多次）。
-  _mv=""
+  # r69: 结果落 _MODULE_VERSION，热路径直接调用免子 shell。
+  _MODULE_VERSION=""; _MODULE_VERSION_CODE=""
   while IFS= read -r _mv_l || [ -n "$_mv_l" ]; do
-    case "$_mv_l" in version=*) _mv=${_mv_l#version=}; break ;; esac
+    case "$_mv_l" in
+      version=*) _MODULE_VERSION=${_mv_l#version=} ;;
+      versionCode=*) _MODULE_VERSION_CODE=${_mv_l#versionCode=} ;;
+    esac
   done < "$MODDIR/module.prop" 2>/dev/null
-  _mv=${_mv%"$_CR"}
-  printf '%s\n' "$_mv"
+  _MODULE_VERSION=${_MODULE_VERSION%"$_CR"}
+  _MODULE_VERSION_CODE=${_MODULE_VERSION_CODE%"$_CR"}
+  printf '%s\n' "$_MODULE_VERSION"
 }
 
 # daemon.pid 第三字段（pid starttime version）；旧 1.2.11 只有两字段。
+_PIDFILE_VERSION=""
 pidfile_version() {
   # 1.4.2：原实现 sed + awk 两个子进程，且在 start_daemon 的 0.2 秒
   # 轮询里每轮都跑。改成内建 read + 字段切分，0 fork。
+  _PIDFILE_VERSION=""
   _pvl=""
   [ -r "$PIDFILE" ] || return 0
   IFS= read -r _pvl < "$PIDFILE" 2>/dev/null
   set -- $_pvl
-  printf '%s\n' "${3:-}"
+  _PIDFILE_VERSION=${3:-}
+  printf '%s\n' "$_PIDFILE_VERSION"
 }
 
 # pid 是否仍映射“当前这份”二进制。覆盖安装后 /proc/<pid>/exe 会带
 # " (deleted)"；路径不同也判失效。这是旧 start_daemon 漏掉的关键。
+daemon_pid_age_s() { # $1=pid → 进程年龄秒（读不到输出空）
+  _pa_st=""
+  IFS= read -r _pa_st < "/proc/$1/stat" 2>/dev/null || return 0
+  _pa_rest=${_pa_st##*) }
+  set -- $_pa_rest
+  # rest 第 20 字段 = stat starttime（时钟滴答，CLK_TCK 按 100）
+  _pa_start=${20:-}
+  case "$_pa_start" in ''|*[!0-9]*) return 0 ;; esac
+  _pa_up=$(nora_uptime)
+  _pa_age=$((_pa_up - _pa_start / 100))
+  [ "$_pa_age" -lt 0 ] && _pa_age=0
+  printf '%s\n' "$_pa_age"
+}
 daemon_pid_is_current() {
   _p=$1
   [ -n "$_p" ] || return 1
-  _want=$(readlink -f "$BIN" 2>/dev/null); [ -n "$_want" ] || _want=$BIN
   _exe=$(readlink "/proc/$_p/exe" 2>/dev/null)
   case "$_exe" in
     *"(deleted)") return 1 ;;
-    "$_want"|"$BIN") : ;;
+    "$_BRP"|"$BIN") : ;;
     *) return 1 ;;
   esac
-  _pv=$(pidfile_version)
-  _bv=$(binary_version)
-  [ -n "$_pv" ] && [ -n "$_bv" ] && [ "$_pv" = "$_bv" ]
+  pidfile_version >/dev/null; _pv=$_PIDFILE_VERSION
+  binary_version >/dev/null; _bv=${_BVC:-}
+  if [ -n "$_pv" ] && [ -n "$_bv" ]; then
+    [ "$_pv" = "$_bv" ]
+    return $?
+  fi
+  # r69: pidfile 版本还没写（守护启动中：先装规则/等 xtables 锁，
+  # pidfile 迟到）而 exe 已是当前二进制——这是「正在起来」，不是
+  # stale。旧版此处判 stale，并发 ensure/service 看护随即 stop_daemon
+  # 把刚起的守护杀掉、清链，守护永远起不来（diag1734：两个 ensure
+  # 挂 3-4 分钟、daemon 两次 start 后无 pidfile 无退出行）。
+  # 年龄 <120 秒认 current；超过仍无 pidfile 版本才判 stale 重启。
+  if [ -z "$_pv" ]; then
+    _pa_age=$(daemon_pid_age_s "$_p")
+    case "$_pa_age" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$_pa_age" -lt 120 ]
+    return $?
+  fi
+  return 1
 }
 
 current_daemon_ok() {
-  _p=$(current_pid) || return 1
-  daemon_pid_is_current "$_p"
+  current_pid >/dev/null
+  [ -n "$_CURRENT_PID" ] || return 1
+  daemon_pid_is_current "$_CURRENT_PID"
 }
 
 # wait_stopped polls until NO self daemon is left (pidfile path AND
@@ -1176,10 +1840,15 @@ current_daemon_ok() {
 # 立刻返回“已停止”，旧进程却还在跑，stop_daemon 就谎报成功。
 # 现在以 daemon_pids()（三路枚举）为准。
 wait_stopped() {
+  # r69: 每 0.2 秒全扫 /proc 是 stop 路径的 CPU 大户且与并发 ensure
+  # 互相拖慢；pidfile 路径廉价先查，全扫降到约 1 秒一次，判定不变。
   n=${1:-25}
   i=0
   while [ "$i" -lt "$n" ]; do
-    [ -z "$(daemon_pids)" ] && return 0
+    current_pid >/dev/null
+    if [ -z "$_CURRENT_PID" ] && [ $((i % 5)) -eq 0 ]; then
+      [ -z "$(daemon_pids)" ] && return 0
+    fi
     sleep 0.2
     i=$((i + 1))
   done
@@ -1233,6 +1902,11 @@ nora_maintain_set() {
   mkdir -p "$DATA" 2>/dev/null
   printf '%s %s\n' "$(date '+%s' 2>/dev/null)" "$$" > "$DATA/.maintain-stop.tmp.$$" 2>/dev/null \
     && mv -f "$DATA/.maintain-stop.tmp.$$" "$DATA/.maintain-stop" 2>/dev/null
+  # r63: temproot 轨维护标志同写，防另一轨看护把守护拉回来
+  if [ -f /data/adb/nora_adblock_temproot/module.prop ] && [ "$DATA" != "/data/adb/nora_adblock_temproot/data" ]; then
+    mkdir -p /data/adb/nora_adblock_temproot/data 2>/dev/null
+    printf '%s %s\n' "$(date '+%s' 2>/dev/null)" "$$" > /data/adb/nora_adblock_temproot/data/.maintain-stop 2>/dev/null
+  fi
   _ms_alt=$(nora_alt_moddir)
   if [ "$_ms_alt" != "$MODDIR" ] && [ -f "$_ms_alt/module.prop" ]; then
     mkdir -p "$_ms_alt/data" 2>/dev/null
@@ -1242,7 +1916,7 @@ nora_maintain_set() {
   return 0
 }
 nora_maintain_clear() {
-  rm -f "$(nora_maintain_file)" "$(nora_alt_moddir)/data/.maintain-stop" 2>/dev/null
+  rm -f "$(nora_maintain_file)" "$(nora_alt_moddir)/data/.maintain-stop" /data/adb/nora_adblock_temproot/data/.maintain-stop 2>/dev/null
   # 1.5.1-r2: 清掉旧版双写留下的毒目录（modules_update 下无
   # module.prop 的残留），防下次开机被管理器换成空壳。
   _mc_alt=$(nora_alt_moddir)
@@ -1254,7 +1928,7 @@ nora_maintain_clear() {
   return 0
 }
 nora_maintain_active() {
-  _ma_at=$(awk 'NR==1{print $1}' "$(nora_maintain_file)" 2>/dev/null)
+  _ma_at=""; [ -f "$DATA/.maintain-stop" ] && read -r _ma_at _ma_d < "$DATA/.maintain-stop" 2>/dev/null
   case "$_ma_at" in ''|*[!0-9]*) return 1 ;; esac
   _ma_now=$(date '+%s' 2>/dev/null); case "$_ma_now" in ''|*[!0-9]*) return 1 ;; esac
   [ $((_ma_now - _ma_at)) -ge 0 ] && [ $((_ma_now - _ma_at)) -lt 180 ]
@@ -1265,9 +1939,10 @@ nora_maintain_active() {
 # NORA_[A-Z0-9_]+ 全收 + config 自定义链名。clear/chain_gone 共用。
 nora_own_chains() {
   {
-    printf '%s\n' NORA_ADBLOCK NORA_ADBLOCK_REJ NORA_AD_IP NORA_AD_IP_t NORA_AD_IP_n \
+    printf '%s\n' NORA_ADBLOCK NORA_ADBLOCK_IN NORA_ADBLOCK_REJ NORA_AD_IP NORA_AD_IP_t NORA_AD_IP_n \
       NORA_AD_IP6 NORA_AD_IP6_t NORA_AD_IP6_n NORA_AD_443 NORA_AD_443_6 \
-      NORA_AD_443_t NORA_AD_443_n NORA_AD_443_6_t NORA_AD_443_6_n NORA_QUIC_IP4 NORA_QUIC_IP6
+      NORA_AD_443_t NORA_AD_443_n NORA_AD_443_6_t NORA_AD_443_6_n NORA_AD_DOQ NORA_AD_DOQ6 NORA_QUIC_IP4 NORA_QUIC_IP6 \
+      NORA_APP_UID NORA_APP_UID6
     for _oc_k in IPBLK_CHAIN4 IPBLK_CHAIN6; do
       _oc_v=$(cfg_get "$_oc_k" 2>/dev/null)
       case "$_oc_v" in
@@ -1278,7 +1953,7 @@ nora_own_chains() {
     for _oc_b in iptables ip6tables; do
       command -v "$_oc_b" >/dev/null 2>&1 || continue
       for _oc_t in filter mangle nat; do
-        "$_oc_b" -w 5 -t "$_oc_t" -S 2>/dev/null | awk '$1=="-N" && $2 ~ /^NORA_[A-Za-z0-9_]+$/ {print $2}'
+        "$_oc_b" -w 2 -t "$_oc_t" -S 2>/dev/null | awk '$1=="-N" && $2 ~ /^NORA_[A-Za-z0-9_]+$/ {print $2}'
       done
     done
   } | awk '!seen[$0]++'
@@ -1292,20 +1967,29 @@ nora_is_own_chain() { # $1=链名
   done
   return 1
 }
-# shell 侧清链: 删 OUTPUT 跳转、flush 全部自家链（含分桶子链）、
+# shell 侧清链: 删 OUTPUT/INPUT(r44 入站链) 跳转、flush 全部自家链（含分桶子链）、
 # 按链名长度降序删链（子链先于入口），多轮到清不动为止。
 clear_chain_shell() {
+  # r69: 总时限 25 秒。xtables 锁被挂死的 netd iptables-restore 占住时
+  # 每条 iptables -w 2 都等满 5 秒，旧版清链一轮几十条=ensure 挂
+  # 3-4 分钟（diag1734 进程树），service 看护单线程跟着堵死、守护
+  # 没人拉。等锁降到 2 秒 + 总时限封顶，超时如实报 chain still
+  # hooked，下轮 ensure/tick 再清，不无限挂。
+  _cc_deadline=$(( $(nora_uptime) + 25 ))
   _cc_pass=0
   while [ "$_cc_pass" -lt 3 ]; do
+    [ "$(nora_uptime)" -ge "$_cc_deadline" ] && break
     _cc_pass=$((_cc_pass + 1))
     for b in iptables ip6tables; do
       command -v "$b" >/dev/null 2>&1 || continue
       for t in mangle filter nat; do
+       for _cc_hook in OUTPUT INPUT; do
         _cc_i=0
         while [ "$_cc_i" -lt 64 ]; do
-          _cc_line=$("$b" -w 5 -t "$t" -S OUTPUT 2>/dev/null | while IFS= read -r _cc_l; do
+          [ "$(nora_uptime)" -ge "$_cc_deadline" ] && break 3
+          _cc_line=$("$b" -w 2 -t "$t" -S "$_cc_hook" 2>/dev/null | while IFS= read -r _cc_l; do
             case "$_cc_l" in
-              "-A OUTPUT -j "*|"-A OUTPUT "*" -j "*)
+              "-A $_cc_hook -j "*|"-A $_cc_hook "*" -j "*)
                 _cc_tg=${_cc_l##* -j }; _cc_tg=${_cc_tg%% *}
                 if nora_is_own_chain "$_cc_tg"; then printf '%s\n' "$_cc_l"; break; fi
                 ;;
@@ -1319,20 +2003,21 @@ clear_chain_shell() {
               set -f
               set -- $_cc_line
               shift
-              "$b" -w 5 -t "$t" -D "$@" 2>/dev/null && _cc_ok=1
+              "$b" -w 2 -t "$t" -D "$@" 2>/dev/null && _cc_ok=1
               set +f
               ;;
           esac
           if [ "$_cc_ok" != "1" ]; then
-            _cc_num=$("$b" -w 5 -t "$t" -L OUTPUT --line-numbers -n 2>/dev/null \
+            _cc_num=$("$b" -w 2 -t "$t" -L "$_cc_hook" --line-numbers -n 2>/dev/null \
               | awk '$1 ~ /^[0-9]+$/ { for (i = 2; i <= NF; i++) if ($i ~ /^NORA_[A-Za-z0-9_]+$/) { print $1; exit } }')
             case "$_cc_num" in
               ''|*[!0-9]*) break ;;
-              *) "$b" -w 5 -t "$t" -D OUTPUT "$_cc_num" 2>/dev/null || break ;;
+              *) "$b" -w 2 -t "$t" -D "$_cc_hook" "$_cc_num" 2>/dev/null || break ;;
             esac
           fi
           _cc_i=$((_cc_i + 1))
         done
+       done
       done
     done
     # fix54r53: 只 flush/删内核里实际存在的自家链（按残留清单逐
@@ -1344,14 +2029,14 @@ clear_chain_shell() {
       _cc_t=${_cc_rest%%:*}; _cc_ch=${_cc_rest#*:}
       case "$_cc_b" in iptables|ip6tables) ;; *) continue ;; esac
       case "$_cc_ch" in NORA_*) ;; *) continue ;; esac
-      "$_cc_b" -w 5 -t "$_cc_t" -F "$_cc_ch" 2>/dev/null
+      "$_cc_b" -w 2 -t "$_cc_t" -F "$_cc_ch" 2>/dev/null
     done
     printf '%s\n' "$_cc_res" | awk -F: '{print length($2), $0}' | sort -rn | cut -d' ' -f2- \
     | while IFS=/ read -r _cc_b _cc_rest; do
       _cc_t=${_cc_rest%%:*}; _cc_ch=${_cc_rest#*:}
       case "$_cc_b" in iptables|ip6tables) ;; *) continue ;; esac
       case "$_cc_ch" in NORA_*) ;; *) continue ;; esac
-      "$_cc_b" -w 5 -t "$_cc_t" -X "$_cc_ch" 2>/dev/null
+      "$_cc_b" -w 2 -t "$_cc_t" -X "$_cc_ch" 2>/dev/null
     done
     chain_gone && break
   done
@@ -1362,9 +2047,9 @@ chain_residual() {
   for b in iptables ip6tables; do
     command -v "$b" >/dev/null 2>&1 || continue
     for t in mangle filter nat; do
-      "$b" -w 5 -t "$t" -S 2>/dev/null | awk -v b="$b" -v t="$t" '
+      "$b" -w 2 -t "$t" -S 2>/dev/null | awk -v b="$b" -v t="$t" '
         $1 == "-N" && $2 ~ /^NORA_[A-Za-z0-9_]+$/ { print b "/" t ":" $2 }
-        $1 == "-A" && $2 == "OUTPUT" {
+        $1 == "-A" && ($2 == "OUTPUT" || $2 == "INPUT") {
           for (i = 3; i < NF; i++) if ($i == "-j" && $(i+1) ~ /^NORA_[A-Za-z0-9_]+$/) print b "/" t ":jump->" $(i+1)
         }'
     done
@@ -1469,7 +2154,82 @@ nora_shield_daemon_later() {
   sleep 2
   nora_shield_daemon
 }
+# r69: 启动单飞锁。开机 post-fs-data ensure、service 看护 ensure、
+# 面板 ensure_all、watchdog ensure 可同时进来，旧版无锁并发 start：
+# 两边都判未运行→双起守护抢 NFQUEUE/pidfile，或一边刚起、另一边
+# 判 stale 调 stop_daemon 杀掉清链，守护永远起不来（diag1734 两条
+# ensure 进程树并存 3-4 分钟）。锁 owner=pid+uptime，owner 已死或
+# 龄>90 秒回收；抢不到锁者等守护起来（最多约 20 秒）后按结果返回，
+# 不再自己再起一份。重入（同进程）计数放行。
+_START_LOCK_DEPTH=0
+nora_start_lock_acquire() {
+  if [ "${_START_LOCK_DEPTH:-0}" -gt 0 ]; then _START_LOCK_DEPTH=$((_START_LOCK_DEPTH + 1)); return 0; fi
+  _sl_dir="$DATA/.daemon_start.lock"
+  _sl_wait=0; _sl_noowner=0; _sl_iter=0
+  while ! mkdir "$_sl_dir" 2>/dev/null; do
+    # r73: 总迭代有界。旧版回收分支 continue 不睡，mv 失败/owner
+    # 反复非法时紧循环吃满 CPU（vivo 越狱 8 个 ensure 41-93%）。
+    _sl_iter=$((_sl_iter + 1))
+    [ "$_sl_iter" -gt 120 ] && return 2
+    _sl_pid=0; _sl_at=0
+    [ -f "$_sl_dir/owner" ] && read -r _sl_pid _sl_at _sl_d < "$_sl_dir/owner" 2>/dev/null
+    case "$_sl_pid" in ''|*[!0-9]*) _sl_pid=0 ;; esac
+    case "$_sl_at" in ''|*[!0-9]*) _sl_at=0 ;; esac
+    _sl_now=$(nora_uptime)
+    # r69: 持锁者 mkdir 后写 owner 有毫秒级窗口，owner 缺失先等
+    # 约 5 秒再回收——沙箱三路并发 ensure 实测旧写法立刻回收新锁，
+    # 两份 start 并发互杀守护，正是 diag1734 的竞态。
+    if [ "$_sl_pid" -le 0 ] || [ "$_sl_at" -le 0 ]; then
+      _sl_noowner=$((_sl_noowner + 1))
+      if [ "$_sl_noowner" -lt 10 ]; then sleep 0.5; continue; fi
+    else
+      _sl_noowner=0
+    fi
+    if [ "$_sl_pid" -le 0 ] || ! kill -0 "$_sl_pid" 2>/dev/null || [ "$_sl_at" -le 0 ] || [ $((_sl_now - _sl_at)) -gt 90 ] || [ $((_sl_now - _sl_at)) -lt 0 ]; then
+      # owner 异常/已死/超龄：复读比对后回收，防删刚被别人接管的锁
+      _sl_pid2=0; _sl_at2=0
+      [ -f "$_sl_dir/owner" ] && read -r _sl_pid2 _sl_at2 _sl_d < "$_sl_dir/owner" 2>/dev/null
+      if [ "$_sl_pid2" = "$_sl_pid" ] && [ "$_sl_at2" = "$_sl_at" ]; then
+        mv "$_sl_dir" "$_sl_dir.stale.$$" 2>/dev/null && rm -rf "$_sl_dir.stale.$$" 2>/dev/null
+      fi
+      sleep 0.5
+      continue
+    fi
+    # 有人在启动：等它把守护拉起来，不并发第二份
+    if current_daemon_ok; then return 2; fi
+    _sl_wait=$((_sl_wait + 1))
+    [ "$_sl_wait" -ge 40 ] && return 2
+    sleep 0.5
+  done
+  printf '%s %s\n' "$$" "$(nora_uptime)" > "$_sl_dir/owner" 2>/dev/null
+  _START_LOCK_DEPTH=1
+  return 0
+}
+nora_start_lock_release() {
+  if [ "${_START_LOCK_DEPTH:-0}" -gt 1 ]; then _START_LOCK_DEPTH=$((_START_LOCK_DEPTH - 1)); return 0; fi
+  _START_LOCK_DEPTH=0
+  _sl_dir="$DATA/.daemon_start.lock"
+  _sl_pid=0; [ -f "$_sl_dir/owner" ] && read -r _sl_pid _sl_d < "$_sl_dir/owner" 2>/dev/null
+  [ "$_sl_pid" = "$$" ] && rm -rf "$_sl_dir" 2>/dev/null
+  return 0
+}
 start_daemon() {
+  nora_start_lock_acquire
+  _sd_lock_rc=$?
+  if [ "$_sd_lock_rc" = "2" ]; then
+    # 别人正在启动：守护已起来算成功；等满仍没起来也算 busy 成功，
+    # 由持锁者/下轮 ensure 收尾，不在这里再起一份打架。
+    if current_daemon_ok; then is_running_invalidate; return 0; fi
+    echo "busy: another ensure is starting the daemon" >&2
+    return 0
+  fi
+  start_daemon_inner
+  _sd_rc=$?
+  nora_start_lock_release
+  is_running_invalidate
+  return $_sd_rc
+}
+start_daemon_inner() {
   # fix54r2: ENABLED=0 直接返回、不拉起不改配置（审查 P0-1）。显式
   # start/set ENABLED 1 先写 config=1 再进来，不受此门影响；
   # force-restart 是显式动作、不走这里（见其分支注释）。
@@ -1496,8 +2256,17 @@ start_daemon() {
   # 1.4.2-fix54：名单没就绪就先等/自愈，不再用 rules=0 空跑一段全放行
   _sd_w=0
   while [ "$_sd_w" -lt 20 ]; do
-    _sd_n=$(wc -l < "$LISTDIR/blocklist.txt" 2>/dev/null | tr -d ' ')
+    # r69: 条数先读 counts.env、再用大小门，不再 wc -l 扫 15 万行
+    _sd_n=0
+    if [ -f "$DATA/counts.env" ]; then
+      while IFS='=' read -r _sd_k _sd_v; do [ "$_sd_k" = "block" ] && _sd_n=${_sd_v%"$_CR"}; done < "$DATA/counts.env" 2>/dev/null
+    fi
     case "$_sd_n" in ''|*[!0-9]*) _sd_n=0 ;; esac
+    if [ "$_sd_n" -lt 1000 ]; then
+      _sd_sz=$(stat -c %s "$LISTDIR/blocklist.txt" 2>/dev/null)
+      case "$_sd_sz" in ''|*[!0-9]*) _sd_sz=0 ;; esac
+      [ "$_sd_sz" -ge 20000 ] && _sd_n=1000
+    fi
     [ "$_sd_n" -ge 1000 ] && break
     [ "$_sd_w" -eq 0 ] && nora_lists_ensure >/dev/null 2>&1
     sleep 1
@@ -1505,8 +2274,8 @@ start_daemon() {
   done
   echo "$(nora_now) start: lists ready lines=$_sd_n waited=${_sd_w}s" >> "$DATA/daemon.log" 2>/dev/null
   # 1.4.2-fix54：每次启动都补一次 cgroup 迁移（面板拉起与开机拉起两条路径都覆盖）
-  nora_shield_daemon_later </dev/null >/dev/null 2>&1 &
-  nora_lists_ensure </dev/null >/dev/null 2>&1 &
+  ( exec </dev/null >/dev/null 2>&1 9<&-; nora_close_fds; trap '' HUP; nora_shield_daemon_later & )
+  ( exec </dev/null >/dev/null 2>&1 9<&-; nora_close_fds; trap '' HUP; nora_lists_ensure & )
   ensure_bin_exec || { echo "error: binary missing or not executable: $BIN" >&2; return 1; }
   # 1.4.2-fix24：起守护前把 $DATA/config 与包内默认表合并，
   # 否则面板存过的几键会盖掉其余默认值（cfg_keys 只有 4–5）。
@@ -1541,29 +2310,40 @@ start_daemon() {
   fi
   : > "$DATA/daemon.stderr" 2>/dev/null
   # 1.4.2-fix12：走 daemon-run.sh 启动，退出码/信号写进 daemon.log
-  if command -v setsid >/dev/null 2>&1; then
-    setsid sh "$MODDIR/daemon-run.sh" "$BIN" "$DATA/daemon.log" "$DATA/daemon.stderr" >/dev/null 2>&1 &
-  else
-    nohup sh "$MODDIR/daemon-run.sh" "$BIN" "$DATA/daemon.log" "$DATA/daemon.stderr" >/dev/null 2>&1 &
-  fi
+  nora_detach sh "$MODDIR/daemon-run.sh" "$BIN" "$DATA/daemon.log" "$DATA/daemon.stderr"
   # fix54r2: 启动成功只认 daemon_pids 归属校验（审查 P1-17）。旧版
   # 「日志旧 pid 活着」或「端口被占」也算 ok，可假报成功；日志 pid
   # 不验归属、端口可能是别的进程在听，都不再作证据。
+  # r69: 等待 6.25 秒→20 秒，pidfile 廉价轮询 + 约 2 秒一次全扫。
+  # 守护启动要装 15 万条规则并下 iptables，xtables 锁被占时 pidfile
+  # 迟到远超 6 秒，旧版判失败后 service 立刻重试 ensure 并把正在
+  # 起来的守护判 stale 杀掉（diag1734 restart verify no pidfile）。
   i=0
-  while [ "$i" -lt 25 ]; do
-    _live=$(daemon_pids)
+  while [ "$i" -lt 80 ]; do
+    current_pid >/dev/null
+    _live=$_CURRENT_PID
+    if [ -z "$_live" ] && [ $((i % 8)) -eq 7 ]; then
+      _live_all=$(daemon_pids)
+      _live=${_live_all%%"
+"*}
+    fi
     if [ -n "$_live" ]; then
-      _cp=$(printf '%s\n' "$_live" | head -n 1)
-      [ -n "$(pidfile_pid)" ] || pidfile_repair "$_cp" >/dev/null 2>&1
+      _RUNNING_PID=$_live
+      pidfile_pid >/dev/null
+      [ -n "$_PIDFILE_PID" ] || pidfile_repair "$_live" >/dev/null 2>&1
+      rm -f "$DATA/.daemon_down" 2>/dev/null
       # fix54r2: 守护起来后按档位收敛 443（mode1 撤掉 stop 间隙的
       # guard 兜底链、mode2 保持 IP 层守卫），函数缺失守卫。
-      nora_ipblk_call ipblk_quic_guard >/dev/null 2>&1
+      # r69: fast 路径（want 翻转照样真拆装），不再每启全拆重建。
+      nora_ipblk_call ipblk_quic_guard fast >/dev/null 2>&1
       return 0
     fi
     sleep 0.25
     i=$((i + 1))
   done
-  _err1=$(head -n 1 "$DATA/daemon.stderr" 2>/dev/null | tr -d '\r')
+  _err1=""; [ -f "$DATA/daemon.stderr" ] && IFS= read -r _err1 < "$DATA/daemon.stderr" 2>/dev/null
+  _err1=${_err1%"$_CR"}
+  printf 'at=%s\nreason=daemon did not start in 20s %s\n' "$(nora_now)" "$_err1" > "$DATA/.daemon_down" 2>/dev/null
   case "$_err1" in
     *"address already in use"*|*EADDRINUSE*)
       echo "error: 面板端口被占用（bind 失败）: $_err1" >&2
@@ -1581,11 +2361,38 @@ start_daemon() {
 # module.prop / 运行日志全部一致；任一不一致都算失败。失败原因写
 # 到 stdout（调用方写进 restart.result 的 error 行）。
 restart_verify() {
-  _p=$(pidfile_pid)
-  [ -n "$_p" ] || { echo "no pidfile after start"; return 1; }
-  _want=$(readlink -f "$BIN" 2>/dev/null); [ -n "$_want" ] || _want=$BIN
+  # r69: pidfile 迟到不再立刻判死。守护装规则/等 xtables 锁时 pidfile
+  # 可迟到十余秒，旧版 force-restart 等 5 秒就 verify failed:
+  # no pidfile after start（diag1734），面板报失败、守护其实在起来
+  # 的路上随后又被 ensure 判 stale 杀掉。这里等最多 20 秒：pidfile
+  # 出现即验；进程活着但 pidfile 丢了就 daemon_pids 枚举修复。
+  _rv_i=0
+  while [ "$_rv_i" -lt 80 ]; do
+    pidfile_pid >/dev/null; _p=$_PIDFILE_PID
+    if [ -n "$_p" ] && daemon_pid_owned "$_p"; then break; fi
+    if [ $((_rv_i % 8)) -eq 7 ]; then
+      _rv_live=$(daemon_pids)
+      _rv_first=${_rv_live%%"
+"*}
+      if [ -n "$_rv_first" ]; then
+        pidfile_repair "$_rv_first" >/dev/null 2>&1
+        pidfile_pid >/dev/null; _p=$_PIDFILE_PID
+        [ -n "$_p" ] && break
+      fi
+    fi
+    sleep 0.25
+    _rv_i=$((_rv_i + 1))
+  done
+  pidfile_pid >/dev/null; _p=$_PIDFILE_PID
+  [ -n "$_p" ] || { echo "no pidfile after start (waited 20s)"; return 1; }
+  _want=$_BRP
   _exe=$(readlink "/proc/$_p/exe" 2>/dev/null)
-  [ "$_exe" = "$_want" ] || { echo "exe mismatch: $_exe != $_want"; return 1; }
+  _exe_clean=${_exe% (deleted)}
+  case "$_exe_clean" in
+    "$_want"|"$BIN"|*/modules/nora_adblock/nora-adblockd|*/modules_update/nora_adblock/nora-adblockd|*/nora_adblock_temproot/nora-adblockd) : ;;
+    *) echo "exe mismatch: $_exe != $_want"; return 1 ;;
+  esac
+  _exe=$_exe_clean
   _alive=0; kill -0 "$_p" 2>/dev/null && _alive=1
   [ "$_alive" = "1" ] || { echo "daemon not alive: pid=$_p exe=$_exe"; return 1; }
   _bv=$(binary_version)
@@ -1678,7 +2485,7 @@ connmark_hits() {
   _sum=0
   for _b in iptables ip6tables; do
     command -v "$_b" >/dev/null 2>&1 || continue
-    _n=$("$_b" -w 5 -t "$_table" -L "$_chain" -v -n 2>/dev/null | awk -v m="$_mark" '
+    _n=$("$_b" -w 1 -t "$_table" -L "$_chain" -v -n 2>/dev/null | awk -v m="$_mark" '
       $3 == "RETURN" || $3 == "DROP" {
         if (index($0, "connmark match") && index($0, m)) { print $1; exit }
       }')
@@ -1709,7 +2516,7 @@ queue_drops() {
 dot_rule_present() {
   for _b in iptables ip6tables; do
     command -v "$_b" >/dev/null 2>&1 || continue
-    if "$_b" -w 5 -t mangle -S NORA_ADBLOCK 2>/dev/null | grep -q -- '--dport 853'; then
+    if "$_b" -w 1 -t mangle -S NORA_ADBLOCK 2>/dev/null | grep -q -- '--dport 853'; then
       echo 1; return 0
     fi
   done
@@ -1919,7 +2726,9 @@ nora_status_slow_load() {
     done < "$_ssf" 2>/dev/null
   fi
   case "$_SS_at" in ''|*[!0-9]*) _SS_at=0 ;; esac
-  _ss_now=$(date '+%s' 2>/dev/null); case "$_ss_now" in ''|*[!0-9]*) _ss_now=0 ;; esac
+  _ss_now=${_NORA_NOW_EPOCH:-}
+  case "$_ss_now" in ''|*[!0-9]*) _ss_now=$(date '+%s' 2>/dev/null) ;; esac
+  case "$_ss_now" in ''|*[!0-9]*) _ss_now=0 ;; esac
   _SS_age=$((_ss_now - _SS_at))
   [ "$_SS_age" -lt 0 ] && _SS_age=9999
   [ "$_SS_at" = "0" ] && _SS_age=9999
@@ -1931,12 +2740,11 @@ nora_status_slow_maybe_refresh() {
   [ "${_SS_age:-9999}" -lt 30 ] && return 0
   _ssl="$DATA/.status_slow.lock"
   if [ -d "$_ssl" ]; then
-    _ssla=$(( $(date '+%s' 2>/dev/null || echo 0) - $(stat -c %Y "$_ssl" 2>/dev/null || echo 0) ))
+    _ssla=$(( ${_NORA_NOW_EPOCH:-$(date '+%s' 2>/dev/null || echo 0)} - $(stat -c %Y "$_ssl" 2>/dev/null || echo 0) ))
     [ "$_ssla" -lt 60 ] && return 0
     rm -rf "$_ssl" 2>/dev/null
   fi
-  ( setsid sh "$MODDIR/adblock.sh" status-slow-refresh </dev/null >/dev/null 2>&1 & ) 2>/dev/null \
-    || ( sh "$MODDIR/adblock.sh" status-slow-refresh </dev/null >/dev/null 2>&1 & )
+  nora_detach sh "$MODDIR/adblock.sh" status-slow-refresh
   return 0
 }
 nora_status_slow_refresh() {
@@ -2013,12 +2821,37 @@ sec_status() {
   # 改成一次 awk 读完 config/counts.env/rules.env/restart.result/
   # cloud_status/blocked_stats/八份名单后统一打印；shell 只留两次 wc。
   if is_running; then _run=1; else _run=0; fi
+  # r69: 版本/pid 一次算齐复用（旧版 awk 参数里 module_version/
+  # running_version/cfg_get x3/pidfile_pid/date 六个子 shell，尾部
+  # binary_version/running_version/module_version/current_pid/
+  # pidfile_pid 再算一遍）。cfg 三键 awk 自己读 config 已够
+  # （config 缺失时喂默认表，见下），shell 不再重复扫。
+  module_version >/dev/null; _mv=$_MODULE_VERSION
+  binary_version >/dev/null; _stb=${_BVC:-}; [ -n "$_stb" ] || _stb=$_mv
+  pidfile_pid >/dev/null; _curpid=$_PIDFILE_PID
+  _stv=""
+  if [ "$_run" = "1" ]; then
+    pidfile_version >/dev/null
+    if [ -n "$_PIDFILE_VERSION" ] && { [ -z "${_BVC:-}" ] || [ "$_PIDFILE_VERSION" = "${_BVC:-}" ]; }; then
+      _stv=$_PIDFILE_VERSION
+    fi
+  fi
+  _down_reason=""
+  if [ "$_run" = "0" ] && [ -f "$DATA/.daemon_down" ]; then
+    while IFS='=' read -r _dk _dv; do [ "$_dk" = "reason" ] && _down_reason=$_dv; done < "$DATA/.daemon_down" 2>/dev/null
+  fi
+  _night_state=0; [ -f "$DATA/.night_ip.state" ] && _night_state=1
   # 1.4.2-beta：run.state 的 at_h 由守护进程写，它启动时环境里没有 TZ，
   # 落的是 UTC；restart.result 的 at 是 shell 的本地时间。两者直接比字符串
   # 会恒定差一个时区（真机：run_at 15:11:30 / restart at 23:11:30），面板
   # 显示的「运行时间」早 8 小时，且 superseded 的比较永远不成立。
   # 这里取一次本地 UTC 偏移（秒），统一放到 awk 里换算。
-  _tzraw=$(date '+%z' 2>/dev/null)
+  # r69: 一次 date 同时拿 epoch+时区偏移，epoch 全段共享
+  # （awk nowts / status_slow 年龄 / ipblk_status 缓存年龄）
+  _now_pair=$(date '+%s %z' 2>/dev/null)
+  _NORA_NOW_EPOCH=${_now_pair%% *}
+  case "$_NORA_NOW_EPOCH" in ''|*[!0-9]*) _NORA_NOW_EPOCH=0 ;; esac
+  _tzraw=${_now_pair##* }
   _tzoff=0
   case "$_tzraw" in
     [+-][0-9][0-9][0-9][0-9])
@@ -2031,32 +2864,65 @@ sec_status() {
       _tzoff=$(( _tzsg * ( ${_tzh:-0} * 3600 + ${_tzm:-0} * 60 ) ))
       ;;
   esac
-  _dlb=$(file_bytes "$DATA/daemon.log")
-  _blb=$(file_bytes "$DATA/blocked.log")
+  # r69: 两份日志一次 stat（旧版 file_bytes 两 fork）
+  _dlb=0; _blb=0
+  _log_stat=$(stat -c '%n %s' "$DATA/daemon.log" "$DATA/blocked.log" 2>/dev/null)
+  _old_ifs=$IFS; IFS='
+'
+  for _ls_l in $_log_stat; do
+    case "$_ls_l" in
+      "$DATA/daemon.log "*) _dlb=${_ls_l##* } ;;
+      "$DATA/blocked.log "*) _blb=${_ls_l##* } ;;
+    esac
+  done
+  IFS=$_old_ifs
+  case "$_dlb" in ''|*[!0-9]*) _dlb=0 ;; esac
+  case "$_blb" in ''|*[!0-9]*) _blb=0 ;; esac
   _recalc=0
   for _lf in "$LISTDIR/blocklist.txt" "$LISTDIR/whitelist.txt" "$LISTDIR/block_wildcard.txt" "$LISTDIR/allow_wildcard.txt" \
              "$DATA/user_blocklist.txt" "$DATA/user_whitelist.txt" "$DATA/safety_whitelist.txt" "$DATA/doh_hosts.txt"; do
     [ -f "$DATA/counts.env" ] && [ -f "$_lf" ] && [ "$_lf" -nt "$DATA/counts.env" ] && _recalc=1
   done
-  # 面板取数走缓存（避免每次 status 都重算 12 万行）；counts.env 缺失时仍现算
-  if [ -n "${NORA_COUNTS_FAST:-}" ] && [ -f "$DATA/counts.env" ]; then
-    _recalc=0
+  # r69: 名单扫描只在 counts.env 缺失或名单比 counts 新时发生，
+  # 且扫描结果由 awk 顺手落盘 counts.env——旧版 counts.env 缺失
+  # （守护没起来就没人写它）时每轮 status 都把 15 万行名单喂 awk
+  # 重扫且不落盘，diag1734 status 段 2.0-2.3 秒的大头就在这里；
+  # 非快取模式 counts 在也照扫。快取模式 counts 过期时本轮用旧值、
+  # 后台 counts-rebuild 更新，不同步等。
+  _scan_lists=0; _counts_write=""
+  if [ ! -f "$DATA/counts.env" ]; then
+    _scan_lists=1; _recalc=1
+  elif [ "$_recalc" = "1" ]; then
+    if [ -n "${NORA_COUNTS_FAST:-}" ]; then
+      _recalc=0
+      _cr_stamp="$DATA/.counts_rebuild.stamp"
+      _cr_at=0; [ -f "$_cr_stamp" ] && read -r _cr_at _cr_d < "$_cr_stamp" 2>/dev/null
+      case "$_cr_at" in ''|*[!0-9]*) _cr_at=0 ;; esac
+      _cr_up=$(nora_uptime)
+      if [ $((_cr_up - _cr_at)) -ge 60 ] || [ $((_cr_up - _cr_at)) -lt 0 ]; then
+        printf '%s\n' "$_cr_up" > "$_cr_stamp" 2>/dev/null
+        nora_detach sh "$MODDIR/adblock.sh" counts-rebuild
+      fi
+    else
+      _scan_lists=1
+    fi
   fi
+  [ "$_scan_lists" = "1" ] && _counts_write="$DATA/counts.env.tmp.$$"
   _files=""
-  for _lf in config counts.env rules.env restart.result run.state; do [ -f "$DATA/$_lf" ] && _files="$_files $DATA/$_lf"; done
+  if [ -f "$CFG" ]; then _files="$_files $CFG"; elif [ -f "$CFG_DEFAULT" ]; then _files="$_files $CFG_DEFAULT"; fi
+  for _lf in counts.env rules.env restart.result run.state; do [ -f "$DATA/$_lf" ] && _files="$_files $DATA/$_lf"; done
   [ -f "$CLOUD_STATUS" ] && _files="$_files $CLOUD_STATUS"
   [ -f "$DATA/blocked_stats" ] && _files="$_files $DATA/blocked_stats"
-  # 1.4.2-fix6：面板快取（NORA_COUNTS_FAST=1）时不再把 2.2MB 名单喂给 awk，
-  # 只用 counts.env 里的缓存条数--status-fast 因此从 400ms+ 掉到几十毫秒。
-  # 1.4.2-fix25：update-rules 结尾会 rm -f $DATA/counts.env，快取模式下就再没有
-  # 任何条数可读，首页计数回到 0。这里只要 counts.env 不存在，即便是快取模式
-  # 也把名单文件喂给 awk 现算，保证首页数字不会因为一次更新变成 0。
-  if [ -z "${NORA_COUNTS_FAST:-}" ] || [ ! -f "$DATA/counts.env" ]; then
+  if [ "$_scan_lists" = "1" ]; then
     for _lf in "$LISTDIR/blocklist.txt" "$LISTDIR/whitelist.txt" "$LISTDIR/block_wildcard.txt" "$LISTDIR/allow_wildcard.txt" \
                "$DATA/user_blocklist.txt" "$DATA/user_whitelist.txt" "$DATA/safety_whitelist.txt" "$DATA/doh_hosts.txt"; do
       [ -f "$_lf" ] && _files="$_files $_lf"
     done
   fi
+  # r62: 无任何输入文件时 awk 会读 stdin 挂住（面板取数 stdin
+  # 是桥管道，整段超时、运行状态空白）。空清单喂 /dev/null，
+  # END 照常输出 running/enabled 等默认键。
+  [ -n "$_files" ] || _files=/dev/null
   # shellcheck disable=SC2086
   # 1.4.2：原来 -v mver="$(module_version)" 写了两遍（多起 2 个子进程），
   # -v runv="$(running_version ...)" 里的 binary_version 现在也有缓存。
@@ -2065,7 +2931,7 @@ sec_status() {
   # enabled=/dns_filter=/sni_filter= 全是空串。这里用 shell 再取一份真值，
   # awk 里 cfgv 拿不到就退回这份，绝不再输出空串。
   # fix54r10: _cv 改 cfg_get（内建 read 零 fork，旧版每键 sed|tail|tr）。
-  awk -v run="$_run" -v dlb="$_dlb" -v blb="$_blb" -v recalc="$_recalc" -v data="$DATA" -v listdir="$LISTDIR" -v mver="$(module_version)" -v runv="$(running_version 2>/dev/null)" -v envE="$(cfg_get ENABLED)" -v envD="$(cfg_get DNS_FILTER)" -v envS="$(cfg_get SNI_FILTER)" -v curpid="$(pidfile_pid)" -v nowts="$(date '+%s' 2>/dev/null)" -v tzoff="$_tzoff" '
+  awk -v run="$_run" -v dlb="$_dlb" -v blb="$_blb" -v recalc="$_recalc" -v data="$DATA" -v listdir="$LISTDIR" -v mver="$_mv" -v runv="$_stv" -v envE="" -v envD="" -v envS="" -v curpid="$_curpid" -v nowts="$_NORA_NOW_EPOCH" -v tzoff="$_tzoff" -v countswrite="$_counts_write" -v nightstate="$_night_state" -v downreason="$_down_reason" '
     function cfgv(k, d) { return (k in cfg && cfg[k] != "") ? cfg[k] : d }
     function cntv(k, f) {
       if (recalc == "0" && (k in cnt) && cnt[k] ~ /^[0-9]+$/) return cnt[k]
@@ -2151,9 +3017,20 @@ sec_status() {
       if (qm == "2" && runv != mver) eff = "1"
       print "quic_mode_effective=" eff
       _qmn = (qm == "2" && eff == "1") ? "stale_daemon" : "-"; print "quic_mode_note=" _qmn
-      print "rules_ok=" rl["ok"]
+      # r69: rules.env 缺失不再输出空（诊断「规则状态缺失」、面板
+      # 不知道是没装还是未知）。守护未运行=规则没装上，如实 0。
+      if (rl["ok"] != "") {
+        print "rules_ok=" rl["ok"]
+        print "rules_reason=" ((rl["reason"] == "") ? "-" : rl["reason"])
+      } else {
+        print "rules_ok=0"
+        print "rules_reason=" ((run == "1") ? "rules_env_missing" : "daemon_down_no_rules_env")
+      }
       print "rules_failed=" rl["failed"]
-      print "rules_reason=" ((rl["reason"] == "") ? "-" : rl["reason"])
+      _en = cfgv("ENABLED", envE)
+      _down = (run != "1" && (_en == "" || _en == "1")) ? "1" : "0"
+      print "daemon_down=" _down
+      print "daemon_down_reason=" ((_down == "1") ? ((downreason != "") ? downreason : ((rs["error"] != "") ? rs["error"] : "守护未运行，ensure 将自动拉起")) : "")
       print "restart_ok=" rs["ok"]
       print "restart_error=" ((rs["error"] == "") ? "-" : rs["error"])
       print "restart_pid=" rs["pid"]
@@ -2218,7 +3095,7 @@ sec_status() {
       print "cloud_auto=" cfgv("CLOUD_AUTO", "1")
       # fix54r2: 键名是 CLOUD_INTERVAL_HOURS（旧版读 CLOUD_INTERVAL_H，
       # 面板恒显示 24）；旧键只作回退。
-      print "cloud_interval_h=" cfgv("CLOUD_INTERVAL_HOURS", cfgv("CLOUD_INTERVAL_H", "24"))
+      print "cloud_interval_h=" cfgv("CLOUD_INTERVAL_HOURS", cfgv("CLOUD_INTERVAL_H", "12"))
       print "theme_mode=" cfgv("THEME_MODE", "auto")
       print "monet=" cfgv("MONET", "1")
       print "liquid_glass=" cfgv("LIQUID_GLASS", "1")
@@ -2250,11 +3127,26 @@ sec_status() {
       print "today_judged=" _tj
       print "today_rate=" ((_tj > 0) ? sprintf("%.1f", _tt * 100 / _tj) : "0.0")
       # fix54r33 分层拦截率 DNS/SNI/QUIC
-      split("dns sni quic doh", _layers, " ")
+      split("dns sni quic doh cname svcb ech", _layers, " ")
       for (_li in _layers) { _ln = _layers[_li]; _lj = bs["layer_" _ln "_judged"] + 0; _lb = bs["layer_" _ln "_blocked"] + 0; _lu = bs["layer_" _ln "_us_total"] + 0; print "layer_" _ln "_judged=" _lj; print "layer_" _ln "_blocked=" _lb; print "layer_" _ln "_rate=" ((_lj > 0) ? sprintf("%.1f", _lb * 100 / _lj) : "0.0"); print "layer_" _ln "_avg_us=" ((_lj > 0) ? sprintf("%d", _lu / _lj) : "0") }
       print "proxy_marks=" cfgv("PROXY_MARKS", "")
+      print "night_ip_off=" cfgv("NIGHT_IP_OFF", "0")
+      print "private_dns_auto=" cfgv("PRIVATE_DNS_AUTO", "1")
+      print "wifi_captive_fix=" cfgv("WIFI_CAPTIVE_FIX", "1")
+      print "night_start=" cfgv("NIGHT_START", "23:00")
+      print "night_end=" cfgv("NIGHT_END", "07:00")
+      _oo = cfgv("BLOCK_OBSERVE", "1"); print "observe_on=" ((_oo == "") ? "1" : _oo)
+      print "night_active=" ((nightstate == "1" || cfgv("NIGHT_SAVED_MODE", "") == "2") ? "1" : "0")
+      if (countswrite != "") {
+        printf "block=%s\nallow=%s\nwild_block=%s\nwild_allow=%s\nuser_block=%s\nuser_white=%s\nsafety=%s\ndoh=%s\ncloud_block=%s\ncloud_allow=%s\ncloud_block_wild=%s\ncloud_allow_wild=%s\n", cntv("block","blocklist.txt"), cntv("allow","whitelist.txt"), cntv("wild_block","block_wildcard.txt"), cntv("wild_allow","allow_wildcard.txt"), cntv("user_block","user_blocklist.txt"), cntv("user_white","user_whitelist.txt"), cntv("safety","safety_whitelist.txt"), cntv("doh","doh_hosts.txt"), cntv("block","blocklist.txt"), cntv("allow","whitelist.txt"), cntv("wild_block","block_wildcard.txt"), cntv("wild_allow","allow_wildcard.txt") > countswrite
+        close(countswrite)
+      }
     }
   ' $_files 2>/dev/null
+  # r69: 扫描落盘 counts.env（原子 mv），下一轮 status 不再重扫名单
+  if [ -n "$_counts_write" ] && [ -s "$_counts_write" ]; then
+    mv -f "$_counts_write" "$DATA/counts.env" 2>/dev/null || rm -f "$_counts_write" 2>/dev/null
+  fi
   # 1.4.1-rulesync: 同步状态（模块更新后是否已重新拉取）
   # fix54r10: 小文件内建 read 一次读完，不再 5 次 grep|cut。
   _rs_dirty=""; _rs_at=""; _rs_blk=""; _rv_miss=""; _rv_at=""
@@ -2273,6 +3165,17 @@ sec_status() {
   echo "rules_synced_block=${_rs_blk:-}"
   echo "rules_verify_missing=${_rv_miss:-}"
   echo "rules_verify_at=${_rv_at:-}"
+  # r63: 待生效更新 + root 模式进 status，面板横幅据此提示
+  # （越狱选软重启、完全 root 重启），不再靠用户猜新版生效没。
+  _pend_vc=""; _cur_vc=${_MODULE_VERSION_CODE:-}
+  [ -f /data/adb/modules_update/nora_adblock/module.prop ] && while IFS='=' read -r _pk _pv; do [ "$_pk" = "versionCode" ] && _pend_vc=${_pv%"$_CR"}; done < /data/adb/modules_update/nora_adblock/module.prop
+  echo "module_version_code=$_cur_vc"
+  if [ -n "$_pend_vc" ] && [ "$_pend_vc" != "$_cur_vc" ]; then
+    echo "update_pending=1"; echo "pending_version_code=$_pend_vc"
+  else
+    echo "update_pending=0"; echo "pending_version_code="
+  fi
+  nora_root_info
 
   # fix54r10: 慢计数走 30s 缓存（BoxProxy /proc 扫描、connmark
   # iptables -L、daemon.log 全文、observe、BIN --status 都在
@@ -2292,21 +3195,19 @@ sec_status() {
     echo "proxy_found=0"
     echo "proxy_uid="
   fi
-  _stb=$(binary_version); _stv=$(running_version)
   echo "daemon_bin_version=$_stb"
   echo "running_version=$_stv"
   echo "running_version_log=$_SS_running_version_log"
-  echo "module_version=$(module_version)"
+  echo "module_version=$_mv"
   if [ -n "$_stv" ] && [ -n "$_stb" ] && [ "$_stv" != "$_stb" ]; then
     echo "daemon_stale=1"
-    echo "daemon_stale_note=运行中的守护是 $_stv（pid $(current_pid)），当前二进制是 $_stb"
+    echo "daemon_stale_note=运行中的守护是 $_stv（pid ${_RUNNING_PID:-$_curpid}），当前二进制是 $_stb"
   else
     echo "daemon_stale=0"
     echo "daemon_stale_note="
   fi
-  echo "daemon_pid=$(pidfile_pid)"
-  _oo=$(cfg_get_or BLOCK_OBSERVE 1); [ -n "$_oo" ] || _oo=1
-  echo "observe_on=$_oo"
+  pidfile_pid >/dev/null
+  echo "daemon_pid=$_PIDFILE_PID"
   echo "observe_rows=$_SS_observe_rows"
   echo "observe_cols=$_SS_observe_cols"
   echo "observe_sample=$_SS_observe_sample"
@@ -2316,6 +3217,371 @@ sec_status() {
   echo "connmark_drop_hits=$_SS_connmark_drop"
   echo "connmark_filter_allow_hits=$_SS_connmark_filter_allow"
   echo "verdict_fail=$_SS_verdict_fail"
+  # r69: app_rules 内建计数（旧版 grep fork；文件按应用数计、小）
+  _ar_n=0
+  if [ -f "$DATA/app_rules.tsv" ]; then
+    while IFS= read -r _ar_l || [ -n "$_ar_l" ]; do
+      _ar_t=$_ar_l
+      while case "$_ar_t" in ' '*) true ;; *) false ;; esac; do _ar_t=${_ar_t#?}; done
+      case "$_ar_t" in ''|'#'*) ;; *) _ar_n=$((_ar_n + 1)) ;; esac
+    done < "$DATA/app_rules.tsv" 2>/dev/null
+  fi
+  echo "app_rules=$_ar_n"
+}
+
+
+# 1.6.0-r14 按应用规则 + 夜间定时关 IP 层。
+# app_rules.tsv: 包名<TAB>uid<TAB>allow|block，守护按 uid 判定。
+nora_hhmm_min() { # $1=HH:MM -> 当天分钟数，非法输出空
+  case "$1" in [0-9][0-9]:[0-9][0-9]) ;; *) return 0 ;; esac
+  _hm_h=${1%%:*}; _hm_m=${1##*:}
+  _hm_h=${_hm_h#0}; _hm_m=${_hm_m#0}
+  [ "${_hm_h:-0}" -le 23 ] && [ "${_hm_m:-0}" -le 59 ] || return 0
+  echo $(( ${_hm_h:-0} * 60 + ${_hm_m:-0} ))
+}
+nora_night_window() { # 当前是否在夜间时段内（起止可跨零点；起=止视为全天关）
+  _nw_s=$(nora_hhmm_min "$(cfg_get_or NIGHT_START 23:00)")
+  _nw_e=$(nora_hhmm_min "$(cfg_get_or NIGHT_END 07:00)")
+  [ -n "$_nw_s" ] && [ -n "$_nw_e" ] || return 1
+  [ "$_nw_s" = "$_nw_e" ] && return 1
+  _nw_now=$(date '+%H:%M' 2>/dev/null)
+  _nw_n=$(nora_hhmm_min "$_nw_now")
+  [ -n "$_nw_n" ] || return 1
+  if [ "$_nw_s" -lt "$_nw_e" ]; then
+    [ "$_nw_n" -ge "$_nw_s" ] && [ "$_nw_n" -lt "$_nw_e" ]
+  else
+    [ "$_nw_n" -ge "$_nw_s" ] || [ "$_nw_n" -lt "$_nw_e" ]
+  fi
+}
+# 1.6.0-r37 私人 DNS 自动切换到自动：开关开且模块启用时，开机与
+# service 每分钟检查一次。mode 不是 opportunistic 才写 mode，
+# specifier 非空（null=未设置）才清主机名，状态没变零写入，
+# 不跟系统设置服务打架刷写。关开关/关总开关不干预。
+# fix55: settings 一次取齐。旧版每分钟 tick 私人 DNS 2 次
+# settings get + WiFi 8 次 settings get（每次 spawn 系统 settings
+# 服务）；改 settings list global 一次快照、内建 read 解析所需键，
+# 私人 DNS 5 分钟一查、WiFi 键 15 分钟一查（开机/面板改开关走
+# force 路径立即查，不等节流）。
+nora_settings_snapshot() {
+  _SET_private_dns_mode=null; _SET_private_dns_specifier=null
+  _SET_captive_portal_mode=""; _SET_captive_portal_use_https=""
+  _SET_captive_portal_detection_enabled=""; _SET_captive_portal_server=""
+  _SET_captive_portal_http_url=""; _SET_captive_portal_https_url=""
+  _SET_captive_portal_fallback_url=""; _SET_captive_portal_other_fallback_urls=""
+  command -v settings >/dev/null 2>&1 || return 1
+  _ss_tmp="$DATA/.settings_global.$$"
+  settings list global > "$_ss_tmp" 2>/dev/null || { rm -f "$_ss_tmp" 2>/dev/null; return 1; }
+  while IFS='=' read -r _ss_k _ss_v || [ -n "$_ss_k" ]; do
+    _ss_v=${_ss_v%"$_CR"}
+    case "$_ss_k" in
+      private_dns_mode) _SET_private_dns_mode=$_ss_v ;;
+      private_dns_specifier) _SET_private_dns_specifier=$_ss_v ;;
+      captive_portal_mode) _SET_captive_portal_mode=$_ss_v ;;
+      captive_portal_use_https) _SET_captive_portal_use_https=$_ss_v ;;
+      captive_portal_detection_enabled) _SET_captive_portal_detection_enabled=$_ss_v ;;
+      captive_portal_server) _SET_captive_portal_server=$_ss_v ;;
+      captive_portal_http_url) _SET_captive_portal_http_url=$_ss_v ;;
+      captive_portal_https_url) _SET_captive_portal_https_url=$_ss_v ;;
+      captive_portal_fallback_url) _SET_captive_portal_fallback_url=$_ss_v ;;
+      captive_portal_other_fallback_urls) _SET_captive_portal_other_fallback_urls=$_ss_v ;;
+    esac
+  done < "$_ss_tmp" 2>/dev/null
+  rm -f "$_ss_tmp" 2>/dev/null
+  return 0
+}
+nora_private_dns_apply() { # 读 _SET_* 快照
+  [ "$(cfg_get_or PRIVATE_DNS_AUTO 1)" = "1" ] || return 0
+  nora_enabled || return 0
+  _pd_mode=$_SET_private_dns_mode
+  _pd_spec=$_SET_private_dns_specifier
+  _pd_changed=""
+  if [ "$_pd_mode" != "opportunistic" ]; then
+    settings put global private_dns_mode opportunistic 2>/dev/null && _pd_changed="mode:$_pd_mode->opportunistic"
+  fi
+  case "$_pd_spec" in
+    ''|null) ;;
+    *) settings put global private_dns_specifier "" 2>/dev/null && _pd_changed="$_pd_changed specifier:cleared" ;;
+  esac
+  [ -n "$_pd_changed" ] && echo "$(nora_now) private-dns-auto:$_pd_changed" >> "$DATA/daemon.log" 2>/dev/null
+  return 0
+}
+nora_private_dns_auto_tick() { nora_settings_snapshot && nora_private_dns_apply; return 0; }
+# 1.6.0-r41 WiFi「无法访问互联网」概率误报修复：不禁用探测
+# (captive_portal_mode=0 会让需登录的 WiFi 不弹登录页)，而是把
+# 探测地址改到 ColorOS 原生 conn1/conn2.oppomobile.com（国内直达、
+# 已在 safety 放行），fallback 备 hicloud/coloros。Box 代理探测
+# Google 域返回异常是已知诱因，换国内域后探测不依赖代理出口。
+# 开关开且模块启用时开机+每 15 分钟守护，值没变零写入；关开关只删
+# 本模块写过的值，恢复系统默认，不动用户后设的自定义值。
+nora_wifi_captive_pairs() {
+  printf '%s\n' \
+    "captive_portal_mode 1" \
+    "captive_portal_use_https 1" \
+    "captive_portal_detection_enabled 1" \
+    "captive_portal_server conn1.oppomobile.com" \
+    "captive_portal_http_url http://conn1.oppomobile.com/generate_204" \
+    "captive_portal_https_url https://conn1.oppomobile.com/generate_204" \
+    "captive_portal_fallback_url https://conn2.oppomobile.com/generate_204" \
+    "captive_portal_other_fallback_urls https://connectivitycheck.platform.hicloud.com/generate_204,https://connectivitycheck.coloros.com/generate_204"
+}
+nora_wifi_captive_cur() { # $1=键 → 快照值
+  case "$1" in
+    captive_portal_mode) printf '%s' "$_SET_captive_portal_mode" ;;
+    captive_portal_use_https) printf '%s' "$_SET_captive_portal_use_https" ;;
+    captive_portal_detection_enabled) printf '%s' "$_SET_captive_portal_detection_enabled" ;;
+    captive_portal_server) printf '%s' "$_SET_captive_portal_server" ;;
+    captive_portal_http_url) printf '%s' "$_SET_captive_portal_http_url" ;;
+    captive_portal_https_url) printf '%s' "$_SET_captive_portal_https_url" ;;
+    captive_portal_fallback_url) printf '%s' "$_SET_captive_portal_fallback_url" ;;
+    captive_portal_other_fallback_urls) printf '%s' "$_SET_captive_portal_other_fallback_urls" ;;
+  esac
+}
+nora_wifi_captive_apply() { # 读 _SET_* 快照
+  [ "$(cfg_get_or WIFI_CAPTIVE_FIX 1)" = "1" ] || return 0
+  nora_enabled || return 0
+  _wc_changed=""
+  nora_wifi_captive_pairs | while read -r _wc_key _wc_val; do
+    if [ "$(nora_wifi_captive_cur "$_wc_key")" != "$_wc_val" ]; then
+      settings put global "$_wc_key" "$_wc_val" 2>/dev/null && echo "$_wc_key"
+    fi
+  done > "$DATA/.wifi_changed.$$" 2>/dev/null
+  while read -r _wc_key; do _wc_changed="$_wc_changed $_wc_key"; done < "$DATA/.wifi_changed.$$" 2>/dev/null
+  rm -f "$DATA/.wifi_changed.$$" 2>/dev/null
+  [ -n "$_wc_changed" ] && echo "$(nora_now) wifi-captive-fix: set$_wc_changed" >> "$DATA/daemon.log" 2>/dev/null
+  return 0
+}
+nora_wifi_captive_tick() { nora_settings_snapshot && nora_wifi_captive_apply; return 0; }
+nora_wifi_captive_restore() {
+  nora_settings_snapshot || return 0
+  _wc_changed=""
+  nora_wifi_captive_pairs | while read -r _wc_key _wc_val; do
+    if [ "$(nora_wifi_captive_cur "$_wc_key")" = "$_wc_val" ]; then
+      settings delete global "$_wc_key" >/dev/null 2>&1 && echo "$_wc_key"
+    fi
+  done > "$DATA/.wifi_changed.$$" 2>/dev/null
+  while read -r _wc_key; do _wc_changed="$_wc_changed $_wc_key"; done < "$DATA/.wifi_changed.$$" 2>/dev/null
+  rm -f "$DATA/.wifi_changed.$$" 2>/dev/null
+  [ -n "$_wc_changed" ] && echo "$(nora_now) wifi-captive-fix: restored defaults, deleted$_wc_changed" >> "$DATA/daemon.log" 2>/dev/null
+  return 0
+}
+# fix55: minute-tick 的 settings 部分——到期才快照一次两边共用
+nora_minute_settings_tick() {
+  nora_enabled || return 0
+  _mt_now=$(date '+%s' 2>/dev/null); case "$_mt_now" in ''|*[!0-9]*) return 0 ;; esac
+  _mt_due_pd=0; _mt_due_wifi=0
+  if [ "$(cfg_get_or PRIVATE_DNS_AUTO 1)" = "1" ]; then
+    _mt_at=0; [ -f "$DATA/.pdns_tick.stamp" ] && read -r _mt_at < "$DATA/.pdns_tick.stamp" 2>/dev/null
+    case "$_mt_at" in ''|*[!0-9]*) _mt_at=0 ;; esac
+    [ $((_mt_now - _mt_at)) -ge 300 ] && _mt_due_pd=1
+  fi
+  if [ "$(cfg_get_or WIFI_CAPTIVE_FIX 1)" = "1" ]; then
+    _mt_at=0; [ -f "$DATA/.wifi_tick.stamp" ] && read -r _mt_at < "$DATA/.wifi_tick.stamp" 2>/dev/null
+    case "$_mt_at" in ''|*[!0-9]*) _mt_at=0 ;; esac
+    [ $((_mt_now - _mt_at)) -ge 900 ] && _mt_due_wifi=1
+  fi
+  [ "$_mt_due_pd" = "1" ] || [ "$_mt_due_wifi" = "1" ] || return 0
+  nora_settings_snapshot || return 0
+  if [ "$_mt_due_pd" = "1" ]; then
+    nora_private_dns_apply
+    printf '%s\n' "$_mt_now" > "$DATA/.pdns_tick.stamp" 2>/dev/null
+  fi
+  if [ "$_mt_due_wifi" = "1" ]; then
+    nora_wifi_captive_apply
+    printf '%s\n' "$_mt_now" > "$DATA/.wifi_tick.stamp" 2>/dev/null
+  fi
+  return 0
+}
+# night-tick 逻辑（service 每分钟调，面板改设置后也调一次）：
+# 时段内且档位=2 -> 记下原档位，切档位 1（IP 层关、QUIC 拒绝
+# 保留）；时段外/关开关 -> 若当前仍是定时切的 1 就恢复原档位。
+# 手动改档位：set IPBLK_MODE 时写 .night_ip.override（当晚时段
+# 内不再自动切），手动值优先，不与定时打架；override 时段外清。
+# r16: 原档位双记——.night_ip.state 文件 + config 的
+# NIGHT_SAVED_MODE。刷包升级时 migrate 只抢救 config 等小文件，
+# 状态文件没带过去（真机 23:22 刷 r15 实锤：config 里档位已被
+# 定时切成 1、状态丢失，关开关/出时段都恢复不到 2）。config
+# 随升级走，恢复认它即可；状态文件也已进 migrate 抢救清单。
+# NIGHT_SAVED_MODE 语义：2=定时切下去的、待恢复；1=用户自己
+# 的档位 1 基线（时段外记录，防自愈误判）；空=无记录。
+nora_night_tick() {
+  _nt_state="$DATA/.night_ip.state"
+  _nt_over="$DATA/.night_ip.override"
+  _nt_saved=$(cfg_get NIGHT_SAVED_MODE)
+  case "$_nt_saved" in 1|2) ;; *) _nt_saved="" ;; esac
+  if [ -z "$_nt_saved" ] && [ -f "$_nt_state" ]; then
+    _nt_saved=$(cat "$_nt_state" 2>/dev/null | tr -d ' \r\n')
+    case "$_nt_saved" in 1|2) ;; *) _nt_saved="" ;; esac
+  fi
+  if [ "$(cfg_get_or NIGHT_IP_OFF 0)" != "1" ] || ! nora_night_window; then
+    rm -f "$_nt_over" 2>/dev/null
+    # 只恢复「定时切下去的 1」；用户夜里手动改过（0/2）不覆盖。
+    # 总开关关着也恢复 config 档位（converge 自带 ENABLED 门），
+    # 否则状态被清、档位永久停 1。恢复写盘失败保留记录下轮重试。
+    if [ "$_nt_saved" = "2" ] && [ "$(nora_ipblk_mode)" = "1" ]; then
+      if nora_mode_apply_config 2; then
+        nora_mode_converge 2
+        rm -f "$_nt_state" 2>/dev/null
+        cfg_set NIGHT_SAVED_MODE "" >/dev/null 2>&1
+        echo "$(nora_now) night-tick: 夜间结束，恢复档位 2" >> "$DATA/daemon.log" 2>/dev/null
+      fi
+      return 0
+    fi
+    rm -f "$_nt_state" 2>/dev/null
+    if [ "$(cfg_get_or NIGHT_IP_OFF 0)" != "1" ] || [ "$_nt_saved" = "2" ]; then
+      # 关开关清记账；saved=2 但档位已不是定时切的 1（手动改走）
+      # 记录作废一并清，免得之后手动切 1 被误恢复成 2。
+      [ -n "$_nt_saved" ] && cfg_set NIGHT_SAVED_MODE "" >/dev/null 2>&1
+    elif [ -z "$_nt_saved" ] && [ "$(nora_ipblk_mode)" = "1" ]; then
+      # 时段外档位就是 1：记基线，夜里不把用户的 1 误判成定时切的。
+      cfg_set NIGHT_SAVED_MODE 1 >/dev/null 2>&1
+    fi
+    return 0
+  fi
+  # 时段内
+  [ -f "$_nt_over" ] && return 0
+  _nt_mode=$(nora_ipblk_mode)
+  if [ "$_nt_mode" = "2" ] && nora_enabled; then
+    # 含「状态已记但上轮切档写盘失败」的重试。
+    printf '2\n' > "$_nt_state" 2>/dev/null
+    cfg_set NIGHT_SAVED_MODE 2 >/dev/null 2>&1
+    if nora_mode_apply_config 1; then
+      nora_mode_converge 1
+      echo "$(nora_now) night-tick: 夜间时段，IP 层关（档位 2->1）" >> "$DATA/daemon.log" 2>/dev/null
+    fi
+  elif [ "$_nt_mode" = "1" ] && [ -z "$_nt_saved" ] && nora_enabled; then
+    # 自愈：夜间开着、时段内、档位 1 却无任何记录——多半是刷包
+    # 升级把状态文件弄丢了（config 里档位已被定时切成 1）。按
+    # 定时切的记账，出时段/关开关恢复 2。手动在时段内改档位有
+    # override 挡着、时段外基线有 NIGHT_SAVED_MODE=1 挡着，
+    # 不会误伤用户自己的档位 1。
+    printf '2\n' > "$_nt_state" 2>/dev/null
+    cfg_set NIGHT_SAVED_MODE 2 >/dev/null 2>&1
+    echo "$(nora_now) night-tick: 夜间状态丢失自愈（档位 1 按定时切记账，出时段恢复 2）" >> "$DATA/daemon.log" 2>/dev/null
+  fi
+  return 0
+}
+# r25: packages.xml 一次解析全部包 (name/codePath/userId/publicFlags),
+# 等效 KSU PackageManager 的系统服务数据。publicFlags&1=FLAG_SYSTEM
+# 才是真分类 (更新过的系统应用 apk 在 /data/app, 按路径分会误判用户)。
+# 输出 包名<TAB>uid<TAB>codePath<TAB>publicFlags。读不到输出空。
+packages_xml_tmp() {
+  _px=${NORA_PACKAGES_XML:-/data/system/packages.xml}
+  [ -r "$_px" ] || return 0
+  # r53: 解析结果按 packages.xml mtime+size 缓存。tools 一轮调两次
+  # (apps_collect + sec_app_list), 越狱机 (vivo) 全表 awk 解析是
+  # 面板加载慢大头; 装卸应用改 mtime 自动失效。
+  _px_cache="$DATA/.packages_xml.cache"; _px_stamp="$DATA/.packages_xml.stamp"
+  _px_sig=$(stat -c '%Y-%s' "$_px" 2>/dev/null)
+  if [ -n "$_px_sig" ] && [ -f "$_px_cache" ] && [ -f "$_px_stamp" ]; then
+    _px_old=""; IFS= read -r _px_old < "$_px_stamp" 2>/dev/null
+    if [ "$_px_old" = "$_px_sig" ]; then cat "$_px_cache" 2>/dev/null; return 0; fi
+  fi
+  _px_out="$_px_cache.tmp.$$"
+  awk '
+    function attr(line, key,   i, rest, e) {
+      i = index(line, key "=\"")
+      if (!i) return ""
+      rest = substr(line, i + length(key) + 2)
+      e = index(rest, "\"")
+      return e ? substr(rest, 1, e - 1) : ""
+    }
+    /<package / {
+      name = attr($0, "name"); path = attr($0, "codePath")
+      # r26: codePath 是目录不是 apk; 归一成 /base.apk (守护会扫父目录
+      # 找 Foo.apk)。旧缓存记的是目录, 路径对不上自动重解析, 不用等负缓存。
+      if (path != "" && path !~ /\.apk$/) path = path "/base.apk"
+      uid = attr($0, "userId"); if (uid == "") uid = attr($0, "sharedUserId")
+      flags = attr($0, "publicFlags")
+      if (name != "" && uid ~ /^[0-9]+$/) print name "\t" uid "\t" path "\t" (flags == "" ? 0 : flags)
+    }
+  ' "$_px" 2>/dev/null > "$_px_out"
+  if [ -s "$_px_out" ] && [ -n "$_px_sig" ]; then
+    mv -f "$_px_out" "$_px_cache" 2>/dev/null && printf '%s\n' "$_px_sig" > "$_px_stamp" 2>/dev/null
+    cat "$_px_cache" 2>/dev/null
+  else
+    cat "$_px_out" 2>/dev/null; rm -f "$_px_out" 2>/dev/null
+  fi
+}
+apps_collect_tmp() {
+  # r32: app-list 与最近拦截完全同源。主源 packages.xml (与 KSU 同一份
+  # 系统服务数据, 含系统应用真实 uid/共享 uid), 再并 packages.list 与
+  # cmd -U 双开(999); 任一源被 SELinux 拦, 其余源补齐。
+  _act_out=$1
+  _act_pl=${NORA_PACKAGES_LIST:-/data/system/packages.list}
+  # r53: cmd package 两次 binder 调用在越狱机很慢; 收集结果按
+  # packages.xml+packages.list 签名缓存, 装卸应用自动失效。
+  _act_cache="$DATA/.apps_collect.cache"; _act_stamp="$DATA/.apps_collect.stamp"
+  # r60 双开不只 999：厂商分身用户可能是 10/11/999 等，先枚举用户
+  # 列表（pm/cmd user list），拿不到回落 0+999；用户集进缓存签名，
+  # 新建分身用户自动失效重收。最多 8 个用户防 binder 调用失控。
+  _act_uraw=$(pm list users </dev/null 2>/dev/null)
+  case "$_act_uraw" in *UserInfo{*) ;; *) _act_uraw=$(cmd user list </dev/null 2>/dev/null) ;; esac
+  _act_users=$(printf '%s\n' "$_act_uraw" | sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p' | sort -un | head -n 8 | tr '\n' ' ' )
+  case " $_act_users " in *" 0 "*) ;; *) _act_users="0 $_act_users" ;; esac
+  case " $_act_users " in *" 999 "*) ;; *) _act_users="$_act_users 999" ;; esac
+  _act_sig="$(stat -c '%Y-%s' "${NORA_PACKAGES_XML:-/data/system/packages.xml}" 2>/dev/null)|$(stat -c '%Y-%s' "$_act_pl" 2>/dev/null)|users:$_act_users"
+  if [ -f "$_act_cache" ] && [ -f "$_act_stamp" ]; then
+    _act_old=""; IFS= read -r _act_old < "$_act_stamp" 2>/dev/null
+    if [ "$_act_old" = "$_act_sig" ]; then cp -f "$_act_cache" "$_act_out" 2>/dev/null && return 0; fi
+  fi
+  : > "$_act_out" 2>/dev/null
+  packages_xml_tmp 2>/dev/null | awk -F '\t' '$2 ~ /^[0-9]+$/ {print $1 "\t" $2}' >> "$_act_out"
+  [ -f "$_act_pl" ] && awk '$2 ~ /^[0-9]+$/ {print $1 "\t" $2}' "$_act_pl" >> "$_act_out" 2>/dev/null
+  for _act_u in $_act_users; do
+    case "$_act_u" in ''|*[!0-9]*) continue ;; esac
+    cmd package list packages -U --user "$_act_u" </dev/null 2>/dev/null | sed -n 's/^package:\([^ ]*\) uid:\([0-9]*\)$/\1\t\2/p' >> "$_act_out"
+  done
+  [ -s "$_act_out" ] && cp -f "$_act_out" "$_act_cache" 2>/dev/null && printf '%s\n' "$_act_sig" > "$_act_stamp" 2>/dev/null
+}
+sec_app_list() {
+  # 应用列表：包名<TAB>uid<TAB>应用名<TAB>规则<TAB>分类(user/system)<TAB>名称已解析(1/0)<TAB>放行同步域名数<TAB>共享uid包数(r60)
+  # r24: 分类按 APK 路径 (/data/app=用户; /system /product /vendor /apex
+  # /system_ext /odm=系统), 双开(uid>=100000)归用户; cmd -f 被拦拿不到
+  # 路径时回退 uid<10000=系统。旧版只看 uid, 系统组件 uid>=10000 全被
+  # 算成用户应用 (480 个)。
+  _pl=${NORA_PACKAGES_LIST:-/data/system/packages.list}
+  _al_cache="$DATA/app_labels.tsv"; [ -f "$_al_cache" ] || _al_cache=/dev/null
+  _ar="$DATA/app_rules.tsv"; [ -f "$_ar" ] || _ar=/dev/null
+  _asy="$DATA/app_allow_sync.tsv"; [ -f "$_asy" ] || _asy=/dev/null
+  _apps_tmp="$DATA/.apps_list.$$"; _apks_tmp="$DATA/.apps_apks.$$"
+  apps_collect_tmp "$_apps_tmp"
+  packages_xml_tmp > "$_apks_tmp" 2>/dev/null
+  [ -s "$_apks_tmp" ] || cmd package list packages -f </dev/null 2>/dev/null | sed -n 's/^package:\(.*\)=\([^=]*\)$/\2\t0\t\1\t-1/p' > "$_apks_tmp"
+  awk -F '\t' -v cachefile="$_al_cache" -v rulefile="$_ar" -v apkfile="$_apks_tmp" -v syncfile="$_asy" '
+    # r60 第一遍只数共享 uid（同 uid 不同包个数），第二遍正式输出
+    FNR == NR { if ($2 ~ /^[0-9]+$/ && !cseen[$1 SUBSEP $2]++) sharen[$2]++; next }
+    BEGIN {
+      while ((getline line < apkfile) > 0) {
+        n = split(line, a, "\t")
+        if (n >= 3) { apk[a[1]] = a[3]; pflags[a[1]] = a[4] + 0 }
+      }
+      close(apkfile)
+      while ((getline line < cachefile) > 0) {
+        n = split(line, a, "\t")
+        if (n >= 3) { capk[a[1]] = a[2]; label[a[1]] = (n >= 4 ? a[4] : "") }
+      }
+      close(cachefile)
+      while ((getline line < rulefile) > 0) { sub(/\r$/, "", line); n = split(line, a, "[ \t]+"); if (n >= 3 && a[2] ~ /^[0-9]+$/ && a[2] + 0 >= 10000 && (a[3] == "allow" || a[3] == "block")) rule[a[2] + 0] = a[3] }
+      close(rulefile)
+      while ((getline line < syncfile) > 0) { n = split(line, a, "[ \t]+"); if (n >= 3 && a[1] ~ /^[0-9]+$/) syncn[a[1]] = a[3] }
+      close(syncfile)
+    }
+    $2 ~ /^[0-9]+$/ && !seen[$1 SUBSEP $2]++ {
+      path = ($1 in apk) ? apk[$1] : ""
+      # r25: FLAG_SYSTEM(publicFlags&1) 为准, 与 KSU 一致
+      if ($2 >= 100000) cat = "user"
+      else if (($1 in pflags) && pflags[$1] >= 0) cat = (int(pflags[$1] / 1) % 2 == 1) ? "system" : "user"
+      else if (path ~ /^\/data\/app\//) cat = "user"
+      else if (path != "") cat = "system"
+      else cat = ($2 < 10000 ? "system" : "user")
+      # 已解析=缓存有记录且 apk 路径未变 (含负缓存, 不再显示解析中)
+      done = (($1 in capk) && (path == "" || capk[$1] == path)) ? 1 : 0
+      printf "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%d\n", $1, $2, ($1 in label ? label[$1] : ""), ($2 in rule ? rule[$2] : ""), cat, done, ($2 in syncn ? syncn[$2] : ""), sharen[$2] + 0
+    }
+  ' "$_apps_tmp" "$_apps_tmp" 2>/dev/null | sort -t"$(printf '\t')" -k3,3 -k1,1
+  rm -f "$_apps_tmp" "$_apks_tmp"
+  app_labels_warm_bg
+  return 0
 }
 
 sec_top() {
@@ -2329,7 +3595,7 @@ sec_top() {
 # fix54r55: 应用名缓存。自动读取应用列表 (packages.list uid->包名,
 # cmd package list packages -f 包名->APK 路径), 守护 app-label 解析
 # APK 的 application label (中文优先), 结果缓存 $DATA/app_labels.tsv
-# (包名<TAB>apk路径<TAB>epoch<TAB>应用名; 应用名空=负缓存, 1 天内不重试;
+# (包名<TAB>apk路径<TAB>epoch<TAB>应用名; 应用名空=负缓存, 10 分钟后重试;
 # 正缓存 7 天后重解析, 覆盖应用更新改名)。解析失败面板回退包名。
 app_label_bin() {
   if [ -x "$BIN" ]; then echo "$BIN"; return 0; fi
@@ -2343,7 +3609,9 @@ app_label_resolve() {
   # $1=包名; 解析并写缓存。调用方已持锁。
   _al_pkg=$1
   _al_cache="$DATA/app_labels.tsv"
-  _al_apk=$(cmd package list packages -f "$_al_pkg" 2>/dev/null </dev/null | awk -v p="=$_al_pkg" 'substr($0, length($0)-length(p)+1) == p { sub(/^package:/, ""); sub(/=[^=]*$/, ""); print; exit }')
+  # r32: 与全量 warm 同源, 先查 packages.xml 的 codePath (cmd 被拦也能解)
+  _al_apk=$(packages_xml_tmp 2>/dev/null | awk -F '\t' -v p="$_al_pkg" '$1 == p {print $3; exit}')
+  [ -n "$_al_apk" ] || _al_apk=$(cmd package list packages -f "$_al_pkg" 2>/dev/null </dev/null | awk -v p="=$_al_pkg" 'substr($0, length($0)-length(p)+1) == p { sub(/^package:/, ""); sub(/=[^=]*$/, ""); print; exit }')
   if [ -z "$_al_apk" ]; then
     _al_apk=$(pm path "$_al_pkg" 2>/dev/null </dev/null | sed -n 's/^package://p' | head -n 1)
   fi
@@ -2357,6 +3625,10 @@ app_label_resolve() {
     fi
   fi
   _al_label=$(printf '%s' "$_al_label" | tr '\t\r\n' '   ' | cut -c 1-120)
+  # r32: 重解析失败不许冲掉缓存里的好名字 (与 warm 合并同一规则)
+  if [ -z "$_al_label" ] && [ -f "$_al_cache" ]; then
+    _al_label=$(awk -F '\t' -v p="$_al_pkg" '$1 == p && $4 != "" {print $4; exit}' "$_al_cache" 2>/dev/null)
+  fi
   _al_now=$(date +%s 2>/dev/null); case "$_al_now" in ''|*[!0-9]*) _al_now=0 ;; esac
   mkdir -p "$DATA" 2>/dev/null
   _al_tmp="$_al_cache.tmp.$$"
@@ -2369,6 +3641,131 @@ app_label_resolve() {
   mv "$_al_tmp" "$_al_cache" 2>/dev/null || rm -f "$_al_tmp" 2>/dev/null
 }
 
+# 1.6.0-r17: 全量自动读取应用名。后台增量解析所有 uid>=10000 应用
+# 中文名进缓存, 面板先出包名不卡; 只解析没缓存/apk 变了/负缓存过
+# 1 天/正缓存过 7 天的。分批 20 个合并落盘, nice 低优先级。
+app_labels_warm() {
+  _pl=${NORA_PACKAGES_LIST:-/data/system/packages.list}
+  [ -f "$_pl" ] || _pl=/dev/null
+  _al_bin=$(app_label_bin); [ -n "$_al_bin" ] || return 0
+  mkdir -p "$DATA" 2>/dev/null
+  _lock="$DATA/.app_labels.lockdir"
+  if ! mkdir "$_lock" 2>/dev/null; then
+    # 锁残留超 10 分钟视为死锁回收一次
+    _lm=$(stat -c %Y "$_lock" 2>/dev/null); _now=$(date +%s 2>/dev/null)
+    case "$_lm$_now" in *[!0-9]*|'') return 0 ;; esac
+    [ $((_now - _lm)) -ge 600 ] || return 0
+    rmdir "$_lock" 2>/dev/null; mkdir "$_lock" 2>/dev/null || return 0
+  fi
+  _al_cache="$DATA/app_labels.tsv"; [ -f "$_al_cache" ] || : > "$_al_cache"
+  _todo="$DATA/.app_labels.todo.$$"; _apks="$DATA/.app_labels.apks.$$"
+  packages_xml_tmp > "$_apks" 2>/dev/null
+  [ -s "$_apks" ] || cmd package list packages -f </dev/null 2>/dev/null | sed -n 's/^package:\(.*\)=\([^=]*\)$/\2\t0\t\1\t-1/p' > "$_apks"
+  _now=$(date +%s 2>/dev/null); case "$_now" in ''|*[!0-9]*) _now=0 ;; esac
+  awk -v apkfile="$_apks" -v cachefile="$_al_cache" -v now="$_now" '
+    BEGIN {
+      while ((getline line < apkfile) > 0) {
+        n = split(line, a, "\t")
+        if (n >= 3 && a[3] != "") apk[a[1]] = a[3]
+      }
+      close(apkfile)
+      while ((getline line < cachefile) > 0) {
+        n = split(line, a, "\t")
+        if (n >= 3) { capk[a[1]] = a[2]; epoch[a[1]] = a[3]; lab[a[1]] = (n >= 4 ? a[4] : "") }
+      }
+      close(cachefile)
+    }
+    function need(pkg,   age) {
+      if (!(pkg in epoch) || capk[pkg] != apk[pkg]) return 1
+      age = now - epoch[pkg]
+      if (lab[pkg] == "" && age >= 600) return 1
+      if (lab[pkg] != "" && age >= 604800) return 1
+      return 0
+    }
+    # r21: 全量含系统应用。cmd -f 有结果时以它为准 (系统+普通全包),
+    # packages.list 只作 cmd 被拦时的回退名单。
+    { if (!seen[$1]++) listed[$1] = 1 }
+    END {
+      any = 0; for (k in apk) { any = 1; break }
+      if (any) { for (k in apk) if (need(k)) print k "\t" apk[k] }
+      else { for (k in listed) if ((k in apk) && need(k)) print k "\t" apk[k] }
+    }
+  ' "$_pl" > "$_todo" 2>/dev/null
+  rm -f "$_apks"
+  _total=$(wc -l < "$_todo" 2>/dev/null); _total=$(printf '%s' "$_total" | tr -d ' ')
+  case "$_total" in ''|*[!0-9]*) _total=0 ;; esac
+  if [ "$_total" -eq 0 ]; then rm -f "$_todo"; rmdir "$_lock" 2>/dev/null; return 0; fi
+  echo "$(nora_now 2>/dev/null) app-labels: 全量解析 $_total 个应用名（增量）" >> "$DATA/daemon.log" 2>/dev/null
+  # r24: 用户应用 (/data/app) 优先解析, 系统应用延后; 4 并行分片。
+  _sorted="$DATA/.app_labels.sorted.$$"
+  awk -F '\t' '{ print (($2 ~ /^\/data\/app\//) ? 0 : 1) "\t" $0 }' "$_todo" 2>/dev/null \
+    | sort -t"$(printf '\t')" -k1,1n | cut -f2- > "$_sorted" 2>/dev/null
+  [ -s "$_sorted" ] && mv "$_sorted" "$_todo" 2>/dev/null; rm -f "$_sorted"
+  _flush_batch_file() {
+    # $1=batch 文件; 合并进缓存, merge 锁串行化 (并行 worker 共用)
+    [ -s "$1" ] || return 0
+    _ml="$DATA/.app_labels.merge.lockdir"; _try=0
+    while ! mkdir "$_ml" 2>/dev/null; do
+      _try=$((_try + 1)); [ "$_try" -gt 200 ] && return 0
+      sleep 0.1 2>/dev/null || sleep 1
+    done
+    _merged="$1.merged"
+    awk -F '\t' -v batchfile="$1" '
+      BEGIN { while ((getline line < batchfile) > 0) { n = split(line, a, "\t"); if (n >= 1) { repl[a[1]] = line; blab[a[1]] = (n >= 4 ? a[4] : "") } } close(batchfile) }
+      # r26: 新解析为空不许覆盖旧的好名字 (r25 目录 bug 把缓存全冲成空)
+      ($1 in repl) && blab[$1] == "" && $4 != "" { print; delete repl[$1]; next }
+      !($1 in repl) { print }
+      END { for (k in repl) print repl[k] }
+    ' "$_al_cache" > "$_merged" 2>/dev/null && mv "$_merged" "$_al_cache" 2>/dev/null
+    rm -f "$_merged"; : > "$1"
+    rmdir "$_ml" 2>/dev/null
+  }
+  _label_worker() {
+    # $1=分片文件 $2=batch 文件
+    _w_done=0
+    while IFS="$(printf '\t')" read -r _pkg _apk; do
+      [ -n "$_pkg" ] && [ -n "$_apk" ] || continue
+      if command -v timeout >/dev/null 2>&1; then
+        _label=$(timeout 3 "$_al_bin" app-label "$_apk" 2>/dev/null </dev/null | head -n 1)
+      else
+        _label=$("$_al_bin" app-label "$_apk" 2>/dev/null </dev/null | head -n 1)
+      fi
+      _label=$(printf '%s' "$_label" | tr '\t\r\n' '   ' | cut -c 1-120)
+      _now=$(date +%s 2>/dev/null); case "$_now" in ''|*[!0-9]*) _now=0 ;; esac
+      printf '%s\t%s\t%s\t%s\n' "$_pkg" "$_apk" "$_now" "$_label" >> "$2"
+      _w_done=$((_w_done + 1))
+      [ $((_w_done % 20)) -eq 0 ] && _flush_batch_file "$2"
+    done < "$1"
+    _flush_batch_file "$2"
+  }
+  # r25: 守护进程内 8 并行批量解析, 一次 spawn 全量 (旧版逐个 spawn)
+  _batch="$DATA/.app_labels.batch.$$"; : > "$_batch"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 180 "$_al_bin" app-labels-batch < "$_todo" > "$_batch" 2>/dev/null
+  else
+    "$_al_bin" app-labels-batch < "$_todo" > "$_batch" 2>/dev/null
+  fi
+  # 批量没输出 (旧守护) 回退逐个
+  if [ ! -s "$_batch" ]; then
+    while IFS="$(printf '\t')" read -r _pkg _apk; do
+      [ -n "$_pkg" ] && [ -n "$_apk" ] || continue
+      _label=$("$_al_bin" app-label "$_apk" 2>/dev/null </dev/null | head -n 1)
+      printf '%s\t%s\t%s\t%s\n' "$_pkg" "$_apk" "$_now" "$_label" >> "$_batch"
+    done < "$_todo"
+  fi
+  _flush_batch_file "$_batch"; rm -f "$_batch"
+  _done=$_total
+  rm -f "$_todo"
+  rmdir "$_lock" 2>/dev/null
+  echo "$(nora_now 2>/dev/null) app-labels: 解析完成 $_done 个" >> "$DATA/daemon.log" 2>/dev/null
+  return 0
+}
+app_labels_warm_bg() {
+  # 面板触发: 有缺名才后台拉起, 不卡返回。锁在=已在跑。
+  [ -d "$DATA/.app_labels.lockdir" ] && return 0
+  nora_detach nice -n 10 sh "$MODDIR/adblock.sh" app-labels-warm
+}
+
 sec_recent() {
   # 数据源 blocked_stats (域名 次数 时间 来源uid, fix54r54 第4列 uid;
   # 旧格式无 uid 为 0)。输出 tab 分隔 (应用名可含空格):
@@ -2377,18 +3774,25 @@ sec_recent() {
   stats="$DATA/blocked_stats"
   [ -f "$stats" ] || return 0
   _rn=${1:-30}; case "$_rn" in ''|*[!0-9]*) _rn=30 ;; esac
-  _pl=${NORA_PACKAGES_LIST:-/data/system/packages.list}
-  [ -f "$_pl" ] || _pl=/dev/null
   _al_cache="$DATA/app_labels.tsv"
   [ -f "$_al_cache" ] || _al_cache=/dev/null
+  # r32: 与 app-list 完全同源 (packages.xml uid/分类 + 中文名缓存)
+  _apps_tmp="$DATA/.apps_recent.$$"; _apks_tmp="$DATA/.apps_recent_apks.$$"
+  apps_collect_tmp "$_apps_tmp"
+  packages_xml_tmp > "$_apks_tmp" 2>/dev/null
   _recent_awk() {
-    awk -F '\t' -v plfile="$_pl" -v cachefile="$_al_cache" -v lim="$_rn" '
+    awk -F '\t' -v plfile="$_apps_tmp" -v apkfile="$_apks_tmp" -v cachefile="$_al_cache" -v lim="$_rn" '
       BEGIN {
         while ((getline line < plfile) > 0) {
-          n = split(line, a, " ")
-          if (n >= 2 && (!(a[2] in pkg) || pkg[a[2]] ~ /^com\.android\./)) pkg[a[2]] = a[1]
+          n = split(line, a, "\t")
+          if (n >= 2 && a[2] ~ /^[0-9]+$/ && (!(a[2] in pkg) || pkg[a[2]] ~ /^com\.android\./)) pkg[a[2]] = a[1]
         }
         close(plfile)
+        while ((getline line < apkfile) > 0) {
+          n = split(line, a, "\t")
+          if (n >= 4) pflags[a[1]] = a[4] + 0
+        }
+        close(apkfile)
         while ((getline line < cachefile) > 0) {
           n = split(line, a, "\t")
           if (n >= 4) label[a[1]] = a[4]
@@ -2402,7 +3806,13 @@ sec_recent() {
         if (++c > lim) exit
         uid = (n >= 4 ? f[4] : 0)
         p = (uid in pkg) ? pkg[uid] : "-"
-        printf "%s\t%s\t%s\t%s\t%s\t%s\n", f[1], f[2], (n >= 3 ? f[3] : 0), uid, p, (p in label ? label[p] : "")
+        # 双开等副用户 uid=user*100000+appId, 精确映射缺失时按 appId 回退
+        if (p == "-" && uid >= 100000 && (uid % 100000) in pkg) p = pkg[uid % 100000]
+        # 分类与 app-list 同一规则: 双开归用户, FLAG_SYSTEM 为准
+        if (uid >= 100000) cat = "user"
+        else if (p in pflags) cat = (int(pflags[p]) % 2 == 1) ? "system" : "user"
+        else cat = (uid < 10000 ? "system" : "user")
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", f[1], f[2], (n >= 3 ? f[3] : 0), uid, p, (p in label ? label[p] : ""), cat
       }
     ' "$stats" 2>/dev/null
   }
@@ -2418,10 +3828,10 @@ sec_recent() {
       }
       close(cachefile)
     }
-    $4 >= 10000 && $5 != "-" && !seen[$5]++ {
+    $5 != "-" && !seen[$5]++ {
       if (!($5 in epoch)) { print $5; next }
       age = now - epoch[$5]
-      if (lab[$5] == "" && age >= 86400) print $5
+      if (lab[$5] == "" && age >= 600) print $5
       else if (lab[$5] != "" && age >= 604800) print $5
     }
   ' | head -n 8)
@@ -2435,6 +3845,9 @@ sec_recent() {
       _rows=$(_recent_awk)
     fi
   fi
+  rm -f "$_apps_tmp" "$_apks_tmp"
+  # 还有缺名的包就后台全量补缓存, 下次打开全有真实名
+  printf '%s\n' "$_rows" | awk -F '\t' '$5 != "-" && $6 == "" {f=1} END {exit !f}' && app_labels_warm_bg
   [ -n "$_rows" ] && printf '%s\n' "$_rows"
   return 0
 }
@@ -2475,8 +3888,14 @@ sec_sources_status() {
 
 sec_daemon_state() {
   # 诊断用：pidfile 版本、二进制版本、是不是当前进程、最新启动行。
+  # r62: binary_version 空（.binver 缺失/过期且 NO_EXEC 不 spawn）
+  # 回退 module_version 并标注来源，空字段不再让面板判失败；
+  # 守护未运行时其余字段为空是正常状态，running=0 明示。
+  _dsv_bv=$(binary_version); _dsv_src=cache
+  if [ -z "$_dsv_bv" ]; then _dsv_bv=$(module_version); _dsv_src=module_fallback; fi
   echo "pidfile_version=$(pidfile_version)"
-  echo "binary_version=$(binary_version)"
+  echo "binary_version=$_dsv_bv"
+  echo "binary_version_source=$_dsv_src"
   echo "pid=$(pidfile_pid)"
   if current_daemon_ok; then echo "current=1"; else echo "current=0"; fi
   echo "latest_log_version=$(latest_started_version)"
@@ -2498,6 +3917,8 @@ sec_daemon_state() {
     echo "uptime="
   fi
   if is_running; then echo "running=1"; else echo "running=0"; fi
+  # r52: root 模式 (越狱/LKM/GKI/Magisk/APatch)
+  nora_root_info
 }
 
 sec_get_observe() {
@@ -2539,6 +3960,11 @@ sec_observe_brief() {
   # （≈8 KB），前端不再聚合、不再逐行解析 1500 行。
   # 输出：rows=<解析到的行数> / b=<小时>;t=<该小时总次数>
   #       r=<小时>;d=<域名>;c=<次数>;u=<uid>;p=<包名>
+  # r30: 小时判定/拦截 (与分层同源) 随 observe 一起出, 图表拦截率用它;
+  # observe 文件被升级清掉时小时统计还在, 总数与层级对得上。
+  if [ -f "$DATA/hour_stats.tsv" ]; then
+    awk -F"$(printf '\t')" 'NF==3 { printf "h=%s;j=%d;b=%d\n", $1, $2, $3 }' "$DATA/hour_stats.tsv" 2>/dev/null
+  fi
   [ -f "$DATA/block_observe.tsv" ] || { echo "rows=0"; return 0; }
   _pl=/data/system/packages.list
   [ -f "$_pl" ] || _pl=/dev/null
@@ -2560,7 +3986,7 @@ sec_observe_brief() {
       tot[h] += c
       k = h SUBSEP d
       cnt[k] += c
-      if (!(k in ku)) ku[k] = u
+      if (!(k in ku) || (ku[k] + 0 == 0 && u + 0 > 0)) ku[k] = u
     }
     END {
       printf "rows=%d\n", rows
@@ -2584,7 +4010,7 @@ sec_observe_brief() {
 }
 
 sec_appeals() {
-  tail -n 500 "$DATA/appeals.log" 2>/dev/null </dev/null
+  tail -n 500 "$DATA/appeals.log" 2>/dev/null </dev/null || true
 }
 
 sec_conn_log() {
@@ -2597,7 +4023,13 @@ sec_conn_log() {
 
 # fix54r11: 写操作清 panel core 缓存，下一次取数必是新值。
 case "$1" in
-  panel-data|panel-probe|panel-log|status|status-slow-refresh|iprev-status|iprev-diag|diag|get-*|*-status|*-check|recent|top|log|conn-log) ;;
+  # r69: 后台维护/只读命令不清面板缓存。旧版 ensure/iprev-guard/
+  # minute-tick 等不在豁免表，service 每 5 秒 ensure 一次就删一次
+  # .panel_core.cache（diag1734 只剩 .ts、缓存文件不存在），面板
+  # 每轮打开都同步重算 status 2 秒，stale-while-revalidate 永不命中。
+  panel-data|panel-probe|panel-log|status|status-fast|status-slow-refresh|iprev-status|iprev-diag|diag|get-*|*-status|*-check|recent|top|log|conn-log|appeals|app-list|\
+  ensure|ensure-all|iprev-guard|iprev-tick|iprev-ensure|minute-tick|lists-ensure|daemon-shield|ipblk-status-refresh|counts-rebuild|counts|\
+  private-dns-auto-tick|wifi-captive-tick|root-mode|daemon-state|boot|dot-source|app-labels-warm|doh-watch|sources-status|sources-progress|probe-sources-poll|update-rules-state) ;;
   *) rm -f "$DATA/.panel_core.cache" "$DATA/.panel_tools.cache" 2>/dev/null ;;
 esac
 
@@ -2688,7 +4120,7 @@ diag-export)
   # fix54r2: conn/observe/doh_watch 日志含上网痕迹，默认不导出，
   # --with-lists（或 --with-logs）才带（审查 P2）。
   [ "$2" = "--with-logs" ] && _with=1
-  _ts=$(date +%Y%m%d-%H%M%S 2>/dev/null)
+  _ts=$(date +%Y%m%d-%H%M 2>/dev/null)
   _out=/sdcard/Download
   [ -d "$_out" ] || _out=/storage/emulated/0/Download
   [ -d "$_out" ] || _out=/data/local/tmp
@@ -2702,8 +4134,8 @@ diag-export)
   cp -f "$DATA/config" "$DATA/counts.env" "$DATA/rules.env" "$DATA/doh_state.txt" "$_tmp/" 2>/dev/null
   head -100 "$DATA/blocked_stats" > "$_tmp/blocked_stats.head" 2>/dev/null
   [ "$_with" = "1" ] && head -300 "$DATA/doh_watch.log" > "$_tmp/doh_watch.log.head" 2>/dev/null
-  { echo "# mangle"; iptables -w 5 -t mangle -S NORA_ADBLOCK 2>/dev/null; echo "# filter"; iptables -w 5 -t filter -S NORA_ADBLOCK_REJ 2>/dev/null; } > "$_tmp/iptables.v4.txt"
-  { echo "# mangle"; ip6tables -w 5 -t mangle -S NORA_ADBLOCK 2>/dev/null; echo "# filter"; ip6tables -w 5 -t filter -S NORA_ADBLOCK_REJ 2>/dev/null; } > "$_tmp/iptables.v6.txt"
+  { echo "# mangle"; iptables -w 5 -t mangle -S NORA_ADBLOCK 2>/dev/null; echo "# mangle INPUT (r44)"; iptables -w 5 -t mangle -S NORA_ADBLOCK_IN 2>/dev/null; echo "# filter"; iptables -w 5 -t filter -S NORA_ADBLOCK_REJ 2>/dev/null; } > "$_tmp/iptables.v4.txt"
+  { echo "# mangle"; ip6tables -w 5 -t mangle -S NORA_ADBLOCK 2>/dev/null; echo "# mangle INPUT (r44)"; ip6tables -w 5 -t mangle -S NORA_ADBLOCK_IN 2>/dev/null; echo "# filter"; ip6tables -w 5 -t filter -S NORA_ADBLOCK_REJ 2>/dev/null; } > "$_tmp/iptables.v6.txt"
   # 诊断要能看到 OUTPUT 跳转在不在、计数器多少：只导出自建链的 -S 看不见
   # 这个缺口（1.3.2 真机包就是这么漏掉的）。
   { echo "# OUTPUT v4"; iptables -w 5 -S OUTPUT 2>/dev/null; echo "# OUTPUT v6"; ip6tables -w 5 -S OUTPUT 2>/dev/null; } > "$_tmp/iptables.output.txt"
@@ -2753,6 +4185,8 @@ diag-export)
     echo "android=$(getprop ro.build.version.release 2>/dev/null) sdk=$(getprop ro.build.version.sdk 2>/dev/null) model=$(getprop ro.product.model 2>/dev/null)"
     echo "fingerprint=$(getprop ro.build.fingerprint 2>/dev/null)"
     df -h /data 2>/dev/null | tail -n 1
+    echo "daemon_ps=$(ps -A -o pid,etime,time,rss,comm 2>/dev/null | grep nora-adblockd | head -n 1)"
+    echo "battery=$(dumpsys battery 2>/dev/null | grep -E 'level|status' | tr '\n' ' ')"
   } > "$_tmp/env.txt" 2>/dev/null
   {
     for _f in cloud_status.txt cloud_progress.txt rules_sync.state rule_sources.txt .src_last_ok ipblock.state ipblock.apply ipblock.backend boxproxy.state; do
@@ -2767,13 +4201,15 @@ diag-export)
     echo "== modules"; ls -la /data/adb/modules/ 2>/dev/null
     echo "== modules_update"; ls -la /data/adb/modules_update/ 2>/dev/null
     echo "== modules_update/nora_adblock"; ls -la /data/adb/modules_update/nora_adblock/ 2>/dev/null
-    echo "== restore backup"; ls -la /data/adb/.nora_adblock_restore/ /data/adb/.nora_adblock_restore/module/ 2>/dev/null
     echo "== post-fs-data.d"; ls -la /data/adb/post-fs-data.d/ 2>/dev/null
     echo "== service.d"; ls -la /data/adb/service.d/ 2>/dev/null
   } > "$_tmp/dirs.txt" 2>/dev/null
   {
     echo "private_dns_mode=$(settings get global private_dns_mode 2>/dev/null)"
     echo "private_dns_specifier=$(settings get global private_dns_specifier 2>/dev/null)"
+    for _cp_key in captive_portal_mode captive_portal_use_https captive_portal_detection_enabled captive_portal_server captive_portal_http_url captive_portal_https_url captive_portal_fallback_url captive_portal_other_fallback_urls; do
+      echo "$_cp_key=$(settings get global $_cp_key 2>/dev/null)"
+    done
     echo "== ip addr"; ip addr 2>/dev/null | head -n 60
     echo "== ip route"; ip route 2>/dev/null | head -n 30
     echo "== ip -6 route"; ip -6 route 2>/dev/null | head -n 30
@@ -2783,9 +4219,180 @@ diag-export)
   for _l in panel.log panel_perf.log ipblock.log update-rules.log install.log daemon.stderr migrate.log conn.log appeals.log; do
     [ -f "$DATA/$_l" ] && tail -c 100000 "$DATA/$_l" > "$_tmp/$_l.tail" 2>/dev/null
   done
-  # fix54r2: 导出文件名加随机后缀，同秒两次导出不再互相覆盖，
-  # 也不让别的 App 预占同名文件（审查 P2）。
-  _tar="$_out/nora-diag-$_ts-$(nora_rand_token).tar.gz"
+  # r46: 诊断全面化。专项文件 + SUMMARY.txt 一页结论（正常/异常/未知，
+  # 缺失不报成功）。不含守护 CPU/耗电测量。
+  _dkv() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }
+  # 各引擎判定/拦截（含 CNAME/SVCB/ECH 子层）
+  {
+    for _ly in dns sni quic doh cname svcb ech; do
+      echo "layer_$_ly judged=$(_dkv "$_tmp/status.txt" layer_${_ly}_judged) blocked=$(_dkv "$_tmp/status.txt" layer_${_ly}_blocked) rate=$(_dkv "$_tmp/status.txt" layer_${_ly}_rate) avg_us=$(_dkv "$_tmp/status.txt" layer_${_ly}_avg_us)"
+    done
+    echo "today judged=$(_dkv "$_tmp/status.txt" today_judged) blocked=$(_dkv "$_tmp/status.txt" today_total) rate=$(_dkv "$_tmp/status.txt" today_rate) unique=$(_dkv "$_tmp/status.txt" today_unique)"
+    echo "ipblk mode=$(_dkv "$_tmp/status.txt" ipblk_mode) backend=$(_dkv "$_tmp/status.txt" ipblk_backend) applied=$(_dkv "$_tmp/status.txt" applied_total) pkt4=$(_dkv "$_tmp/status.txt" ipblk_pkt4) pkt6=$(_dkv "$_tmp/status.txt" ipblk_pkt6) apply_ok=$(_dkv "$_tmp/status.txt" apply_ok)"
+  } > "$_tmp/engines.txt" 2>/dev/null
+  # NFQUEUE 队列与丢包
+  {
+    echo "queue_0_drops=$(_dkv "$_tmp/status.txt" queue_0_drops)"
+    echo "queue_1_drops=$(_dkv "$_tmp/status.txt" queue_1_drops)"
+    echo "verdict_fail=$(_dkv "$_tmp/status.txt" verdict_fail)"
+    echo "== /proc/net/netfilter/nfnetlink_queue (queue peerid backlog? ...)"
+    cat "$_tmp/nfnetlink_queue.txt" 2>/dev/null
+  } > "$_tmp/queues.txt" 2>/dev/null
+  # iptables INPUT/IP 链计数（OUTPUT 与自建链计数已有文件）
+  { echo "# INPUT v4"; iptables -w 5 -t mangle -L NORA_ADBLOCK_IN -v -n 2>/dev/null; echo "# IP v4"; iptables -w 5 -L NORA_AD_IP -v -n 2>/dev/null; echo "# APP_UID v4"; iptables -w 5 -t filter -L NORA_APP_UID -v -n 2>/dev/null; echo "# REJ v4"; iptables -w 5 -t filter -L NORA_ADBLOCK_REJ -v -n 2>/dev/null; } >> "$_tmp/iptables.counters.v4.txt" 2>/dev/null
+  { echo "# INPUT v6"; ip6tables -w 5 -t mangle -L NORA_ADBLOCK_IN -v -n 2>/dev/null; echo "# IP v6"; ip6tables -w 5 -L NORA_AD_IP6 -v -n 2>/dev/null; echo "# APP_UID v6"; ip6tables -w 5 -t filter -L NORA_APP_UID6 -v -n 2>/dev/null; echo "# REJ v6"; ip6tables -w 5 -t filter -L NORA_ADBLOCK_REJ -v -n 2>/dev/null; } >> "$_tmp/iptables.counters.v6.txt" 2>/dev/null
+  # Box 进程与模式线索
+  {
+    echo "boxproxy=$(_dkv "$_tmp/status.txt" boxproxy) proxy_uid=$(_dkv "$_tmp/status.txt" proxy_uid) exemptions=$(_dkv "$_tmp/status.txt" exemptions)"
+    echo "== box/mihomo proc"
+    for _p in /proc/[0-9]*/cmdline; do
+      _c=$(tr '\0' ' ' < "$_p" 2>/dev/null)
+      case "$_c" in *boxproxy*|*mihomo*) echo "${_p} $_c" ;; esac
+    done
+    echo "== tun ifaces"; ip -o link show 2>/dev/null | grep -iE 'tun|clash|box' | head -n 10
+    echo "== boxproxy.state"; cat "$DATA/boxproxy.state" 2>/dev/null
+  } > "$_tmp/box.txt" 2>/dev/null
+  # 云端各源状态与条数对齐
+  {
+    echo "cloud_status=$(_dkv "$_tmp/status.txt" cloud_status) updated=$(_dkv "$_tmp/status.txt" cloud_updated)"
+    echo "sources_ok=$(_dkv "$DATA/cloud_status.txt" sources_ok) sources_fail=$(_dkv "$DATA/cloud_status.txt" sources_fail) sources_total=$(_dkv "$DATA/cloud_status.txt" sources_total)"
+    echo "cloud_block_pure=$(_dkv "$DATA/cloud_status.txt" cloud_block) wild=$(_dkv "$DATA/cloud_status.txt" cloud_block_wild)"
+    echo "cloud_allow_pure=$(_dkv "$DATA/cloud_status.txt" cloud_allow) wild=$(_dkv "$DATA/cloud_status.txt" cloud_allow_wild)"
+    echo "disk_block=$(_dkv "$DATA/cloud_status.txt" disk_block) disk_allow=$(_dkv "$DATA/cloud_status.txt" disk_allow)"
+    echo "panel_cloud_rules=$(_dkv "$_tmp/status.txt" cloud_rules) panel_cloud_whitelist=$(_dkv "$_tmp/status.txt" cloud_whitelist)"
+    echo "doh=$(_dkv "$DATA/cloud_status.txt" cloud_doh) doh_sync=$(_dkv "$DATA/cloud_status.txt" doh_sync) doh_nets=$(_dkv "$DATA/cloud_status.txt" cloud_doh_nets) doh_nets_sync=$(_dkv "$DATA/cloud_status.txt" doh_nets_sync)"
+    echo "rules_sync_ok=$(_dkv "$_tmp/status.txt" rules_sync_ok) sync_cloud=$(_dkv "$_tmp/status.txt" rules_sync_cloud) sync_local=$(_dkv "$_tmp/status.txt" rules_sync_local)"
+    echo "== rule_sources.txt"; cat "$DATA/rule_sources.txt" 2>/dev/null
+    echo "== .src_last_ok"; cat "$DATA/.src_last_ok" 2>/dev/null
+  } > "$_tmp/cloud-sources.txt" 2>/dev/null
+  # 按应用规则与同步域名数。r60: 不带包名也恒含有效 allow/block
+  # uid 清单（同 uid 末行胜、uid>=10000，与 ipblk 入口/专用链同口径），
+  # 共享/双开计数与 uid 链在位情况一并给出，诊断能直接核对生效面。
+  {
+    echo "app_rules_total=$(_dkv "$_tmp/status.txt" app_rules)"
+    _ar_eff=$(awk -F'[ \t]+' '{ sub(/\r$/, "", $3) } $1 ~ /^#/ || NF < 3 { next } $2 !~ /^[0-9]+$/ || $2 + 0 < 10000 { next } $3 != "allow" && $3 != "block" { next } { m[$2 + 0] = $3; rows++ } END { for (u in m) print u, m[u] }' "$DATA/app_rules.tsv" 2>/dev/null | sort -n)
+    echo "app_allow_uids=$(printf '%s\n' "$_ar_eff" | awk '$2=="allow"{printf "%s%s", (n++ ? "," : ""), $1}')"
+    echo "app_block_uids=$(printf '%s\n' "$_ar_eff" | awk '$2=="block"{printf "%s%s", (n++ ? "," : ""), $1}')"
+    echo "app_allow=$(printf '%s\n' "$_ar_eff" | grep -c ' allow$') app_block=$(printf '%s\n' "$_ar_eff" | grep -c ' block$')"
+    echo "app_shared_uids=$(awk -F'[ \t]+' 'NF >= 3 && $2 ~ /^[0-9]+$/ && !seen[$1 SUBSEP $2]++ { c[$2]++ } END { for (u in c) if (c[u] > 1) printf "%s%s(%d包)", (n++ ? "," : ""), u, c[u] }' "$DATA/app_rules.tsv" 2>/dev/null)"
+    echo "app_dual_uids=$(printf '%s\n' "$_ar_eff" | awk '$1 >= 100000 { printf "%s%s(user%d)", (n++ ? "," : ""), $1, int($1 / 100000) }')"
+    echo "app_uid_chain4_jump=$(iptables -w 5 -t filter -C OUTPUT -j NORA_APP_UID >/dev/null 2>&1 && echo 1 || echo 0) app_uid_chain6_jump=$(ip6tables -w 5 -t filter -C OUTPUT -j NORA_APP_UID6 >/dev/null 2>&1 && echo 1 || echo 0)"
+    echo "app_allow_domains=$(grep -cvE '^[[:space:]]*(#|$)' "$DATA/app_allow_domains.txt" 2>/dev/null)"
+    echo "app_domains_learned=$(wc -l < "$DATA/app_domains.tsv" 2>/dev/null)"
+    echo "== app_allow_sync.tsv (uid 包名 同步域名数)"; cat "$DATA/app_allow_sync.tsv" 2>/dev/null
+    [ "$_with" = "1" ] && { echo "== app_rules.tsv"; cat "$DATA/app_rules.tsv" 2>/dev/null; }
+  } > "$_tmp/app-rules.txt" 2>/dev/null
+  cp -f "$DATA/hour_stats.tsv" "$_tmp/hour_stats.tsv" 2>/dev/null
+  # 最近拦截 Top（blocked.log 有数据才算，logging 关时明说无数据）
+  {
+    if [ -s "$_tmp/blocked.log.tail" ]; then
+      awk '{print $3}' "$_tmp/blocked.log.tail" 2>/dev/null | grep -E '\.' | sort | uniq -c | sort -rn | head -n 30
+    else
+      echo "无数据：blocked.log 为空（logging=$(_dkv "$_tmp/status.txt" logging)）"
+    fi
+  } > "$_tmp/recent-top.txt" 2>/dev/null
+  # 日志错误摘要（r47: fail=0/sources_fail=0 等零值行不是错误，过滤掉）
+  _err_lines() {
+    grep -iE 'error|fail|panic|fatal' "$1" 2>/dev/null \
+      | grep -viE '(fail|failed|failure|error|errors)[=:][[:space:]]*0([^0-9]|$)|no errors?([^a-z]|$)|(^|[^0-9])0 errors?'
+  }
+  {
+    for _l in daemon.log.tail daemon.stderr.tail panel.log.tail ipblock.log.tail update-rules.log.tail install.log.tail; do
+      [ -f "$_tmp/$_l" ] || continue
+      echo "== $_l errors=$(_err_lines "$_tmp/$_l" | wc -l)"
+      _err_lines "$_tmp/$_l" | tail -n 10
+    done
+  } > "$_tmp/errors.txt" 2>/dev/null
+  # SUMMARY.txt 一页结论
+  {
+    _st="$_tmp/status.txt"
+    echo "nora-adblockd 诊断摘要 $(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
+    echo "版本 module=$(_dkv "$_st" module_version) running=$(_dkv "$_st" running_version) daemon_pid=$(_dkv "$_st" daemon_pid)"
+    echo "root 模式 mode=$(_dkv "$_st" root_mode) manager=$(_dkv "$_st" root_manager) persistent=$(_dkv "$_st" root_persistent) reason=$(_dkv "$_st" root_mode_reason) locked=$(_dkv "$_st" root_boot_locked)"
+    # r63: 越狱待生效/双轨进 SUMMARY，一眼定性
+    if [ "$(_dkv "$_st" update_pending)" = "1" ]; then
+      if [ "$(_dkv "$_st" root_mode)" = "jailbreak" ]; then
+        echo "[异常] 新版待软重启生效 pending_version_code=$(_dkv "$_st" pending_version_code) 当前=$(_dkv "$_st" module_version_code)（不要完整重启）"
+      else
+        echo "[异常] 新版待重启生效 pending_version_code=$(_dkv "$_st" pending_version_code) 当前=$(_dkv "$_st" module_version_code)"
+      fi
+    fi
+    [ -d /data/adb/nora_adblock_temproot ] && echo "[未知] temproot 独立轨目录存在（双轨检查：守护归属见 process.txt）"
+    [ "$(_dkv "$_st" root_mode)" = "jailbreak" ] && echo "[未知] 越狱模式：完整重启后临时 root 失效，需重跑临时 root 再软重启"
+    case "$(_dkv "$_st" running):$(_dkv "$_st" state_class)" in
+      1:running) echo "[正常] 守护运行中，状态 running" ;;
+      1:hijacked) echo "[正常] 守护运行中，状态 hijacked（DNS 劫持拦截态）" ;;
+      1:*) echo "[异常] 守护在跑但状态=$(_dkv "$_st" state_class)（总开关=$(_dkv "$_st" enabled)）" ;;
+      *) echo "[异常] 守护未运行 running=$(_dkv "$_st" running)" ;;
+    esac
+    case "$(_dkv "$_st" rules_ok)" in
+      1) echo "[正常] 规则加载 rules=$(_dkv "$_st" rules) whitelist=$(_dkv "$_st" whitelist)" ;;
+      "") echo "[未知] 规则状态缺失" ;;
+      *) echo "[异常] 规则加载失败 reason=$(_dkv "$_st" rules_reason)" ;;
+    esac
+    case "$(_dkv "$_st" cloud_status):$(_dkv "$DATA/cloud_status.txt" sources_fail)" in
+      ok:0) echo "[正常] 云端更新 ok，源全通，更新于 $(_dkv "$_st" cloud_updated)" ;;
+      ok:*) echo "[异常] 云端 ok 但有源失败 sources_fail=$(_dkv "$DATA/cloud_status.txt" sources_fail)" ;;
+      "") echo "[未知] 云端状态缺失" ;;
+      *) echo "[异常] 云端状态=$(_dkv "$_st" cloud_status) error=$(_dkv "$_st" cloud_error)" ;;
+    esac
+    echo "条数对齐 云端黑=$(_dkv "$DATA/cloud_status.txt" cloud_block)+通配$(_dkv "$DATA/cloud_status.txt" cloud_block_wild) 云端白=$(_dkv "$DATA/cloud_status.txt" cloud_allow)+通配$(_dkv "$DATA/cloud_status.txt" cloud_allow_wild) 磁盘黑=$(_dkv "$DATA/cloud_status.txt" disk_block) 磁盘白=$(_dkv "$DATA/cloud_status.txt" disk_allow) DoH=$(_dkv "$DATA/cloud_status.txt" cloud_doh) DoH-IP=$(_dkv "$DATA/cloud_status.txt" cloud_doh_nets)"
+    for _ly in dns sni quic doh cname svcb ech; do
+      _j=$(_dkv "$_st" layer_${_ly}_judged); _b=$(_dkv "$_st" layer_${_ly}_blocked)
+      case "$_j" in
+        "") echo "[未知] 引擎 $_ly 无计数数据" ;;
+        0) echo "[未知] 引擎 $_ly 今日判定 0（今日窗口自零点起；凌晨诊断窗口短，队列累计包数见 queues.txt）" ;;
+        *) echo "[正常] 引擎 $_ly 判定 $_j 拦截 $_b" ;;
+      esac
+    done
+    case "$(_dkv "$_st" ipblk_mode):$(_dkv "$_st" apply_ok)" in
+      0:*) echo "[未知] IP 层档位 0（关闭）" ;;
+      *:1) echo "[正常] IP 层档位 $(_dkv "$_st" ipblk_mode) 后端 $(_dkv "$_st" ipblk_backend) 生效 $(_dkv "$_st" applied_total) 条" ;;
+      *) echo "[异常] IP 层档位 $(_dkv "$_st" ipblk_mode) apply_ok=$(_dkv "$_st" apply_ok) error=$(_dkv "$_st" apply_error)" ;;
+    esac
+    _qd=$(( $(_dkv "$_st" queue_0_drops) + $(_dkv "$_st" queue_1_drops) )) 2>/dev/null
+    case "$_qd" in
+      0) echo "[正常] NFQUEUE 丢包 0" ;;
+      "") echo "[未知] NFQUEUE 丢包数据缺失" ;;
+      *) echo "[异常] NFQUEUE 丢包 $_qd" ;;
+    esac
+    if grep -q 'NORA_ADBLOCK' "$_tmp/iptables.output.txt" 2>/dev/null; then
+      echo "[正常] iptables OUTPUT 跳转存在"
+    else
+      echo "[异常] iptables OUTPUT 无 NORA_ADBLOCK 跳转（或读取失败，见 iptables.output.txt）"
+    fi
+    case "$(_dkv "$_st" boxproxy)" in
+      present) echo "[正常] Box 进程在跑 uid=$(_dkv "$_st" proxy_uid) 豁免=$(_dkv "$_st" exemptions)（模式见 box.txt）" ;;
+      *) echo "[未知] Box 未检测到（没开或不在跑）" ;;
+    esac
+    _pdm=$(settings get global private_dns_mode 2>/dev/null | tr -d ' \r\n')
+    _pds=$(settings get global private_dns_specifier 2>/dev/null | tr -d ' \r\n')
+    case "$_pdm:$_pds" in
+      opportunistic:|opportunistic:null) echo "[正常] 私人 DNS 自动" ;;
+      *) echo "[异常] 私人 DNS mode=$_pdm specifier=$_pds" ;;
+    esac
+    _cp=$(settings get global captive_portal_http_url 2>/dev/null | tr -d ' \r\n')
+    case "$_cp" in
+      *oppomobile*) echo "[正常] captive portal 探测已切国内直达" ;;
+      "") echo "[未知] captive portal 值缺失/系统默认" ;;
+      *) echo "[未知] captive portal=$_cp（非模块修复值）" ;;
+    esac
+    echo "按应用规则 $(_dkv "$_st" app_rules) 条，同步域名见 app-rules.txt"
+    _ec=$(_err_lines "$_tmp/daemon.log.tail" | wc -l); _ec=$(echo "$_ec" | tr -d ' ')
+    case "$_ec" in
+      0) echo "[正常] daemon.log 无错误行" ;;
+      "") echo "[未知] daemon.log 缺失" ;;
+      *) echo "[异常] daemon.log 错误行 $_ec（见 errors.txt）" ;;
+    esac
+    echo "自检 $(grep -E '^check_' "$_tmp/self-check.txt" 2>/dev/null | tr '\n' ' ')"
+  } > "$_tmp/SUMMARY.txt" 2>/dev/null
+  # r45: 诊断包名简洁化 nora-diag-日期-时分，同分钟重名加序号防覆盖。
+  _tar="$_out/nora-diag-$_ts.tar.gz"
+  _seq=2
+  while [ -e "$_tar" ] || [ -e "${_tar%.gz}" ]; do
+    _tar="$_out/nora-diag-$_ts-$_seq.tar.gz"
+    _seq=$((_seq + 1))
+  done
   if ! tar -czf "$_tar" -C "$_tmp" . 2>/dev/null; then
     _tar="${_tar%.gz}"
     tar -cf "$_tar" -C "$_tmp" . 2>/dev/null || { rm -rf "$_tmp"; echo "error: tar failed"; exit 1; }
@@ -2794,7 +4401,24 @@ diag-export)
   _sha=$(sha256sum "$_tar" 2>/dev/null | awk '{print $1}')
   echo "ok:$_tar sha256:$_sha"
   ;;
-status) sec_status; nora_ipblk_status ;;
+status) sec_status; nora_ipblk_status; exit 0 ;;
+ensure-all) nora_ensure_all; echo ok; exit 0 ;;
+counts-rebuild)
+  # r69: 后台重建 counts.env（status 快取模式发现名单更新时触发，
+  # 不在面板请求里同步扫 15 万行）
+  {
+    printf 'block=%s\nallow=%s\nwild_block=%s\nwild_allow=%s\n' \
+      "$(count_domains "$LISTDIR/blocklist.txt")" \
+      "$(count_domains "$LISTDIR/whitelist.txt")" \
+      "$(count_domains "$LISTDIR/block_wildcard.txt")" \
+      "$(count_domains "$LISTDIR/allow_wildcard.txt")"
+    printf 'user_block=%s\nuser_white=%s\nsafety=%s\ndoh=%s\n' \
+      "$(count_domains "$DATA/user_blocklist.txt")" \
+      "$(count_domains "$DATA/user_whitelist.txt")" \
+      "$(count_domains "$DATA/safety_whitelist.txt")" \
+      "$(count_domains "$DATA/doh_hosts.txt")"
+  } > "$DATA/counts.env.tmp.$$" 2>/dev/null && mv -f "$DATA/counts.env.tmp.$$" "$DATA/counts.env" 2>/dev/null || rm -f "$DATA/counts.env.tmp.$$" 2>/dev/null
+  echo ok; exit 0 ;;
 # fix54r2: top/recent/log 传参（旧版 top 500 参数没传下去，展开全部
 # 最多 20 条，审查 P2）。
 top) sec_top "$2" ;;
@@ -3061,7 +4685,8 @@ probe-sources)
   }
   _build_view "$_psrc"
   if [ ! -s "$_psrc" ]; then echo "error: no rule_sources.txt"; exit 1; fi
-  if ! command -v curl >/dev/null 2>&1; then echo "error: curl not found"; exit 1; fi
+  # 无 curl 不再报错退出：nora_probe_one 走守护内置 probe。
+  nora_curl_usable; nora_builtin_probe_ok
   # r41 自动优先直连：先直连测速，任一线路通就用直连结果；
   # 直连全灭才探代理并经代理重测（旧版代理可用就走代理测速，
   # 与更新直连优先不一致、还白走代理流量）。
@@ -3106,17 +4731,14 @@ probe-sources)
     [ -n "$_pu" ] || continue
     _ps_safe=$(printf '%s' "$_pn" | tr -c 'A-Za-z0-9._-' '_')
     (
-      # fix54r2: 测速查 HTTP 状态（审查 P1-16）：404 响应最快也不能
-      # 当最优线路；非 2xx/3xx 一律记 -1。--proto 限 https 不降级。
-      if [ "$1" = "proxy" ]; then
-        _pres=$(curl -sL --proto =https --proto-redir =https -o /dev/null --connect-timeout 2 -m 3 -r 0-1023 --proxy http://127.0.0.1:7890 -w '%{http_code} %{time_total}' "$_pu" 2>/dev/null)
-      else
-        _pres=$(curl -sL --proto =https --proto-redir =https -o /dev/null --connect-timeout 2 -m 3 -r 0-1023 --noproxy '*' -w '%{http_code} %{time_total}' "$_pu" 2>/dev/null)
-      fi
-      _pcode=${_pres%% *}; _ptime=${_pres##* }
-      case "$_pcode" in 2??|3??) _pms=$(printf '%s' "$_ptime" | awk '{printf "%d", $1*1000}') ;; *) _pms=-1 ;; esac
+      exec </dev/null; nora_close_fds
+      # 双路测速（curl+内置复测，见 nora_probe_one）；诊断
+      # code/rc/via 落 diag 文件，全灭时写 daemon.log 定位。
+      _pres=$(nora_probe_one "$1" "$_pu")
+      _pms=$(printf '%s' "$_pres" | awk '{print $1}')
       case "$_pms" in ''|*[!0-9-]*) _pms=-1 ;; esac
       printf '%s %s\n' "$_pn" "$_pms" > "$_ptmp/ms_${_ps_safe}.txt"
+      printf '%s %s\n' "$_pn" "$_pres" > "$_ptmp/diag_${_ps_safe}.txt"
     ) &
     _ps_pids="$_ps_pids $!"
   done < "$_ptmp/probe_list.txt"
@@ -3129,7 +4751,7 @@ probe-sources)
     _ps_i=0; _ps_pids=""
     for _ps_u in https://cdn.jsdelivr.net/ https://quantil.jsdelivr.net/ https://rules.1006.ccwu.cc/; do
       _ps_i=$((_ps_i + 1))
-      ( curl -s --proto =https --proto-redir =https -o /dev/null --connect-timeout 1 -m 2 --proxy http://127.0.0.1:7890 -w "%{http_code}" "$_ps_u" > "$_ptmp/route_$_ps_i.txt" 2>/dev/null ) &
+      ( exec </dev/null; nora_close_fds; nora_probe_one proxy "$_ps_u" | awk '{print $2}' > "$_ptmp/route_$_ps_i.txt" 2>/dev/null ) &
       _ps_pids="$_ps_pids $!"
     done
     for _ps_p in $_ps_pids; do wait "$_ps_p" 2>/dev/null; done
@@ -3150,6 +4772,14 @@ probe-sources)
   cat "$_ptmp/result.txt" </dev/null
   # r40 结果缓存（10 分钟）：面板重复打开/非强制测速直接回缓存；
   # 同时写 update-rules 的 ms 缓存，面板测完紧接着更新不用重测。
+  # 全线失败绝不写缓存：旧版把一轮全灭（软重启后网络未就绪/
+  # curl 解析器坏）缓存 10 分钟，期间每次更新都复用全 999999
+  # 假死结果、永不重测。任一线通才落缓存。
+  _ps_alive=$(awk '$2>=0{c++} END{print c+0}' "$_ptmp/ms.txt" 2>/dev/null </dev/null)
+  case "$_ps_alive" in ''|*[!0-9]*) _ps_alive=0 ;; esac
+  if [ "$_ps_alive" = "0" ]; then
+    echo "$(nora_now) cloud probe: route=$_ps_route all lines dead diag=[$(cat "$_ptmp"/diag_*.txt 2>/dev/null </dev/null | awk '{printf "%s:ms=%s,code=%s,rc=%s,via=%s,curl_rc=%s ", $1, $2, $3, $4, $5, $6}')]" >> "$DATA/daemon.log" 2>/dev/null
+  else
   _ps_epoch=$(date '+%s' 2>/dev/null); case "$_ps_epoch" in ''|*[!0-9]*) _ps_epoch=0 ;; esac
   { printf '# %s %s\n' "$_ps_epoch" "$_ps_route"; head -c 65536 "$_ptmp/result.txt" </dev/null; } \
     > "$DATA/src_probe_cache.txt.tmp.$$" 2>/dev/null && \
@@ -3159,6 +4789,7 @@ probe-sources)
     awk '{printf "%s %s\n", $1, ($2 < 0 ? 999999 : $2)}' "$_ptmp/ms.txt" 2>/dev/null; } \
     > "$DATA/src_probe_ms_${_ps_route}.cache.tmp.$$" 2>/dev/null && \
     mv "$DATA/src_probe_ms_${_ps_route}.cache.tmp.$$" "$DATA/src_probe_ms_${_ps_route}.cache" 2>/dev/null
+  fi
   rm -rf "$_ptmp" 2>/dev/null
   ;;
 sources-progress)
@@ -3301,6 +4932,20 @@ clear-cloud)
   done
   rm -f "$CLOUD_STATUS"
   rm -f "$DATA/counts.env" # §11：规则清了，计数缓存失效
+  # r61: clear-cloud 标记——旧版清完面板一开 ensure_all 就从
+  # .bak 把名单恢复、service 见 block<100 又自动拉云端，清了
+  # 等于没清。标记在：lists_ensure 不自愈、service 不自动
+  # 更新；手动 update-rules 落盘成功/partial 时清标记。
+  # 备份文件本身保留，供手动恢复。
+  date '+%s' > "$DATA/.cloud_cleared" 2>/dev/null
+  rm -f "$DATA/.cloud_fp" "$DATA/.cloud_fp_block.txt" "$DATA/.cloud_fp_block.wild" \
+        "$DATA/.cloud_fp_allow.txt" "$DATA/.cloud_fp_allow.wild" 2>/dev/null
+  {
+    echo "dirty=0"
+    echo "reason=cleared"
+    echo "synced_at=$(nora_now)"
+    echo "synced_block=0"
+  } > "$DATA/rules_sync.state.tmp.$$" 2>/dev/null && mv "$DATA/rules_sync.state.tmp.$$" "$DATA/rules_sync.state" 2>/dev/null
   echo "$(nora_now) cloud cleared: lists reset to empty placeholders" >> "$DATA/daemon.log" 2>/dev/null
   nora_file_lock_release
   echo "ok"
@@ -3356,15 +5001,25 @@ update-rules-bg)
     esac
   done
   [ "$_bg_expect_src" = "1" ] && { echo "error: --source needs a value"; exit 1; }
-  rm -f "$DATA/update-rules.done" "$DATA/update-rules.log" 2>/dev/null
-  if command -v setsid >/dev/null 2>&1; then
-    setsid sh -c '_m=$1; _log=$2; _done=$3; shift 3; sh "$_m" update-rules "$@" > "$_log" 2>&1; date +%s > "$_done"' \
-      sh "$MODDIR/adblock.sh" "$DATA/update-rules.log" "$DATA/update-rules.done" "$@" </dev/null >/dev/null 2>&1 &
-  else
-    ( sh -c '_m=$1; _log=$2; _done=$3; shift 3; sh "$_m" update-rules "$@" > "$_log" 2>&1; date +%s > "$_done"' \
-      sh "$MODDIR/adblock.sh" "$DATA/update-rules.log" "$DATA/update-rules.done" "$@" </dev/null >/dev/null 2>&1 & )
+  # r61: update-bg 单飞。旧版无锁：连点起多轮，互删 done/log，
+  # 后到者撞 cloud lock 秒退却写 done，面板误判更新完成。
+  # 云端锁 holder 还活着（service/手动更新在跑）同样算 busy，
+  # 不删 done/log、不起新轮。
+  _bg_cloud_holder=$(cat "$DATA/.cloud_update.lock/holder" 2>/dev/null </dev/null)
+  _bg_cloud_pid=${_bg_cloud_holder%% *}
+  case "$_bg_cloud_pid" in ''|*[!0-9]*) _bg_cloud_pid=0 ;; esac
+  if [ "$_bg_cloud_pid" -gt 0 ] && kill -0 "$_bg_cloud_pid" 2>/dev/null; then
+    echo "ok update_started=0 busy=1"
+    exit 0
   fi
-  echo "ok update_started=1 pid=$!"
+  if ! nora_bg_lock_try "$DATA/.update_bg.lock" 900; then
+    echo "ok update_started=0 busy=1"
+    exit 0
+  fi
+  rm -f "$DATA/update-rules.done" "$DATA/update-rules.log" 2>/dev/null
+  nora_detach sh -c '_m=$1; _log=$2; _done=$3; _lock=$4; _tok=$5; shift 5; printf "%s %s %s\n" "$$" "$(date +%s)" "$_tok" > "$_lock/owner" 2>/dev/null; sh "$_m" update-rules "$@" > "$_log" 2>&1; date +%s > "$_done"; _o=$(cat "$_lock/owner" 2>/dev/null); case "$_o" in *" $_tok") rm -rf "$_lock" 2>/dev/null ;; esac' \
+    sh "$MODDIR/adblock.sh" "$DATA/update-rules.log" "$DATA/update-rules.done" "$DATA/.update_bg.lock" "$_bg_lock_token" "$@"
+  echo "ok update_started=1"
   ;;
 update-rules-state)
   if [ -f "$DATA/update-rules.done" ]; then echo "done=1"; else echo "done=0"; fi
@@ -3386,7 +5041,9 @@ probe-sources-bg)
     _bg_now=$(date '+%s' 2>/dev/null)
     case "$_bg_epoch" in ''|*[!0-9]*) _bg_epoch=0 ;; esac
     case "$_bg_now" in ''|*[!0-9]*) _bg_now=0 ;; esac
-    if [ "$_bg_epoch" -gt 0 ] && [ $((_bg_now - _bg_epoch)) -ge 0 ] && [ $((_bg_now - _bg_epoch)) -lt 600 ]; then
+    _bg_alive=$(awk -F"\t" '$4>=0{c++} END{print c+0}' "$DATA/src_probe_cache.txt" 2>/dev/null </dev/null)
+    case "$_bg_alive" in ''|*[!0-9]*) _bg_alive=0 ;; esac
+    if [ "$_bg_alive" -gt 0 ] && [ "$_bg_epoch" -gt 0 ] && [ $((_bg_now - _bg_epoch)) -ge 0 ] && [ $((_bg_now - _bg_epoch)) -lt 600 ]; then
       tail -n +2 "$DATA/src_probe_cache.txt" </dev/null | head -c 65536 > "$DATA/src_probe.txt.tmp.$$" 2>/dev/null && \
         mv "$DATA/src_probe.txt.tmp.$$" "$DATA/src_probe.txt" 2>/dev/null
       date +%s > "$DATA/src_probe.done" 2>/dev/null
@@ -3394,19 +5051,17 @@ probe-sources-bg)
       exit 0
     fi
   fi
-  if ! mkdir "$DATA/.src_probe.lock" 2>/dev/null; then
+  # r61: 探速锁 stale 回收（旧版只有 mkdir，后台被杀锁永存、
+  # 探速恒 busy）。探速正常约 5 秒，龄>120 秒或 owner 死>10
+  # 秒回收；释放验 token，不删别人的锁。
+  if ! nora_bg_lock_try "$DATA/.src_probe.lock" 120; then
     echo "ok probe_started=0 busy=1"
     exit 0
   fi
   rm -f "$DATA/src_probe.done" "$DATA/src_probe.txt" 2>/dev/null
-  if command -v setsid >/dev/null 2>&1; then
-    setsid sh -c '_m=$1; _out=$2; _done=$3; _lock=$4; sh "$_m" probe-sources > "$_out" 2>&1; date +%s > "$_done"; rmdir "$_lock" 2>/dev/null' \
-      sh "$MODDIR/adblock.sh" "$DATA/src_probe.txt" "$DATA/src_probe.done" "$DATA/.src_probe.lock" </dev/null >/dev/null 2>&1 &
-  else
-    ( sh -c '_m=$1; _out=$2; _done=$3; _lock=$4; sh "$_m" probe-sources > "$_out" 2>&1; date +%s > "$_done"; rmdir "$_lock" 2>/dev/null' \
-      sh "$MODDIR/adblock.sh" "$DATA/src_probe.txt" "$DATA/src_probe.done" "$DATA/.src_probe.lock" </dev/null >/dev/null 2>&1 & )
-  fi
-  echo "ok probe_started=1 pid=$!"
+  nora_detach sh -c '_m=$1; _out=$2; _done=$3; _lock=$4; _tok=$5; printf "%s %s %s\n" "$$" "$(date +%s)" "$_tok" > "$_lock/owner" 2>/dev/null; sh "$_m" probe-sources > "$_out" 2>&1; date +%s > "$_done"; _o=$(cat "$_lock/owner" 2>/dev/null); case "$_o" in *" $_tok") rm -rf "$_lock" 2>/dev/null ;; esac' \
+    sh "$MODDIR/adblock.sh" "$DATA/src_probe.txt" "$DATA/src_probe.done" "$DATA/.src_probe.lock" "$_bg_lock_token"
+  echo "ok probe_started=1"
   ;;
 probe-sources-poll)
   if [ -f "$DATA/src_probe.done" ]; then echo "done=1"; else echo "done=0"; fi
@@ -3677,6 +5332,7 @@ update-rules)
   trap '_upd_cleanup' EXIT
   trap '_upd_cleanup; exit 143' INT TERM
   (
+    nora_close_fds
     trap - EXIT INT TERM
     _wd_main=$$
     read _wd_self _wd_dummy < /proc/self/stat 2>/dev/null; case "$_wd_self" in ''|*[!0-9]*) _wd_self=0 ;; esac
@@ -3772,11 +5428,19 @@ update-rules)
   # 1.5.1-r3: curl 在但选项不支持（ksu curl rc=1 秒挂，真机实测）
   # 时整轮下载全灭。预检一次：用正式选项集打本地 1 端口，rc 1/2/3
   # = 选项/协议不支持，判不可用走内置下载器；rc 7 = 连不上（正常）。
-  _curl_usable() {
-    [ -n "${_CURL_USABLE:-}" ] && { [ "$_CURL_USABLE" = "1" ]; return; }
-    if ! command -v curl >/dev/null 2>&1; then _CURL_USABLE=0; return 1; fi
-    curl -sS --compressed --proto =https --proto-redir =https --max-filesize 8388608 --connect-timeout 1 --max-time 2 -o /dev/null https://127.0.0.1:1/ >/dev/null 2>&1
-    case "$?" in 1|2|3) _CURL_USABLE=0; return 1 ;; *) _CURL_USABLE=1; return 0 ;; esac
+  _curl_usable() { nora_curl_usable; }
+  # 内置下载器一趟（fetch_url 共用）：自带 DNS 池+安卓 CA+
+  # SelfMark 豁免，curl 缺失时是主路、curl 传输失败时是复测。
+  _fetch_builtin() { # $1=url $2=out $3=max_s $4=hdr
+    FETCH_NOTE="builtin-fetch"
+    if [ "$ROUTE" = "proxy" ]; then _fb_proxy="http://127.0.0.1:7890"; else _fb_proxy="-"; fi
+    _fb_out=$("$MODDIR/nora-adblockd" fetch "$1" "$2" "$3" "$_fb_proxy" "$4" 2>>"$DATA/daemon.log")
+    FETCH_RC=$?
+    FETCH_HTTP=${_fb_out%% *}; FETCH_REMOTE=${_fb_out##* }
+    [ "$FETCH_REMOTE" = "$FETCH_HTTP" ] && FETCH_REMOTE=""
+    case "$FETCH_HTTP" in ''|*[!0-9]*) FETCH_HTTP=000 ;; esac
+    [ "$FETCH_HTTP" != "000" ] && FETCH_RC=0
+    rm -f "$2.hdr" 2>/dev/null
   }
   fetch_url() {
     FETCH_KIND=""; FETCH_DETAIL=""; FETCH_HTTP=""; FETCH_RC=0; FETCH_REMOTE=""; FETCH_SRC_TIME=""; FETCH_ETAG=""
@@ -3818,16 +5482,35 @@ update-rules)
       FETCH_HTTP=${_fu_out%% *}; FETCH_REMOTE=${_fu_out##* }
       [ "$FETCH_REMOTE" = "$FETCH_HTTP" ] && FETCH_REMOTE=""
       case "$FETCH_HTTP" in ''|*[!0-9]*) FETCH_HTTP=000 ;; esac
+      # curl 在但传输层全灭（DNS rc6/TLS rc60/77/超时 rc28/连接
+      # rc7/占位地址）时同线用内置下载器复测：预检只验选项集，
+      # curl 解析器/CA 在 vivo 越狱上下文里坏掉时旧版八线全灭、
+      # 内置明明能下却永不启用。拿到明确 HTTP 状态（403/404/
+      # 5xx）不复测——那是服务端结论，换下载器结果一样。
+      _fu_retry=0
+      if [ "$FETCH_HTTP" = "000" ]; then
+        case "$FETCH_RC" in 6|7|18|28|35|51|56|58|59|60|77|83) _fu_retry=1 ;; esac
+      fi
+      case "$FETCH_REMOTE" in 198.18.*|198.19.*|0.0.0.0|127.0.0.1)
+        [ "$ROUTE" = "direct" ] && _fu_retry=1 ;; esac
+      if [ "$_fu_retry" = "1" ] && [ -x "$MODDIR/nora-adblockd" ]; then
+        _fu_curl_rc=$FETCH_RC; _fu_curl_remote=$FETCH_REMOTE
+        _fu_bmax=$(( $(_upd_left) - 20 ))
+        [ "$_fu_bmax" -gt "$_fu_max" ] && _fu_bmax=$_fu_max
+        if [ "$_fu_bmax" -ge 5 ]; then
+          echo "$now cloud update: curl transport failed rc=$_fu_curl_rc remote=${_fu_curl_remote:-none}, retry builtin fetch $1" >> "$DATA/daemon.log" 2>/dev/null
+          rm -f "$2" 2>/dev/null
+          _fetch_builtin "$1" "$2" "$_fu_bmax" "$_fu_hdr"
+          if [ "$FETCH_HTTP" = "000" ]; then
+            # 内置也灭：保留 curl 的 rc 分类（更具体），细节里
+            # 由调用方日志带 kind；占位地址证据也恢复。
+            FETCH_RC=$_fu_curl_rc; FETCH_REMOTE=$_fu_curl_remote
+          fi
+        fi
+      fi
     elif [ -x "$MODDIR/nora-adblockd" ]; then
       # 1.5.1-r3: 内置下载器兜底（https-only/8MB/重定向不降级）。
-      FETCH_NOTE="builtin-fetch"
-      if [ "$ROUTE" = "proxy" ]; then _fu_proxy="http://127.0.0.1:7890"; else _fu_proxy="-"; fi
-      _fu_out=$("$MODDIR/nora-adblockd" fetch "$1" "$2" "$_fu_max" "$_fu_proxy" "$_fu_hdr" 2>>"$DATA/daemon.log")
-      FETCH_RC=$?
-      FETCH_HTTP=${_fu_out%% *}; FETCH_REMOTE=${_fu_out##* }
-      [ "$FETCH_REMOTE" = "$FETCH_HTTP" ] && FETCH_REMOTE=""
-      case "$FETCH_HTTP" in ''|*[!0-9]*) FETCH_HTTP=000 ;; esac
-      [ "$FETCH_HTTP" != "000" ] && FETCH_RC=0
+      _fetch_builtin "$1" "$2" "$_fu_max" "$_fu_hdr"
     elif command -v wget >/dev/null 2>&1; then
       FETCH_NOTE="wget-no-proto-limit"
       echo "$now cloud update: warn no curl, wget cannot limit redirect protocol; size checked after download" >> "$DATA/daemon.log" 2>/dev/null
@@ -3843,6 +5526,10 @@ update-rules)
     fi
     # 证据型判定：直连时解析/连接落到占位地址才说被拦，不预设用户
     # 的代理模式（redir-host 下不会出现 198.18 段；出现了就是证据）。
+    # 但已拿到 2xx 时不拦：fake-ip+TUN/透明代理下连接落占位地址
+    # 内容仍是真的（TLS 证书已验），旧版成功下载也被判 blocked。
+    case "$FETCH_HTTP" in 2??) FETCH_REMOTE_OK=1 ;; *) FETCH_REMOTE_OK=0 ;; esac
+    if [ "$FETCH_REMOTE_OK" = "0" ]; then
     case "$FETCH_REMOTE" in
       198.18.*|198.19.*)
         if [ "$ROUTE" = "direct" ]; then
@@ -3855,6 +5542,7 @@ update-rules)
           return 1
         fi ;;
     esac
+    fi
     if [ "$FETCH_RC" != "0" ]; then
       case "$FETCH_RC" in
         6) FETCH_KIND=dns; FETCH_DETAIL="DNS 解析失败（下载域名解析不到，可能是网络 DNS 不通或被拦截）" ;;
@@ -4099,12 +5787,15 @@ update-rules)
   # 依次试 cdn/quantil/relay 三个下载域，单个域被代理上游拦不误判
   # 代理没就绪；连接被拒绝（rc 7，本机没监听）立即判无代理，不等。
   _proxy_ready() {
-    command -v curl >/dev/null 2>&1 || return 1
+    # 双路探测（curl 坏时内置 probe 经代理复测，旧版无 curl 时
+    # 代理永远判未就绪）。curl_rc=7=本机没监听，立即判无代理。
+    nora_curl_usable; nora_builtin_probe_ok
     for _pr_u in https://cdn.jsdelivr.net/ https://quantil.jsdelivr.net/ https://rules.1006.ccwu.cc/; do
-      _pc=$(curl -s --proto =https --proto-redir =https -o /dev/null --connect-timeout 2 -m 3 --proxy http://127.0.0.1:7890 -w "%{http_code}" "$_pr_u" 2>/dev/null)
-      _pr_rc=$?
+      _pr_r=$(nora_probe_one proxy "$_pr_u")
+      _pc=$(printf '%s' "$_pr_r" | awk '{print $2}')
+      _pr_crc=$(printf '%s' "$_pr_r" | awk '{print $5}')
       case "$_pc" in ''|000) ;; *) return 0 ;; esac
-      [ "$_pr_rc" = "7" ] && return 1
+      [ "$_pr_crc" = "7" ] && return 1
     done
     return 1
   }
@@ -4210,6 +5901,11 @@ update-rules)
     printf '# 云端规则下载域名（update-rules 自愈补齐，勿删：删了更新会被自家规则拦）\n' >> "$_edw_tmp"
     for _edw_h in $_edw_add; do printf '%s\n' "$_edw_h" >> "$_edw_tmp"; done
     if mv "$_edw_tmp" "$_edw_file" 2>/dev/null; then
+      # 立刻通知守护重读小名单：只写文件不触发时要等 fastTick，
+      # 紧接着的 curl 测速/下载仍可能被旧名单（下载域在云端黑
+      # 名单里）自家拦掉。内置 fetch/probe 有 SelfMark 不受影响，
+      # curl 路靠这条。等 1 秒给守护消费 trigger 的窗口。
+      nora_reload_trigger; sleep 1
       echo "$now cloud update: safety whitelist ensured download hosts:$_edw_add" >> "$DATA/daemon.log" 2>/dev/null
     else
       rm -f "$_edw_tmp" 2>/dev/null
@@ -4296,25 +5992,29 @@ update-rules)
       if [ "$_oc_c_names" = "$_oc_names" ] && [ "$_oc_c_epoch" -gt 0 ] && \
          [ $((_oc_now - _oc_c_epoch)) -ge 0 ] && [ $((_oc_now - _oc_c_epoch)) -lt 600 ]; then
         tail -n +3 "$DATA/src_probe_ms_${ROUTE}.cache" </dev/null | head -c 65536 > "$tmpdir/probe_ms.txt"
-        [ -s "$tmpdir/probe_ms.txt" ] && _oc_cache_hit=1
+        # 全 999999 的毒缓存（旧版全灭也落缓存）不复用，强制重测。
+        _oc_c_alive=$(awk '$2<999999{c++} END{print c+0}' "$tmpdir/probe_ms.txt" 2>/dev/null </dev/null)
+        case "$_oc_c_alive" in ''|*[!0-9]*) _oc_c_alive=0 ;; esac
+        if [ "$_oc_c_alive" -gt 0 ]; then _oc_cache_hit=1; else : > "$tmpdir/probe_ms.txt"; fi
       fi
     fi
-    if [ "$_oc_cache_hit" = "0" ] && [ -z "${PREF_SRC:-}" ] && _curl_usable && [ -s "$tmpdir/cands_${_oc_probe_kind}.txt" ]; then
+    if [ "$_oc_cache_hit" = "0" ] && [ -z "${PREF_SRC:-}" ] && [ -s "$tmpdir/cands_${_oc_probe_kind}.txt" ]; then
+      # 预热双路可用性判定，子 shell 继承，避免八线各 grep 一遍 BIN。
+      nora_curl_usable; nora_builtin_probe_ok
       _oc_pids=""
       while IFS="$(printf '\t')" read -r _oc_n _oc_u; do
         [ -n "$_oc_u" ] || continue
         _oc_safe=$(printf '%s' "$_oc_n" | tr -c 'A-Za-z0-9._-' '_')
         (
-          _oc_hdr=""; case "$_oc_u" in https://api.github.com/*) _oc_hdr="Accept: application/vnd.github.raw" ;; esac
-          if [ "$ROUTE" = "proxy" ]; then
-            _r=$(curl -sL --proto =https --proto-redir =https ${_oc_hdr:+-H "$_oc_hdr"} -o /dev/null --connect-timeout 2 -m 3 -r 0-1023 --proxy http://127.0.0.1:7890 -w '%{http_code} %{time_total}' "$(bust_url "$_oc_u")" 2>/dev/null)
-          else
-            _r=$(curl -sL --proto =https --proto-redir =https ${_oc_hdr:+-H "$_oc_hdr"} -o /dev/null --connect-timeout 2 -m 3 -r 0-1023 --noproxy '*' -w '%{http_code} %{time_total}' "$(bust_url "$_oc_u")" 2>/dev/null)
-          fi
-          _c=${_r%% *}; _t=${_r##* }
-          case "$_c" in 2??|3??) _m=$(printf '%s' "$_t" | awk '{printf "%d", $1*1000}') ;; *) _m=999999 ;; esac
-          case "$_m" in ''|*[!0-9]*) _m=999999 ;; esac
+          exec </dev/null; nora_close_fds
+          # 双路测速：curl 失败/不可用同线内置 probe 复测
+          # （nora_probe_one），不再因 curl 一家坏全线 999999。
+          _r=$(nora_probe_one "$ROUTE" "$(bust_url "$_oc_u")")
+          _m=$(printf '%s' "$_r" | awk '{print $1}')
+          case "$_m" in ''|*[!0-9-]*) _m=-1 ;; esac
+          [ "$_m" -lt 0 ] && _m=999999
           printf '%s %s\n' "$_oc_n" "$_m" > "$tmpdir/probe_r_${_oc_safe}.txt"
+          printf '%s %s\n' "$_oc_n" "$_r" > "$tmpdir/probe_diag_${_oc_safe}.txt"
         ) &
         _oc_pids="$_oc_pids $!"
       done < "$tmpdir/cands_${_oc_probe_kind}.txt"
@@ -4326,8 +6026,15 @@ update-rules)
       cat "$tmpdir"/probe_r_*.txt 2>/dev/null </dev/null | head -c 65536 > "$tmpdir/probe_ms.txt.tmp"
       mv "$tmpdir/probe_ms.txt.tmp" "$tmpdir/probe_ms.txt" 2>/dev/null
       rm -f "$tmpdir"/probe_r_*.txt 2>/dev/null
-      # r40: 落 ms 缓存供 10 分钟内重复更新/面板复用
-      if [ -s "$tmpdir/probe_ms.txt" ]; then
+      _oc_alive=$(awk '$2<999999{c++} END{print c+0}' "$tmpdir/probe_ms.txt" 2>/dev/null </dev/null)
+      case "$_oc_alive" in ''|*[!0-9]*) _oc_alive=0 ;; esac
+      if [ "$_oc_alive" = "0" ]; then
+        echo "$now cloud update: probe route=$ROUTE all lines dead diag=[$(cat "$tmpdir"/probe_diag_*.txt 2>/dev/null </dev/null | awk '{printf "%s:ms=%s,code=%s,rc=%s,via=%s,curl_rc=%s ", $1, $2, $3, $4, $5, $6}')]" >> "$DATA/daemon.log" 2>/dev/null
+      fi
+      rm -f "$tmpdir"/probe_diag_*.txt 2>/dev/null
+      # r40: 落 ms 缓存供 10 分钟内重复更新/面板复用；全灭不落
+      # （毒缓存会让后续 10 分钟每次更新都复用全 999999）。
+      if [ "$_oc_alive" -gt 0 ] && [ -s "$tmpdir/probe_ms.txt" ]; then
         _oc_names=$(awk -F"\t" '{print $1}' "$tmpdir/cands_${_oc_probe_kind}.txt" 2>/dev/null | sort | tr '\n' ' ')
         { date '+%s' 2>/dev/null; printf '%s\n' "$_oc_names"; head -c 65536 "$tmpdir/probe_ms.txt" </dev/null; } \
           > "$DATA/src_probe_ms_${ROUTE}.cache.tmp.$$" 2>/dev/null && \
@@ -4383,6 +6090,8 @@ update-rules)
   }
   # 下载进度监控（面板轮询 cloud_progress.txt）。
   _prog_total() {
+    # curl 不可用时直接回 0（进度按旧文件大小估），不白等 4 秒。
+    nora_curl_usable || { printf '0'; return; }
     if [ "$ROUTE" = "proxy" ]; then
       _pt=$(curl -sIL --proto =https --proto-redir =https --connect-timeout 3 -m 4 --proxy http://127.0.0.1:7890 "$1" 2>/dev/null | tr -d '\r' | awk '/^HTTP\// {code=$2; v=""} tolower($1)=="content-length:" {v=$2} END {if (code ~ /^[23]/ && v != "") print v}')
     else
@@ -4441,6 +6150,43 @@ update-rules)
       *) echo "${_fh_what}下载失败：$3。已试 $4 次（$_fh_routes），旧名单保留，检查网络后重试" ;;
     esac
   }
+  # fix55: 内容未变指纹早退。上一轮完整成功（_final=ok）时提交
+  # $DATA/.cloud_fp（两 kind 原始下载 sha 前 16 位+合并条数+磁盘四
+  # 名单 mtime/size 戳+DoH 同步结果+模块 versionCode）与解析缓存
+  # .cloud_fp_<kind>.txt/.wild。本轮下载 sha 命中就复用解析缓存、
+  # 不再解析 15 万行；两 kind 都未变且磁盘戳未动、DoH 上轮同步
+  # 成功时整轮早退（不合并、不落盘、不重启守护，只刷新成功时间）。
+  # versionCode 变了（升级后解析/护栏口径可能变）指纹作废重解析；
+  # --force 同样绕过。指纹只在完整成功后提交，partial/fail 不提交，
+  # 防把不一致状态记成「已同步」。
+  _mod_vc=$(grep -m1 '^versionCode=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2 | tr -d '\r ')
+  _fp_vc=""; _fp_block_sha=""; _fp_block_n=0; _fp_block_nw=0
+  _fp_allow_sha=""; _fp_allow_n=0; _fp_allow_nw=0
+  _fp_disk_stamp=""; _fp_disk_block=0; _fp_disk_allow=0
+  _fp_doh_sync=""; _fp_doh_n=0; _fp_doh_nets_sync=""; _fp_doh_nets_n=0
+  if [ -f "$DATA/.cloud_fp" ]; then
+    while IFS='=' read -r _fp_k _fp_v; do
+      case "$_fp_k" in
+        version_code) _fp_vc=$_fp_v ;;
+        block_sha) _fp_block_sha=$_fp_v ;; block_n) _fp_block_n=$_fp_v ;;
+        block_nw) _fp_block_nw=$_fp_v ;;
+        allow_sha) _fp_allow_sha=$_fp_v ;; allow_n) _fp_allow_n=$_fp_v ;;
+        allow_nw) _fp_allow_nw=$_fp_v ;;
+        disk_stamp) _fp_disk_stamp=$_fp_v ;;
+        disk_block) _fp_disk_block=$_fp_v ;; disk_allow) _fp_disk_allow=$_fp_v ;;
+        doh_sync) _fp_doh_sync=$_fp_v ;; doh_n) _fp_doh_n=$_fp_v ;;
+        doh_nets_sync) _fp_doh_nets_sync=$_fp_v ;; doh_nets_n) _fp_doh_nets_n=$_fp_v ;;
+      esac
+    done < "$DATA/.cloud_fp" 2>/dev/null
+  fi
+  _disk_stamp_fn() {
+    _ds=""
+    for _ds_f in blocklist.txt whitelist.txt block_wildcard.txt allow_wildcard.txt; do
+      _ds_v=$(stat -c '%Y-%s' "$LISTDIR/$_ds_f" 2>/dev/null)
+      _ds="${_ds:+$_ds,}$_ds_f=${_ds_v:-missing}"
+    done
+    printf '%s' "$_ds"
+  }
   # _dl_kind <kind> <idx>: 按当前路线测速序逐条试全部候选线路，
   # 一条失败自动换下一条（退避），每条至少一轮。下载到但条数异常
   # 少（截断/镜像旧文件：block <1000 或不到磁盘一半，allow <10）
@@ -4454,6 +6200,11 @@ update-rules)
     _dk_best_n=-1; _dk_best_via=""; _dk_best_url=""; _dk_best_bytes=0
     _dk_best_raw=0; _dk_best_sha=""; _dk_best_parse=awk; _dk_best_secs=0; _dk_best_nw=0
     _dk_src_time=""; _dk_best_time=""; _dk_fresh=unverified; _dk_best_suspect=1
+    _dk_unchanged=0; _dk_best_unchanged=0
+    case "$_dk_kind" in
+      block) _dk_fp_sha=$_fp_block_sha; _dk_fp_n=$_fp_block_n; _dk_fp_nw=$_fp_block_nw ;;
+      *) _dk_fp_sha=$_fp_allow_sha; _dk_fp_n=$_fp_allow_n; _dk_fp_nw=$_fp_allow_nw ;;
+    esac
     # r32 新鲜度比对：relay（Worker no-store）/raw 为权威源；镜像源
     # （jsDelivr 系/cloudflare）先下到不直接收工，留作 best 继续试
     # 权威源，两边条数取大（校验已过）；权威源全失败才用镜像份。
@@ -4490,17 +6241,31 @@ update-rules)
       if [ "$_dk_kind" = "block" ]; then _dk_tot=$(wc -c < "$LISTDIR/blocklist.txt" 2>/dev/null | tr -d ' ')
       else _dk_tot=$(wc -c < "$LISTDIR/whitelist.txt" 2>/dev/null | tr -d ' '); fi
       case "$_dk_tot" in ''|*[!0-9]*) _dk_tot=0 ;; esac
-      _prog_mon "$_dk_kind" "$_dk_name" "$_dk_dl" "$_dk_tot" "$_dk_flag" &
+      ( exec </dev/null >/dev/null 2>&1 9<&-; nora_close_fds; _prog_mon "$_dk_kind" "$_dk_name" "$_dk_dl" "$_dk_tot" "$_dk_flag" ) &
       _dk_mon=$!
       if fetch_url "$(bust_url "$_dk_curl_url")" "$_dk_dl" "$_dk_kind" "$_dk_ms"; then
         touch "$_dk_flag" 2>/dev/null; kill "$_dk_mon" 2>/dev/null; wait "$_dk_mon" 2>/dev/null
-        parse_rules_file "$_dk_dl" "$tmpdir/parsed_${_dk_kind}_try" "$tmpdir/parsed_${_dk_kind}_try.wild"
-        _dk_tn=$PARSE_N; _dk_tnw=$PARSE_NW
         _dk_ttime=$FETCH_SRC_TIME
-        _dk_tbytes=$(wc -c < "$_dk_dl" 2>/dev/null | tr -d ' ')
+        _dk_tbytes=$(stat -c %s "$_dk_dl" 2>/dev/null); case "$_dk_tbytes" in ''|*[!0-9]*) _dk_tbytes=0 ;; esac
         _dk_traw=$(wc -l < "$_dk_dl" 2>/dev/null | tr -d ' ')
         if command -v sha256sum >/dev/null 2>&1; then _dk_tsha=$(sha256sum "$_dk_dl" 2>/dev/null | cut -c1-16); else _dk_tsha=""; fi
-        if [ "$PARSE_GO" = "1" ]; then _dk_tparse=go; else _dk_tparse=awk; fi
+        _dk_tunchanged=0
+        # fix55: 原始内容指纹与上轮提交一致 -> 复用解析缓存不解析。
+        # 新鲜度口径不变：镜像命中仍继续试权威源（下方暂存逻辑），
+        # 权威命中才收工；换源格式不同（注释/顺序）sha 不同就重解析。
+        if [ "${force:-0}" != "1" ] && [ -n "$_dk_tsha" ] && [ "$_dk_tsha" = "$_dk_fp_sha" ] \
+           && [ -n "$_mod_vc" ] && [ "$_fp_vc" = "$_mod_vc" ] \
+           && [ -f "$DATA/.cloud_fp_${_dk_kind}.txt" ] && [ -f "$DATA/.cloud_fp_${_dk_kind}.wild" ]; then
+          cp "$DATA/.cloud_fp_${_dk_kind}.txt" "$tmpdir/parsed_${_dk_kind}_try" 2>/dev/null
+          cp "$DATA/.cloud_fp_${_dk_kind}.wild" "$tmpdir/parsed_${_dk_kind}_try.wild" 2>/dev/null
+          _dk_tn=$_dk_fp_n; _dk_tnw=$_dk_fp_nw; _dk_tparse=cached; PARSE_SECS=0
+          _dk_tunchanged=1
+          echo "$now cloud update: $_dk_kind via $_dk_name ($ROUTE) fingerprint unchanged sha=$_dk_tsha, parse skipped" >> "$DATA/daemon.log" 2>/dev/null
+        else
+          parse_rules_file "$_dk_dl" "$tmpdir/parsed_${_dk_kind}_try" "$tmpdir/parsed_${_dk_kind}_try.wild"
+          _dk_tn=$PARSE_N; _dk_tnw=$PARSE_NW
+          if [ "$PARSE_GO" = "1" ]; then _dk_tparse=go; else _dk_tparse=awk; fi
+        fi
         if [ "$_dk_tn" -le 0 ]; then
           _dk_fail_kind=truncated; _dk_fail_detail="线路 $_dk_name 下载到文件但解析出 0 条（内容不对/被劫持页）"
           echo "$now cloud update: $_dk_kind via $_dk_name ($ROUTE) parsed 0, next mirror" >> "$DATA/daemon.log" 2>/dev/null
@@ -4520,7 +6285,7 @@ update-rules)
             cp "$tmpdir/parsed_${_dk_kind}_try.wild" "$tmpdir/parsed_${_dk_kind}_best.wild" 2>/dev/null
             _dk_best_n=$_dk_tn; _dk_best_nw=$_dk_tnw; _dk_best_via=$_dk_name; _dk_best_url=$_dk_curl_url
             _dk_best_bytes=$_dk_tbytes; _dk_best_raw=$_dk_traw; _dk_best_sha=$_dk_tsha
-            _dk_best_parse=$_dk_tparse; _dk_best_secs=$PARSE_SECS; _dk_best_time=$_dk_ttime; _dk_best_suspect=1
+            _dk_best_parse=$_dk_tparse; _dk_best_secs=$PARSE_SECS; _dk_best_time=$_dk_ttime; _dk_best_suspect=1; _dk_best_unchanged=$_dk_tunchanged
           fi
           _dk_fail_kind=guard; _dk_fail_detail="线路 $_dk_name 只解析出 $_dk_tn 条，明显少于现有名单"
           continue
@@ -4535,28 +6300,21 @@ update-rules)
             cp "$tmpdir/parsed_${_dk_kind}_try.wild" "$tmpdir/parsed_${_dk_kind}_best.wild" 2>/dev/null
             _dk_best_n=$_dk_tn; _dk_best_nw=$_dk_tnw; _dk_best_via=$_dk_name; _dk_best_url=$_dk_curl_url
             _dk_best_bytes=$_dk_tbytes; _dk_best_raw=$_dk_traw; _dk_best_sha=$_dk_tsha
-            _dk_best_parse=$_dk_tparse; _dk_best_secs=$PARSE_SECS; _dk_best_time=$_dk_ttime; _dk_best_suspect=0
+            _dk_best_parse=$_dk_tparse; _dk_best_secs=$PARSE_SECS; _dk_best_time=$_dk_ttime; _dk_best_suspect=0; _dk_best_unchanged=$_dk_tunchanged
           fi
           _upd_beat
           continue
         fi
-        # 权威源到手且镜像暂存条数更大 -> 镜像那份更新，用暂存。
-        if [ "$_dk_auth" = "1" ] && [ "$_dk_best_n" -gt "$_dk_tn" ]; then
-          echo "$now cloud update: $_dk_kind authoritative $_dk_name rules=$_dk_tn < mirror $_dk_best_via rules=$_dk_best_n, keep mirror copy" >> "$DATA/daemon.log" 2>/dev/null
-          cp "$tmpdir/parsed_${_dk_kind}_best" "$tmpdir/parsed_${_dk_kind}" 2>/dev/null
-          cp "$tmpdir/parsed_${_dk_kind}_best.wild" "$tmpdir/parsed_${_dk_kind}.wild" 2>/dev/null
-          _dk_ok=1; _dk_n=$_dk_best_n; _dk_nw=$_dk_best_nw; _dk_via=$_dk_best_via; _dk_url=$_dk_best_url
-          _dk_bytes=$_dk_best_bytes; _dk_raw=$_dk_best_raw; _dk_sha=$_dk_best_sha
-          _dk_parse=$_dk_best_parse; _dk_parse_secs=$_dk_best_secs; _dk_suspect=0
-          _dk_src_time=$_dk_best_time; _dk_fresh=verified_mirror_newer
-          break
-        fi
+        # r48: 权威源到手即用权威份，条数大小不判新旧。规范化/
+        # 审查剔除会让新名单变小，旧镜像条数更大恰恰是旧缓存
+        # （2026-12-16 实证 jsDelivr 旧份压过 relay 新份）。
+        # 镜像暂存只在权威全失败时兜底（下方 _dk_ok=0 分支）。
         cp "$tmpdir/parsed_${_dk_kind}_try" "$tmpdir/parsed_${_dk_kind}" 2>/dev/null
         cp "$tmpdir/parsed_${_dk_kind}_try.wild" "$tmpdir/parsed_${_dk_kind}.wild" 2>/dev/null
         _dk_ok=1; _dk_n=$_dk_tn; _dk_nw=$_dk_tnw; _dk_via=$_dk_name; _dk_url=$_dk_curl_url
         _dk_bytes=$_dk_tbytes; _dk_raw=$_dk_traw; _dk_sha=$_dk_tsha
         _dk_parse=$_dk_tparse; _dk_parse_secs=$PARSE_SECS; _dk_suspect=$_dk_sus
-        _dk_src_time=$_dk_ttime
+        _dk_src_time=$_dk_ttime; _dk_unchanged=$_dk_tunchanged
         if [ "$_dk_auth" = "1" ] && [ "$_dk_best_n" -ge 0 ]; then _dk_fresh=verified_authoritative
         elif [ "$_dk_auth" = "1" ]; then _dk_fresh=authoritative; fi
         echo "$now cloud update: $_dk_kind via $_dk_name ($ROUTE) ok rules=$_dk_tn bytes=$_dk_tbytes fresh=$_dk_fresh" >> "$DATA/daemon.log" 2>/dev/null
@@ -4575,6 +6333,7 @@ update-rules)
       _dk_bytes=$_dk_best_bytes; _dk_raw=$_dk_best_raw; _dk_sha=$_dk_best_sha
       _dk_parse=$_dk_best_parse; _dk_parse_secs=$_dk_best_secs; _dk_suspect=$_dk_best_suspect
       _dk_src_time=$_dk_best_time; _dk_fresh=mirror_only_authoritative_failed
+      _dk_unchanged=$_dk_best_unchanged
     fi
     # 1.5.1-r2: 记住成功线路，下轮排序粘性优先。
     if [ "$_dk_ok" = "1" ] && [ -n "$_dk_via" ]; then
@@ -4674,6 +6433,7 @@ update-rules)
   echo "mirror_pref=${PREF_SRC:-auto}" >> "$tmpdir/src_status.txt"
   i=0; ok_n=0; fail_n=0; raw_total=0; go_all=1; parse_summary=""
   block_ok=0; allow_ok=0; block_fail_kind=""; allow_fail_kind=""
+  block_unchanged=0; allow_unchanged=0; block_sha=""; allow_sha=""
   block_fail_detail=""; allow_fail_detail=""; block_attempts=0; allow_attempts=0
   # r39: block/allow 并行下载（各写 parsed_<kind>/src_status_<kind>，
   # 路线切换在子 shell 内互不影响；ordered 文件已预生成，子 shell
@@ -4688,13 +6448,17 @@ update-rules)
       echo "attempts=$_dk_attempts"
       echo "fail_kind=$_dk_fail_kind"
       echo "fail_detail=$_dk_fail_detail"
+      echo "sha=$_dk_sha"
+      echo "unchanged=$_dk_unchanged"
+      echo "n=$_dk_n"
+      echo "nw=$_dk_nw"
     } > "$tmpdir/result_$1.env"
   }
   _kind_pids=""
   for _kind in block allow; do
     [ -s "$tmpdir/cands_${_kind}.txt" ] || continue
     i=$((i + 1))
-    ( _run_kind "$_kind" "$i" ) &
+    ( exec </dev/null; nora_close_fds; _run_kind "$_kind" "$i" ) &
     _kind_pids="$_kind_pids $!"
   done
   for _kp in $_kind_pids; do wait "$_kp" 2>/dev/null; done
@@ -4704,16 +6468,38 @@ update-rules)
     [ -s "$tmpdir/cands_${_kind}.txt" ] || continue
     i=$((i + 1))
     _rk_ok=0; _rk_parse=awk; _rk_secs=0; _rk_raw=0; _rk_att=0; _rk_fk=""; _rk_fd=""
+    _rk_sha=""; _rk_unch=0
     if [ -f "$tmpdir/result_${_kind}.env" ]; then
       while IFS='=' read -r _rk_k _rk_v; do
         case "$_rk_k" in
           ok) _rk_ok=$_rk_v ;; parse) _rk_parse=$_rk_v ;;
           parse_secs) _rk_secs=$_rk_v ;; raw) _rk_raw=$_rk_v ;;
           attempts) _rk_att=$_rk_v ;; fail_kind) _rk_fk=$_rk_v ;;
-          fail_detail) _rk_fd=$_rk_v ;;
+          fail_detail) _rk_fd=$_rk_v ;; sha) _rk_sha=$_rk_v ;;
+          unchanged) _rk_unch=$_rk_v ;;
         esac
       done < "$tmpdir/result_${_kind}.env"
+    else
+      # r69: 下载子 shell 无结果文件 = 子进程异常退出（被杀/
+      # close_fds 误杀等），不是"云端名单骤降"。如实报 local
+      # 失败并合成分源状态，旧版这里静默 ok=0、fail_kind 空，
+      # 后面被通配护栏误报成 wildcard dropped 134->0。
+      _rk_fk=local; _rk_fd="下载子进程无结果（异常退出，未下载）"
+      echo "$now cloud update: $_kind download subprocess produced no result file" >> "$DATA/daemon.log" 2>/dev/null
+      {
+        echo "src_${i}_kind=$_kind"
+        echo "src_${i}_url="
+        echo "src_${i}_status=fail"
+        echo "src_${i}_count=0"
+        echo "src_${i}_wild=0"
+        echo "src_${i}_error=$_rk_fd"
+        echo "src_${i}_error_kind=local"
+        echo "src_${i}_attempts=0"
+      } > "$tmpdir/src_status_${_kind}.txt"
     fi
+    # r69: ATTEMPTS_SUMMARY 在并行子 shell 里拼，主 shell 拿不到
+    # （状态里 attempts 恒空）；按 result env 在主 shell 重拼。
+    ATTEMPTS_SUMMARY="${ATTEMPTS_SUMMARY:+$ATTEMPTS_SUMMARY }${_kind}:attempts=${_rk_att:-0},ok=${_rk_ok:-0}"
     case "$_rk_raw" in ''|*[!0-9]*) _rk_raw=0 ;; esac
     case "$_rk_att" in ''|*[!0-9]*) _rk_att=0 ;; esac
     if [ "$_rk_ok" = "1" ]; then
@@ -4721,8 +6507,8 @@ update-rules)
       [ "$_rk_parse" = "go" ] || go_all=0
       parse_summary="$parse_summary$_kind:$_rk_parse:${_rk_secs}s "
       raw_total=$((raw_total + _rk_raw))
-      if [ "$_kind" = "block" ]; then block_ok=1; block_attempts=$_rk_att
-      else allow_ok=1; allow_attempts=$_rk_att; fi
+      if [ "$_kind" = "block" ]; then block_ok=1; block_attempts=$_rk_att; block_unchanged=$_rk_unch; block_sha=$_rk_sha
+      else allow_ok=1; allow_attempts=$_rk_att; allow_unchanged=$_rk_unch; allow_sha=$_rk_sha; fi
     else
       fail_n=$((fail_n + 1))
       if [ "$_kind" = "block" ]; then
@@ -4733,6 +6519,70 @@ update-rules)
     fi
     head -c 65536 "$tmpdir/src_status_${_kind}.txt" >> "$tmpdir/src_status.txt" 2>/dev/null </dev/null
   done
+  # fix55: 两 kind 内容都未变 + 磁盘四名单戳未动 + 上轮 DoH/doh_nets
+  # 同步成功 -> 早退：不合并、不落盘、不重启，只刷新成功时间与分源
+  # 状态。磁盘戳对不上（名单被手工改/裁剪过）或 DoH 上轮失败时不
+  # 早退，走完整路径修复。
+  if [ "${force:-0}" != "1" ] && [ "$block_ok" = "1" ] && [ "$allow_ok" = "1" ] \
+     && [ "$block_unchanged" = "1" ] && [ "$allow_unchanged" = "1" ] \
+     && [ "$_fp_doh_sync" = "ok" ] && [ "$_fp_doh_nets_sync" = "ok" ] \
+     && [ -n "$_fp_disk_stamp" ] && [ "$(_disk_stamp_fn)" = "$_fp_disk_stamp" ]; then
+    printf 'phase=done\npct=100\ngot=0\ntotal=0\n' > "$DATA/cloud_progress.txt" 2>/dev/null
+    {
+      echo "result=ok"
+      echo "last_update=$now"
+      echo "last_update_ts=$now_ts"
+      echo "last_success=$now"
+      echo "last_success_ts=$now_ts"
+      echo "status=ok"
+      echo "error="
+      echo "error_kind="
+      echo "error_hint="
+      echo "routes_tried=${ROUTES_TRIED:-$PROXY_STATE}"
+      echo "attempts=${ATTEMPTS_SUMMARY:-}"
+      echo "cloud_block=$_fp_block_n"
+      echo "cloud_allow=$_fp_allow_n"
+      echo "disk_block=$_fp_disk_block"
+      echo "disk_allow=$_fp_disk_allow"
+      echo "cloud_doh=$_fp_doh_n"
+      echo "doh_sync=$_fp_doh_sync"
+      echo "cloud_doh_nets=$_fp_doh_nets_n"
+      echo "doh_nets_sync=$_fp_doh_nets_sync"
+      echo "cloud_block_wild=$_fp_block_nw"
+      echo "cloud_allow_wild=$_fp_allow_nw"
+      echo "sources_total=$i"
+      echo "sources_ok=$ok_n"
+      echo "sources_fail=$fail_n"
+      echo "proxy=$PROXY_STATE"
+      echo "rules_sync_ok=1"
+      echo "rules_sync_cloud=$_fp_block_n"
+      echo "rules_sync_local=$_fp_disk_block"
+      echo "rules_sync_reason="
+      echo "rules_pruned=0"
+      echo "cloud_raw_lines=${raw_total:-0}"
+      echo "cloud_parsed_lines=$_fp_block_n"
+      echo "cloud_dedup_delta=$(( ${raw_total:-0} - ${_fp_block_n:-0} ))"
+      echo "guard_blocked=0"
+      echo "guard_reason="
+      echo "rules_signature=unsigned"
+      echo "rules_signature_note=上游未提供签名，仅 https 传输+条数护栏"
+      echo "fetch_note=${FETCH_NOTE:-curl-https-only}"
+      echo "wild_dropped=0"
+      echo "unchanged=1"
+      head -c 262144 "$tmpdir/src_status.txt" 2>/dev/null </dev/null
+    } > "$CLOUD_STATUS.tmp.$$" && mv "$CLOUD_STATUS.tmp.$$" "$CLOUD_STATUS"
+    _modver=$(grep '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)
+    {
+      echo "dirty=0"; echo "reason=synced"; echo "synced_at=$now"
+      echo "synced_block=$_fp_block_n"; echo "module_version=$_modver"
+    } > "$DATA/rules_sync.state.tmp.$$" && mv "$DATA/rules_sync.state.tmp.$$" "$DATA/rules_sync.state"
+    echo "$now cloud update result=ok: content unchanged (fingerprint hit block=$block_sha allow=$allow_sha), parse/merge/restart skipped block=$_fp_block_n allow=$_fp_allow_n" >> "$DATA/daemon.log" 2>/dev/null
+    rm -rf "$tmpdir"
+    cloud_unlock
+    rm -f "$_sel_view" "$_sel_pick" 2>/dev/null
+    echo "ok block=$_fp_block_n allow=$_fp_allow_n wild_block=$_fp_block_nw wild_allow=$_fp_allow_nw signature=unsigned unchanged=1"
+    exit 0
+  fi
   # 合并输入：下到的 kind 用解析结果，没下到的为空（阈值/guard 后面
   # 裁决，旧名单此时还没动）。
   # r39: 合并零拷贝——parsed 直接改名成 *_all（旧版 head 全量拷贝
@@ -4845,8 +6695,13 @@ update-rules)
   prev_success_ts=$(grep '^last_success_ts=' "$CLOUD_STATUS" 2>/dev/null | cut -d= -f2-)
   write_status() {
     # 1.4.1-fix: 收尾时把下载进度置 done/fail, 面板看到就停轮询。
+    # r61: partial 是「落盘完成但 allow 沿用旧份」，phase=done
+    # 带 error 文本（旧版写 phase=fail，面板按失败停在红字，
+    # 与 status=partial 自相矛盾）。
     if [ "$1" = "ok" ]; then
       printf 'phase=done\npct=100\ngot=0\ntotal=0\n' > "$DATA/cloud_progress.txt" 2>/dev/null
+    elif [ "$1" = "partial" ]; then
+      printf 'phase=done\npct=100\ngot=0\ntotal=0\nerror=%s\n' "${2:-白名单源未拉到，沿用旧份}" > "$DATA/cloud_progress.txt" 2>/dev/null
     else
       printf 'phase=fail\npct=0\ngot=0\ntotal=0\nerror=%s\n' "$2" > "$DATA/cloud_progress.txt" 2>/dev/null
     fi
@@ -4864,7 +6719,10 @@ update-rules)
       cb=$block_n; ca=$allow_n; cbw=$wild_block_n; caw=$wild_allow_n
       # 白名单源单独失败时旧 whitelist.txt 保留，面板计数用磁盘真实条数。
       [ "${allow_short:-0}" = "1" ] && ca=${allow_kept_n:-$allow_n}
-      _ls_ts=$now_ts
+      # r61: partial 不推进 last_success（旧版推进到 now，
+      # service 按间隔判定以为刚成功，allow 源恢复了也要等
+      # 满 CLOUD_INTERVAL_HOURS 才重试）。只有 ok 推进。
+      if [ "$1" = "partial" ]; then _ls_ts=${prev_success_ts:-}; else _ls_ts=$now_ts; fi
     fi
     _disk_b=$(_disk_after_val)
     if [ "$1" = "fail" ]; then _disk_a=$ca; else _disk_a=$(count_domains "$LISTDIR/whitelist.txt"); fi
@@ -4872,7 +6730,7 @@ update-rules)
       echo "result=$1"
       echo "last_update=$now"
       echo "last_update_ts=$now_ts"
-      if [ "$1" = "fail" ]; then echo "last_success=${prev_ok}"; else echo "last_success=$now"; fi
+      if [ "$1" = "ok" ]; then echo "last_success=$now"; else echo "last_success=${prev_ok}"; fi
       echo "last_success_ts=${_ls_ts}"
       echo "status=$1"
       _ws_err=$2
@@ -4886,6 +6744,10 @@ update-rules)
       echo "cloud_allow=$ca"
       echo "disk_block=${_disk_b:-0}"
       echo "disk_allow=${_disk_a:-0}"
+      echo "cloud_doh=${doh_cloud_n:-0}"
+      echo "doh_sync=${doh_sync:-}"
+      echo "cloud_doh_nets=${doh_nets_cloud_n:-0}"
+      echo "doh_nets_sync=${doh_nets_sync:-}"
       echo "cloud_block_wild=$cbw"
       echo "cloud_allow_wild=$caw"
       echo "sources_total=$i"
@@ -4912,6 +6774,71 @@ update-rules)
     } > "$CLOUD_STATUS.tmp.$$" && mv "$CLOUD_STATUS.tmp.$$" "$CLOUD_STATUS"
   }
 
+  # r69: DoH/doh_nets 同步独立成函数，成功/护栏拦截/下载失败
+  # 三条路径都跑。旧版只在落盘成功后同步，guard/下载失败在
+  # 同步前 exit，write_status 把未设的 doh_cloud_n 写成 0、
+  # doh_sync 写空，面板/诊断误报 DoH=0（本地表其实完好）。
+  # 同步失败时 cloud_doh 回退上轮状态值、再回退本地表条数，
+  # 不再写 0 冒充云端空表；整轮预算不足时跳过拉取只回退。
+  _sync_doh_tables() {
+    doh_cloud_n=$(grep '^cloud_doh=' "$CLOUD_STATUS" 2>/dev/null | cut -d= -f2-)
+    case "$doh_cloud_n" in ''|*[!0-9]*|0) doh_cloud_n=$(count_domains "$DATA/doh_hosts.txt") ;; esac
+    doh_nets_cloud_n=$(grep '^cloud_doh_nets=' "$CLOUD_STATUS" 2>/dev/null | cut -d= -f2-)
+    case "$doh_nets_cloud_n" in ''|*[!0-9]*|0) doh_nets_cloud_n=$(count_domains "$DATA/doh_nets.txt") ;; esac
+    doh_sync=fail; doh_nets_sync=fail
+    # r72: 黑白名单备路下载吃光整轮预算时 DoH 同步被跳过报失败。
+    # DoH 表小，单独延长预算 90 秒保证同步跑完。
+    if [ "$(_upd_left)" -lt 90 ]; then _upd_end=$(( $(date '+%s' 2>/dev/null) + 90 )); fi
+    # 1.6.0-r11 DoH 端点表云端化: 更新成功后拉 doh.txt 与本地并集
+    # (保留用户本地新增, 云端删条不自动删本地, 防投毒/误删断网;
+    # 条数护栏 10-500, 格式逐行校验; 失败保留旧表)。
+    doh_sync=fail
+      for _doh_url in "https://rules.1006.ccwu.cc/rules/doh.txt" \
+                      "https://cdn.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-AnAn@main/doh.txt"; do
+        if fetch_url "$(bust_url "$_doh_url")" "$tmpdir/doh_cloud.txt" allow 0; then
+          awk 'NF && $0 !~ /^#/ { gsub(/^[ \t]+|[ \t\r]+$/, ""); d=tolower($0); if (d ~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/ && !seen[d]++) print d }' "$tmpdir/doh_cloud.txt" > "$tmpdir/doh_clean.txt" 2>/dev/null
+          _doh_tn=$(wc -l < "$tmpdir/doh_clean.txt" | tr -d ' ')
+          case "$_doh_tn" in ''|*[!0-9]*) _doh_tn=0 ;; esac
+          if [ "$_doh_tn" -ge 10 ] && [ "$_doh_tn" -le 500 ]; then
+            doh_cloud_n=$_doh_tn
+            { grep -vE '^[[:space:]]*(#|$)' "$DATA/doh_hosts.txt" 2>/dev/null; cat "$tmpdir/doh_clean.txt"; } \
+              | awk 'NF { d=tolower($0); if (!seen[d]++) print d }' > "$tmpdir/doh_merged.txt"
+            { echo "# DoH / HTTPDNS / DoT 端点表（云端 doh.txt 与本地并集，更新规则时同步）"; cat "$tmpdir/doh_merged.txt"; } \
+              > "$DATA/doh_hosts.txt.tmp.$$" && mv "$DATA/doh_hosts.txt.tmp.$$" "$DATA/doh_hosts.txt" && doh_sync=ok
+            echo "$now doh cloud sync: cloud=$doh_cloud_n merged=$(wc -l < "$tmpdir/doh_merged.txt" | tr -d ' ') via=$_doh_url" >> "$DATA/daemon.log" 2>/dev/null
+            break
+          fi
+        else
+          echo "$now doh cloud sync fail via=$_doh_url kind=$FETCH_KIND http=$FETCH_HTTP detail=$FETCH_DETAIL" >> "$DATA/daemon.log" 2>/dev/null
+        fi
+      done
+    # 1.6.0-r36 DoH 硬编码 IP 表云端化: 同 doh.txt 口径, 拉 doh_nets.txt
+    # 与本地并集 (保留手改, 云端删条不自动删本地; 格式逐行校验
+    # "4 <ipv4>/32" / "6 <ipv6>/128" 等专用网段, 条数护栏 10-200;
+    # 下载/校验失败保留旧表)。
+    doh_nets_sync=fail
+      for _dn_url in "https://rules.1006.ccwu.cc/rules/doh_nets.txt" \
+                      "https://cdn.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-AnAn@main/doh_nets.txt"; do
+        if fetch_url "$(bust_url "$_dn_url")" "$tmpdir/doh_nets_cloud.txt" allow 0; then
+          awk 'NF && $0 !~ /^#/ { gsub(/^[ \t]+|[ \t\r]+$/, ""); l=tolower($0);
+            if ((l ~ /^4 ([0-9]{1,3}\.){3}[0-9]{1,3}\/(2[4-9]|3[0-2])$/ && l !~ /^4 (0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|22[4-9]\.|2[3-5][0-9]\.)/) || (l ~ /^6 [0-9a-f:]+\/(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-8])$/ && l !~ /^6 (::1\/|::\/|fe[89ab]|ff|fd|fc)/)) { if (!seen[l]++) print l } }' \
+            "$tmpdir/doh_nets_cloud.txt" > "$tmpdir/doh_nets_clean.txt" 2>/dev/null
+          _dn_tn=$(wc -l < "$tmpdir/doh_nets_clean.txt" | tr -d ' ')
+          case "$_dn_tn" in ''|*[!0-9]*) _dn_tn=0 ;; esac
+          if [ "$_dn_tn" -ge 10 ] && [ "$_dn_tn" -le 200 ]; then
+            doh_nets_cloud_n=$_dn_tn
+            { grep -vE '^[[:space:]]*(#|$)' "$DATA/doh_nets.txt" 2>/dev/null; cat "$tmpdir/doh_nets_clean.txt"; } \
+              | awk 'NF { l=tolower($0); if (!seen[l]++) print l }' > "$tmpdir/doh_nets_merged.txt"
+            { echo "# DoH 硬编码 IP 表（云端 doh_nets.txt 与本地并集，更新规则时同步；只拒 80/443/853）"; cat "$tmpdir/doh_nets_merged.txt"; } \
+              > "$DATA/doh_nets.txt.tmp.$$" && mv "$DATA/doh_nets.txt.tmp.$$" "$DATA/doh_nets.txt" && doh_nets_sync=ok
+            echo "$now doh_nets cloud sync: cloud=$doh_nets_cloud_n merged=$(wc -l < "$tmpdir/doh_nets_merged.txt" | tr -d ' ') via=$_dn_url" >> "$DATA/daemon.log" 2>/dev/null
+            break
+          fi
+        else
+          echo "$now doh_nets cloud sync fail via=$_dn_url kind=$FETCH_KIND http=$FETCH_HTTP detail=$FETCH_DETAIL" >> "$DATA/daemon.log" 2>/dev/null
+        fi
+      done
+  }
   # 1.4.1-rulesync: 数量陡降护栏。云端被人推错/回滚时（12-05 出现过
   # 125725 -> 13886 并持续约 24 小时），旧版会直接替换落盘，拦截面塌掉
   # 而面板没有任何提示。这里在落盘前与「当前磁盘上的 block 条数」比对：
@@ -4930,7 +6857,7 @@ update-rules)
     if [ "$_prev_disk" -gt 0 ]; then
       _guard_floor=$((_prev_disk * (100 - _guard_pct) / 100))
       [ "$_guard_floor" -lt "$_guard_min" ] && _guard_floor=$_guard_min
-      if [ "$block_n" -gt 0 ] && [ "$block_n" -lt "$_guard_floor" ]; then
+      if [ "$block_ok" = "1" ] && [ "$block_n" -gt 0 ] && [ "$block_n" -lt "$_guard_floor" ]; then
         guard_blocked=1
         guard_reason="block rules dropped $_prev_disk -> $block_n (floor $_guard_floor, guard ${_guard_pct}%)"
       fi
@@ -4941,7 +6868,7 @@ update-rules)
     if [ "$guard_blocked" != "1" ]; then
       _prev_allow=$(count_domains "$LISTDIR/whitelist.txt")
       case "$_prev_allow" in ''|*[!0-9]*) _prev_allow=0 ;; esac
-      if [ "$allow_n" -ge 10 ] && [ "$_prev_allow" -gt 200 ] && [ $((allow_n * 2)) -lt "$_prev_allow" ]; then
+      if [ "$allow_ok" = "1" ] && [ "$allow_n" -ge 10 ] && [ "$_prev_allow" -gt 200 ] && [ $((allow_n * 2)) -lt "$_prev_allow" ]; then
         guard_blocked=1
         guard_reason="allow rules dropped $_prev_allow -> $allow_n (guard 50%)"
       fi
@@ -4951,8 +6878,14 @@ update-rules)
       _prev_wa=$(count_domains "$LISTDIR/allow_wildcard.txt")
       case "$_prev_wb" in ''|*[!0-9]*) _prev_wb=0 ;; esac
       case "$_prev_wa" in ''|*[!0-9]*) _prev_wa=0 ;; esac
-      if { [ "$_prev_wb" -gt 100 ] && [ $((wild_block_n * 2)) -lt "$_prev_wb" ]; } \
-         || { [ "$_prev_wa" -gt 100 ] && [ $((wild_allow_n * 2)) -lt "$_prev_wa" ]; }; then
+      # r61: allow 源失败（allow_n<10 走 allow_short 保留旧份）时
+      # allow 通配同样保留旧份，guard 的 allow 侧不拦整轮。
+      # r69: 通配护栏只判真下到的 kind。下载失败时新名单是空
+      # 合并（wild=0），旧版不分青红皂白报 wildcard dropped
+      # 134->0 并建议 --force，掩盖真因（下载没跑/网络失败）；
+      # 下载失败走下面 block<1000 阈值的下载失败路径如实报。
+      if { [ "$block_ok" = "1" ] && [ "$_prev_wb" -gt 100 ] && [ $((wild_block_n * 2)) -lt "$_prev_wb" ]; } \
+         || { [ "$allow_ok" = "1" ] && [ "$allow_n" -ge 10 ] && [ "$_prev_wa" -gt 100 ] && [ $((wild_allow_n * 2)) -lt "$_prev_wa" ]; }; then
         guard_blocked=1
         guard_reason="wildcard rules dropped block $_prev_wb -> $wild_block_n, allow $_prev_wa -> $wild_allow_n (guard 50%)"
       fi
@@ -4961,6 +6894,7 @@ update-rules)
   if [ "$guard_blocked" = "1" ]; then
     FAIL_KIND=guard
     FAIL_HINT=$(_fail_human block guard "新名单条数骤降（$guard_reason）" "$block_attempts")
+    _sync_doh_tables
     write_status fail "$FAIL_HINT（$guard_reason）"
     echo "$now cloud update result=fail: blocked by guard: $guard_reason (old lists kept) route=$PROXY_STATE" >> "$DATA/daemon.log" 2>/dev/null
     rm -rf "$tmpdir"; rm -f "$_sel_view" 2>/dev/null
@@ -4988,6 +6922,12 @@ update-rules)
     # 把本该放行的站点全部误杀），状态里 cloud_allow 用磁盘真实条数。
     # 只有旧白名单本身也不足 10 条（真的没得保）才继续判失败。
     allow_short=1
+    # r61: allow 通配与 whitelist 同命运保留旧份。旧逻辑只保
+    # whitelist，allow_wildcard staging 用本轮失败源的空合并
+    # 结果落盘，通配放行被冲掉（prev<=100 时 guard 也不拦）。
+    allow_wild_kept_n=$(count_domains "$LISTDIR/allow_wildcard.txt")
+    case "$allow_wild_kept_n" in ''|*[!0-9]*) allow_wild_kept_n=0 ;; esac
+    wild_allow_n=$allow_wild_kept_n
     allow_kept_n=$(count_domains "$LISTDIR/whitelist.txt")
     case "$allow_kept_n" in ''|*[!0-9]*) allow_kept_n=0 ;; esac
     if [ "$allow_kept_n" -lt 10 ]; then
@@ -4999,6 +6939,7 @@ update-rules)
   # exec 会丢 --source、重置整轮预算，且只在 fail_reason 时触发，
   # guard/partial 都等不到那次机会。
   if [ -n "$fail_reason" ]; then
+    _sync_doh_tables
     write_status fail "$fail_reason"
     echo "$now cloud update result=fail: $fail_reason (old lists kept) route=$PROXY_STATE" >> "$DATA/daemon.log" 2>/dev/null
     rm -rf "$tmpdir"
@@ -5057,7 +6998,7 @@ update-rules)
   {
     echo "# 云端规则（update-rules 生成，勿手动改）"
     echo "# 更新时间：$now"
-    echo "# 来源：rule_sources.txt（自建 ad-dns-rules，走 jsDelivr、国内镜像、中转、备路 raw）"
+    echo "# 来源：rule_sources.txt（自建 ad-dns-AnAn，走 jsDelivr、国内镜像、中转、备路 raw）"
     head -c 16777216 "$tmpdir/block_merged.txt" </dev/null
   } > "$LISTDIR/blocklist.txt.tmp.$$" || _tx_fail="stage blocklist failed"
   if [ "${allow_short:-0}" = "1" ]; then
@@ -5073,7 +7014,7 @@ update-rules)
     {
       echo "# 云端规则（update-rules 生成，勿手动改）"
       echo "# 更新时间：$now"
-      echo "# 来源：rule_sources.txt（自建 ad-dns-rules 白名单，走 jsDelivr、国内镜像、中转、备路 raw）"
+      echo "# 来源：rule_sources.txt（自建 ad-dns-AnAn 白名单，走 jsDelivr、国内镜像、中转、备路 raw）"
       head -c 16777216 "$tmpdir/allow_merged.txt" </dev/null
     } > "$LISTDIR/whitelist.txt.tmp.$$" || _tx_fail="stage whitelist failed"
   fi
@@ -5082,11 +7023,20 @@ update-rules)
     echo "# 更新时间：$now"
     head -c 16777216 "$tmpdir/block_wild_merged.txt" </dev/null
   } > "$LISTDIR/block_wildcard.txt.tmp.$$" || _tx_fail="stage block_wildcard failed"
-  {
-    echo "# 云端通配符规则（update-rules 生成，勿手动改）"
-    echo "# 更新时间：$now"
-    head -c 16777216 "$tmpdir/allow_wild_merged.txt" </dev/null
-  } > "$LISTDIR/allow_wildcard.txt.tmp.$$" || _tx_fail="stage allow_wildcard failed"
+  if [ "${allow_short:-0}" = "1" ]; then
+    # r61: allow 源失败，allow_wildcard staging 用旧文件副本
+    if [ -f "$LISTDIR/allow_wildcard.txt" ]; then
+      cp "$LISTDIR/allow_wildcard.txt" "$LISTDIR/allow_wildcard.txt.tmp.$$" || _tx_fail="stage allow_wildcard failed"
+    else
+      printf '# 云端通配符规则（update-rules 生成，勿手动改）\n' > "$LISTDIR/allow_wildcard.txt.tmp.$$" || _tx_fail="stage allow_wildcard failed"
+    fi
+  else
+    {
+      echo "# 云端通配符规则（update-rules 生成，勿手动改）"
+      echo "# 更新时间：$now"
+      head -c 16777216 "$tmpdir/allow_wild_merged.txt" </dev/null
+    } > "$LISTDIR/allow_wildcard.txt.tmp.$$" || _tx_fail="stage allow_wildcard failed"
+  fi
   # staging 校验：条数与合并结果一致才允许统一 mv。
   if [ -z "$_tx_fail" ]; then
     _tx_bn=$(count_domains "$LISTDIR/blocklist.txt.tmp.$$")
@@ -5139,9 +7089,17 @@ update-rules)
   # 1.4.1-rulesync: 本次同步完成，清掉 customize.sh 落的 dirty 标记，
   # 记下同步到的版本与条数，供 status 判断「模块更新后是否真的重新拉过」。
   _modver=$(grep '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)
+  # r61: partial 保持 dirty=1（reason=partial_allow），service
+  # 15 分钟间隔门后自动重试 allow 源；旧版 partial 也写
+  # dirty=0，等于宣告同步完成、永不重试。
   {
-    echo "dirty=0"
-    echo "reason=synced"
+    if [ "${allow_short:-0}" = "1" ]; then
+      echo "dirty=1"
+      echo "reason=partial_allow"
+    else
+      echo "dirty=0"
+      echo "reason=synced"
+    fi
     echo "synced_at=$now"
     echo "synced_block=$block_n"
     echo "module_version=$_modver"
@@ -5165,7 +7123,7 @@ update-rules)
       {
         echo "# 云端规则（update-rules 生成，勿手动改）"
         echo "# 更新时间：$now"
-        echo "# 来源：rule_sources.txt（自建 ad-dns-rules，走 jsDelivr、国内镜像、中转、备路 raw）"
+        echo "# 来源：rule_sources.txt（自建 ad-dns-AnAn，走 jsDelivr、国内镜像、中转、备路 raw）"
         echo "# 本次自动删除本地多余条目：$rules_pruned 条（云端没有）"
         head -c 16777216 "$tmpdir/cloud_exact.txt" </dev/null
       } > "$LISTDIR/blocklist.txt.prune.$$" && mv "$LISTDIR/blocklist.txt.prune.$$" "$LISTDIR/blocklist.txt"
@@ -5221,7 +7179,39 @@ update-rules)
     FAIL_KIND=local; FAIL_HINT="名单落盘后为空，已尝试从备份恢复，检查数据目录空间与权限"
     echo "$now cloud update: blocklist empty on disk (bytes=$_disk_bytes lines=$_disk_after), kept old lists" >> "$DATA/daemon.log" 2>/dev/null
   fi
-  write_status "$_final" "" 
+  _sync_doh_tables
+  # r61: 名单真落盘（ok/partial）才清 clear-cloud 标记；
+  # 失败不清，防 .bak 自愈把用户清掉的名单复活。
+  [ "$_final" != "fail" ] && rm -f "$DATA/.cloud_cleared" 2>/dev/null
+  write_status "$_final" ""
+  _disk_allow_n=$(count_domains "$LISTDIR/whitelist.txt")
+  case "$_disk_allow_n" in ''|*[!0-9]*) _disk_allow_n=0 ;; esac
+  # fix55: 完整成功才提交指纹+解析缓存（partial/fail 不提交）。
+  # 缓存存合并后（通配已过滤）的四份，下轮命中直接复用。
+  if [ "$_final" = "ok" ] && [ "$block_ok" = "1" ] && [ "$allow_ok" = "1" ] \
+     && [ -n "$block_sha" ] && [ -n "$allow_sha" ]; then
+    if cp "$tmpdir/block_merged.txt" "$DATA/.cloud_fp_block.txt.tmp.$$" 2>/dev/null \
+       && cp "$tmpdir/block_wild_merged.txt" "$DATA/.cloud_fp_block.wild.tmp.$$" 2>/dev/null \
+       && cp "$tmpdir/allow_merged.txt" "$DATA/.cloud_fp_allow.txt.tmp.$$" 2>/dev/null \
+       && cp "$tmpdir/allow_wild_merged.txt" "$DATA/.cloud_fp_allow.wild.tmp.$$" 2>/dev/null \
+       && mv "$DATA/.cloud_fp_block.txt.tmp.$$" "$DATA/.cloud_fp_block.txt" 2>/dev/null \
+       && mv "$DATA/.cloud_fp_block.wild.tmp.$$" "$DATA/.cloud_fp_block.wild" 2>/dev/null \
+       && mv "$DATA/.cloud_fp_allow.txt.tmp.$$" "$DATA/.cloud_fp_allow.txt" 2>/dev/null \
+       && mv "$DATA/.cloud_fp_allow.wild.tmp.$$" "$DATA/.cloud_fp_allow.wild" 2>/dev/null; then
+      {
+        echo "version_code=$_mod_vc"
+        echo "block_sha=$block_sha"; echo "block_n=$block_n"; echo "block_nw=$wild_block_n"
+        echo "allow_sha=$allow_sha"; echo "allow_n=$allow_n"; echo "allow_nw=$wild_allow_n"
+        echo "disk_stamp=$(_disk_stamp_fn)"
+        echo "disk_block=$_disk_after"; echo "disk_allow=$_disk_allow_n"
+        echo "doh_sync=$doh_sync"; echo "doh_n=$doh_cloud_n"
+        echo "doh_nets_sync=$doh_nets_sync"; echo "doh_nets_n=$doh_nets_cloud_n"
+      } > "$DATA/.cloud_fp.tmp.$$" && mv "$DATA/.cloud_fp.tmp.$$" "$DATA/.cloud_fp"
+    else
+      rm -f "$DATA/.cloud_fp_block.txt.tmp.$$" "$DATA/.cloud_fp_block.wild.tmp.$$" \
+            "$DATA/.cloud_fp_allow.txt.tmp.$$" "$DATA/.cloud_fp_allow.wild.tmp.$$" 2>/dev/null
+    fi
+  fi
   # 1.4.2-fix8：写完 phase 立刻清锁，别等 trap -- 真机出现过 phase 写完、
   # 锁还挂着，下一次更新被「另一轮正在进行」挡住。
   cloud_unlock
@@ -5238,15 +7228,58 @@ update-rules)
     if ! nora_enabled; then
       echo "$now cloud update: rules changed but ENABLED=0, daemon not restarted" >> "$DATA/daemon.log" 2>/dev/null
     else
-      echo "$now cloud update: rules changed ($_old_sha -> $_new_sha), restarting daemon to reload" >> "$DATA/daemon.log" 2>/dev/null
-      ( sh "$MODDIR/adblock.sh" restart >/dev/null 2>&1 & )
+      # fix55: 先热重载后验证、验不过才 restart。注意 reload.trigger
+      # 本身只重读小名单（守护 fastTick 口径，见 nora_reload_trigger
+      # 注释），大名单靠 slowTick 按 mtime 重读——所以不能写了
+      # trigger 就当生效，必须在 daemon.log 新增段里看到
+      # 「lists reloaded: rules=<新条数> whitelist=<新条数>」才算
+      # 热重载成功（counts.env 面板也能按磁盘重建，不作证据）。
+      # 守护不在跑/预算不足/20 秒内没验到 -> 原路 restart，不赌。
+      _hot_ok=0
+      _hot_pid=""; [ -f "$DATA/daemon.pid" ] && read -r _hot_pid _hot_d < "$DATA/daemon.pid" 2>/dev/null
+      case "$_hot_pid" in ''|*[!0-9]*) _hot_pid="" ;; esac
+      if [ -n "$_hot_pid" ] && kill -0 "$_hot_pid" 2>/dev/null && [ "$(_upd_left)" -ge 25 ]; then
+        _hot_off=$(stat -c %s "$DATA/daemon.log" 2>/dev/null); case "$_hot_off" in ''|*[!0-9]*) _hot_off=0 ;; esac
+        nora_reload_trigger
+        echo "$now cloud update: rules changed ($_old_sha -> $_new_sha), reload.trigger sent, verifying hot reload rules=$_disk_after whitelist=$_disk_allow_n" >> "$DATA/daemon.log" 2>/dev/null
+        _hot_wait=0
+        while [ "$_hot_wait" -lt 20 ]; do
+          sleep 1; _hot_wait=$((_hot_wait + 1)); _upd_beat
+          kill -0 "$_hot_pid" 2>/dev/null || break
+          _hot_sz=$(stat -c %s "$DATA/daemon.log" 2>/dev/null); case "$_hot_sz" in ''|*[!0-9]*) _hot_sz=0 ;; esac
+          [ "$_hot_sz" -lt "$_hot_off" ] && _hot_off=0
+          _hot_seg=$(tail -c +$((_hot_off + 1)) "$DATA/daemon.log" 2>/dev/null | grep -a 'lists reloaded:' | tail -n 1)
+          [ -n "$_hot_seg" ] || continue
+          _hot_rules=$(printf '%s' "$_hot_seg" | sed -n 's/.*rules=\([0-9][0-9]*\).*/\1/p')
+          _hot_wl=$(printf '%s' "$_hot_seg" | sed -n 's/.*whitelist=\([0-9][0-9]*\).*/\1/p')
+          if { [ "$_hot_rules" = "$_disk_after" ] || [ "$_hot_rules" = "$block_n" ]; } \
+             && { [ "$_hot_wl" = "$_disk_allow_n" ] || [ "$_hot_wl" = "$allow_n" ]; }; then
+            _hot_ok=1; break
+          fi
+        done
+      fi
+      if [ "$_hot_ok" = "1" ]; then
+        echo "$now cloud update: hot reload verified after ${_hot_wait}s (rules=$_hot_rules whitelist=$_hot_wl), daemon not restarted" >> "$DATA/daemon.log" 2>/dev/null
+      else
+        echo "$now cloud update: rules changed ($_old_sha -> $_new_sha), hot reload not verified, restarting daemon to reload" >> "$DATA/daemon.log" 2>/dev/null
+        nora_detach sh "$MODDIR/adblock.sh" restart
+      fi
     fi
   fi
-  echo "$now cloud update result=$_final: block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n disk_block=$_disk_after disk_allow=$(count_domains "$LISTDIR/whitelist.txt") allow_short=${allow_short:-0} pruned=${rules_pruned:-0} sync_ok=${rules_sync_ok:-0} sources_ok=$ok_n sources_fail=$fail_n parse=[$parse_summary] route=$PROXY_STATE" >> "$DATA/daemon.log" 2>/dev/null
+  echo "$now cloud update result=$_final: block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n disk_block=$_disk_after disk_allow=$_disk_allow_n allow_short=${allow_short:-0} pruned=${rules_pruned:-0} sync_ok=${rules_sync_ok:-0} sources_ok=$ok_n sources_fail=$fail_n parse=[$parse_summary] route=$PROXY_STATE" >> "$DATA/daemon.log" 2>/dev/null
   rm -rf "$tmpdir"
   cloud_unlock
   rm -f "$_sel_view" "$_sel_pick" 2>/dev/null
-  echo "ok block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n signature=unsigned"
+  # r61: 结尾如实报 partial/fail（旧版恒 echo ok，面板/调用方
+  # 把 partial 与落盘 fail 都当成功）。
+  if [ "$_final" = "fail" ]; then
+    echo "error: ${FAIL_HINT:-cloud update failed} block=$block_n allow=$allow_n"
+    exit 1
+  elif [ "$_final" = "partial" ]; then
+    echo "partial block=$block_n allow=${allow_kept_n:-$allow_n} wild_block=$wild_block_n wild_allow=$wild_allow_n signature=unsigned"
+  else
+    echo "ok block=$block_n allow=$allow_n wild_block=$wild_block_n wild_allow=$wild_allow_n signature=unsigned"
+  fi
   ;;
 rules-verify)
     # 1.4.1-rulesync: 对账。重新下载云端 block 源（带 cache-buster），用
@@ -5464,6 +7497,12 @@ set)
       case "$val" in ''|*[!0-9]*) echo "error: bad value"; exit 1 ;; esac
       if [ "$val" -lt 1 ] || [ "$val" -gt 720 ]; then echo "error: bad value"; exit 1; fi
       ;;
+    NIGHT_IP_OFF|PRIVATE_DNS_AUTO|WIFI_CAPTIVE_FIX)
+      case "$val" in 0|1) ;; *) echo "error: bad value"; exit 1 ;; esac
+      ;;
+    NIGHT_START|NIGHT_END)
+      cfg_value_ok "$key" "$val" || { echo "error: bad value (HH:MM)"; exit 1; }
+      ;;
     *) echo "error: bad key"; exit 1 ;;
   esac
   # fix54r2: set DOT_FILTER 1 前强制 dot-precheck、set DOH_FILTER 1
@@ -5494,12 +7533,21 @@ set)
         val=2
       fi
       nora_mode_apply_config "$val" || { echo "error: save config failed"; exit 1; }
+      # 1.6.0-r14 手动改档位优先：夜间时段内手动改就当晚不再自动切，
+      # 并清掉定时状态（恢复逻辑不再覆盖手动值）。
+      if [ "$(cfg_get_or NIGHT_IP_OFF 0)" = "1" ] && nora_night_window; then
+        printf 'manual %s\n' "$val" > "$DATA/.night_ip.override" 2>/dev/null
+        rm -f "$DATA/.night_ip.state" 2>/dev/null
+        cfg_set NIGHT_SAVED_MODE "" >/dev/null 2>&1
+      fi
       nora_mode_converge "$val"
       echo "ok"
       exit 0
       ;;
   esac
   cfg_set "$key" "$val" || { echo "error: save config failed"; exit 1; }
+  # 1.6.0-r14 夜间设置改完立刻评估一次，不等 service 下一分钟。
+  case "$key" in NIGHT_IP_OFF|NIGHT_START|NIGHT_END) nora_night_tick ;; PRIVATE_DNS_AUTO) nora_private_dns_auto_tick ;; WIFI_CAPTIVE_FIX) if [ "$val" = "1" ]; then nora_wifi_captive_tick; else nora_wifi_captive_restore; fi ;; DOT_FILTER) nora_enabled && nora_ipblk_call ipblk_quic_guard >/dev/null 2>&1 ;; esac
   if [ "$key" = "ENABLED" ]; then
     # 总开关低频, 仍走停-等-拉-验: 保证旧守护退干净、新守护真的在跑,
     # 失败明确报 error (v1.0.7 的语义不变, 只是判活变廉价了)
@@ -5530,6 +7578,18 @@ set)
   ;;
 ensure)
   if nora_maintain_active; then echo "ok maintain"; exit 0; fi
+  # r73: 守护已在跑直接退出；单实例锁防多路 ensure 并发；失败退避
+  # 期内直接退出。旧版每路 ensure 都全扫+抢锁+失败立刻重试，
+  # vivo 越狱 8 个 ensure 进程 CPU 41-93%。
+  if nora_enabled && nora_daemon_fast_ok; then
+    nora_ensure_backoff_record 0; echo "ok"; exit 0
+  fi
+  if ! nora_ensure_lock_acquire; then echo "ok busy"; exit 0; fi
+  trap 'nora_ensure_lock_release' EXIT
+  if nora_enabled && nora_daemon_fast_ok; then
+    nora_ensure_backoff_record 0; echo "ok"; exit 0
+  fi
+  if nora_enabled && nora_ensure_backoff_active; then echo "ok backoff"; exit 0; fi
   # 看护/开机入口：当前二进制在跑就什么都不做，否则走 start_daemon
   # 的身份校验（旧进程会被强停、半装状态拒绝启动）。
   # fix54r2: ENABLED=0 直接返回（审查 P0-1），不拉起、不改配置。
@@ -5545,12 +7605,13 @@ ensure)
     if [ -n "$_erv" ] && [ -n "$_ebv" ] && [ "$_erv" != "$_ebv" ]; then
       echo "$(date '+%Y-%m-%d %H:%M:%S') stale daemon: running=$_erv binary=$_ebv - restarting" >> "$DATA/daemon.log" 2>/dev/null
       stop_daemon >/dev/null 2>&1
-      start_daemon >/dev/null 2>&1 && echo "ok" || { echo "error: ensure failed (stale restart)"; exit 1; }
+      if start_daemon >/dev/null 2>&1; then nora_ensure_backoff_record 0; echo "ok"; else nora_ensure_backoff_record 1; echo "error: ensure failed (stale restart)"; exit 1; fi
     else
+      nora_ensure_backoff_record 0
       echo "ok"
     fi
   else
-    start_daemon >/dev/null 2>&1 && echo "ok" || { echo "error: ensure failed"; exit 1; }
+    if start_daemon >/dev/null 2>&1; then nora_ensure_backoff_record 0; echo "ok"; else nora_ensure_backoff_record 1; echo "error: ensure failed"; exit 1; fi
   fi
   ;;
 force-stop)
@@ -5558,7 +7619,8 @@ force-stop)
   # stop 会写 ENABLED=0）。
   stop_daemon && echo "ok" || { echo "error: daemon did not stop"; exit 1; }
   ;;
-daemon-state) sec_daemon_state ;;
+daemon-state) sec_daemon_state; exit 0 ;;
+root-mode) nora_root_info ;;
 dot-source)
   echo "daemon_bin_version=$(binary_version)"
   echo "running_version=$(latest_started_version)"
@@ -5660,6 +7722,10 @@ force-restart)
     echo "error: 需要 root：请在 KernelSU/APatch/Magisk 的 WebUI 中运行"
     exit 1
   fi
+  # r69: 与 ensure/start 同一把启动锁，不与看护的 start 并发互杀；
+  # 显式动作等锁释放后照常强制重启。退出时 trap 释放。
+  nora_start_lock_acquire
+  trap 'nora_start_lock_release' EXIT
   nora_maintain_set
   _pids=$(daemon_pids)
   for pid in $_pids; do kill -TERM "$pid" 2>/dev/null; done
@@ -5720,17 +7786,15 @@ force-restart)
   fi
   nora_maintain_clear
   # 1.4.2-fix12：走 daemon-run.sh 启动，退出码/信号写进 daemon.log
-  if command -v setsid >/dev/null 2>&1; then
-    setsid sh "$MODDIR/daemon-run.sh" "$BIN" "$DATA/daemon.log" "$DATA/daemon.stderr" >/dev/null 2>&1 &
-  else
-    nohup sh "$MODDIR/daemon-run.sh" "$BIN" "$DATA/daemon.log" "$DATA/daemon.stderr" >/dev/null 2>&1 &
-  fi
+  nora_detach sh "$MODDIR/daemon-run.sh" "$BIN" "$DATA/daemon.log" "$DATA/daemon.stderr"
+  # r69: 等待 5 秒→20 秒（pidfile 迟到见 restart_verify 注释）
   i=0
-  while [ "$i" -lt 25 ]; do
+  while [ "$i" -lt 80 ]; do
     if current_daemon_ok; then break; fi
-    sleep 0.2
+    sleep 0.25
     i=$((i + 1))
   done
+  is_running_invalidate
   if _verr=$(restart_verify 2>&1); then
     write_restart_result ok
     # fix54r2: 拉起成功后按档位收敛 443/IP 层（函数缺失守卫）。
@@ -5770,6 +7834,106 @@ top-apps)
         echo "uid=$_u pkg=${_pk} count=$_c"
       done
   ;;
+app-list) sec_app_list ;;
+app-labels-warm) app_labels_warm ;;
+app-rule)
+  # app-rule <包名> <allow|block|default> [uid]：写 app_rules.tsv。
+  # r60 语义（共享 uid / 双开）：
+  # - 规则按 uid 生效。同 uid 多包（共享 uid）同档：设置时保留全部
+  #   同 uid 包行并统一改成新档（后设覆盖全体，不再删掉其它包的行
+  #   造成丢失）；default 删掉该 uid 全部行（只删一个包行的话规则
+  #   还在、面板却像没删干净）。面板行内有共享提示。
+  # - 双开 uid=userId*100000+appId 与主用户是两个独立 uid，分开设；
+  #   前端传 uid 时校验：appId 部分须与该包主 uid 一致（或 cmd 按
+  #   推导出的 userId 查到该包确属此 uid），对不上明确报错，不再
+  #   静默落到主 uid。userId 不限 999（厂商分身 10/11 等同样认）。
+  _arp=$2; _arm=$3; _aru_in=$4
+  case "$_arp" in ''|*[!A-Za-z0-9._]*) echo "error: bad package"; exit 1 ;; esac
+  case "$_arm" in allow|block|default) ;; *) echo "error: bad mode"; exit 1 ;; esac
+  _pl=${NORA_PACKAGES_LIST:-/data/system/packages.list}
+  _aru_main=$(awk -v p="$_arp" '$1==p {print $2; exit}' "$_pl" 2>/dev/null)
+  case "$_aru_main" in ''|*[!0-9]*)
+    _aru_main=$(packages_xml_tmp 2>/dev/null | awk -F '\t' -v p="$_arp" '$1==p {print $2; exit}') ;;
+  esac
+  _aru=$_aru_main
+  case "$_aru_in" in
+    ''|*[!0-9]*) : ;;
+    *)
+      if [ "$_aru_in" != "$_aru_main" ]; then
+        _ar_user=$(( _aru_in / 100000 )); _ar_app=$(( _aru_in % 100000 ))
+        _ar_ok=0
+        # 算术校验：双开 uid 的 appId 必须就是该包主 uid，且 >=10000
+        if [ "$_ar_user" -ge 1 ] && [ "$_ar_app" -ge 10000 ] && [ "$_ar_app" = "$_aru_main" ]; then _ar_ok=1; fi
+        # cmd 实查兜底（主 uid 查不到/共享 uid 形态特殊时以系统为准）
+        if [ "$_ar_ok" != "1" ] && [ "$_ar_user" -ge 1 ] && \
+           cmd package list packages -U --user "$_ar_user" </dev/null 2>/dev/null | grep -qx "package:$_arp uid:$_aru_in"; then
+          _ar_ok=1
+        fi
+        [ "$_ar_ok" = "1" ] || { echo "error: uid $_aru_in does not belong to $_arp"; exit 1; }
+        _aru=$_aru_in
+      fi
+      ;;
+  esac
+  case "$_aru" in ''|*[!0-9]*) echo "error: package not found"; exit 1 ;; esac
+  [ "$_aru" -ge 10000 ] || { echo "error: system app uid $_aru not allowed"; exit 1; }
+  _arf="$DATA/app_rules.tsv"
+  nora_file_lock_acquire apprules || { echo "error: list busy"; exit 1; }
+  _art="$_arf.tmp.$$"
+  [ -f "$_arf" ] || : > "$_arf" 2>/dev/null
+  # 两遍重写：第一遍收集同 uid 冲突的末行档位（其它 uid 也顺手归一，
+  # 免得文件里留着互相打架的行）；第二遍去重（包+uid 只留一行）、
+  # 目标 uid 全部行统一新档/default 全删、目标包不在行内则补一行。
+  awk -F '[ \t]+' -v pkg="$_arp" -v uid="$_aru" -v mode="$_arm" '
+    function valid() { return (NF >= 3 && $1 ~ /^[A-Za-z0-9._]+$/ && $2 ~ /^[0-9]+$/ && $2 + 0 >= 10000 && ($3 == "allow" || $3 == "block")) }
+    FNR == NR { sub(/\r$/, "", $3); if (valid()) last[$2 + 0] = $3; next }
+    {
+      if ($0 ~ /^[ \t]*(#|$)/) { print; next }
+      sub(/\r$/, "", $3)
+      if (!valid()) next
+      u = $2 + 0
+      if (seen[$1 SUBSEP u]++) next
+      if (u == uid) {
+        shared++
+        if (mode == "default") next
+        printf "%s\t%d\t%s\n", $1, u, mode
+        if ($1 == pkg) found = 1
+      } else {
+        printf "%s\t%d\t%s\n", $1, u, last[u]
+      }
+    }
+    END {
+      if (mode != "default" && !found) printf "%s\t%d\t%s\n", pkg, uid, mode
+      printf "shared=%d\n", shared + 0 > "/dev/stderr"
+    }
+  ' "$_arf" "$_arf" > "$_art" 2> "$_art.meta"
+  _ar_shared=$(sed -n 's/^shared=//p' "$_art.meta" 2>/dev/null); rm -f "$_art.meta" 2>/dev/null
+  case "$_ar_shared" in ''|*[!0-9]*) _ar_shared=0 ;; esac
+  mv "$_art" "$_arf" 2>/dev/null || { rm -f "$_art"; nora_file_lock_release; echo "error: write failed"; exit 1; }
+  nora_file_lock_release
+  nora_reload_trigger
+  # r60: uid 专用链即时对齐（block 全端口/allow RETURN 立刻生效）；
+  # 入口链 owner 规则靠后台 ensure→sync 按 app_sig 重灌（秒级），
+  # 不阻塞面板这次点击等分桶 restore。
+  # r61: app-rule 透传同步失败。旧版恒 echo ok：uid 链没装上
+  # 面板也显示成功。规则已落盘，后台 ensure/tick 会重试，
+  # 但这次点击必须如实报失败。
+  _ar_sync_rc=0
+  if command -v ipblk_app_sync >/dev/null 2>&1; then
+    ipblk_app_sync >/dev/null 2>&1 || _ar_sync_rc=1
+  else
+    _ar_sync_rc=1
+  fi
+  nora_ipblk_reapply_bg
+  if [ "$_ar_sync_rc" != "0" ]; then
+    echo "error: app uid chain sync failed (rule saved, tick will retry) uid=$_aru mode=$_arm"
+    exit 1
+  fi
+  echo "ok uid=$_aru mode=$_arm shared_rows=$_ar_shared"
+  ;;
+night-tick) nora_night_tick; echo "ok" ;;
+minute-tick) nora_night_tick; nora_minute_settings_tick; echo "ok" ;;
+wifi-captive-tick) nora_wifi_captive_tick; echo "ok" ;;
+private-dns-auto-tick) nora_private_dns_auto_tick; echo "ok" ;;
 config-export)
   _out=/sdcard/Download
   [ -d "$_out" ] || _out=/storage/emulated/0/Download
@@ -5778,7 +7942,8 @@ config-export)
   _ts=$(date +%Y%m%d-%H%M%S 2>/dev/null)
   _tmp="$DATA/.cfgbak.$$"; mkdir -p "$_tmp" || { echo "error: no tmpdir"; exit 1; }
   cp -f "$DATA/config" "$DATA/user_whitelist.txt" "$DATA/user_blocklist.txt" \
-        "$DATA/doh_hosts.txt" "$DATA/doh_nets.txt" "$_tmp/" 2>/dev/null
+        "$DATA/doh_hosts.txt" "$DATA/doh_nets.txt" "$DATA/safety_whitelist.txt" \
+        "$DATA/app_rules.tsv" "$_tmp/" 2>/dev/null
   # fix54r2: 导出名加随机后缀，防同秒覆盖/被预占（import 按
   # nora-config-*.tar.gz 取最新，仍匹配）。
   _tar="$_out/nora-config-$_ts-$(nora_rand_token).tar.gz"
@@ -5824,7 +7989,7 @@ config-import)
     esac
     _en=${_e#./}
     case "$_en" in
-      config|user_whitelist.txt|user_blocklist.txt|doh_hosts.txt|doh_nets.txt) ;;
+      config|user_whitelist.txt|user_blocklist.txt|doh_hosts.txt|doh_nets.txt|safety_whitelist.txt|app_rules.tsv) ;;
       *) _imp_bad="$_e"; break ;;
     esac
     case "$_imp_seen" in *" $_en "*) _imp_bad="duplicate $_e"; break ;; esac
@@ -5848,7 +8013,7 @@ config-import)
   tar -xzf "$_src" -C "$_tmp" 2>/dev/null || { rm -rf "$_tmp"; echo "error: extract failed"; exit 1; }
   rm -f "$_tmp/.entries" "$_tmp/.ventries"
   # 解出后复核：必须是普通文件、不是软链、大小在限内。
-  for _f in config user_whitelist.txt user_blocklist.txt doh_hosts.txt doh_nets.txt; do
+  for _f in config user_whitelist.txt user_blocklist.txt doh_hosts.txt doh_nets.txt safety_whitelist.txt app_rules.tsv; do
     [ -e "$_tmp/$_f" ] || continue
     if [ ! -f "$_tmp/$_f" ] || [ -L "$_tmp/$_f" ]; then
       rm -rf "$_tmp"; echo "error: archive rejected ($_f is not a regular file)"; exit 1
@@ -5938,6 +8103,29 @@ config-import)
       _imp_notes="$_imp_notes DOH_FILTER=0(no valid doh_hosts)"
     fi
   fi
+  # 1.6.0-r14 safety 校验：域名或 *.域名 通配行，注释/空行放行；
+  # 坏行整单中止（safety 是保险丝，导入坏表比不导入更危险）。
+  if [ -z "$_imp_fail" ] && [ -f "$_tmp/safety_whitelist.txt" ]; then
+    LC_ALL=C awk '
+      { gsub(/^[ \t]+|[ \t]+$/, "", $0)
+        if ($0 == "" || substr($0,1,1) == "#") next
+        d = tolower($0)
+        if (substr(d, length(d), 1) == ".") d = substr(d, 1, length(d) - 1)
+        # safety 通配形态: *.域 / api*.域 / ecom*-normal-*.域
+        if (d !~ /^[a-z0-9*]([a-z0-9*-]*[a-z0-9*])?(\.[a-z0-9*]([a-z0-9*-]*[a-z0-9*])?)+$/) exit 1
+        if (d ~ /^\*+(\.\*+)+$/) exit 1
+      }' "$_tmp/safety_whitelist.txt" 2>/dev/null || _imp_fail="safety_whitelist.txt invalid"
+  fi
+  # 1.6.0-r14 app_rules 校验：包名 uid(>=10000) allow|block。
+  if [ -z "$_imp_fail" ] && [ -f "$_tmp/app_rules.tsv" ]; then
+    LC_ALL=C awk -F '[ \t]+' '
+      /^[ \t]*(#|$)/ { next }
+      NF != 3 { exit 1 }
+      $1 !~ /^[A-Za-z0-9._]+$/ { exit 1 }
+      $2 !~ /^[0-9]+$/ || $2 < 10000 { exit 1 }
+      $3 != "allow" && $3 != "block" { exit 1 }
+    ' "$_tmp/app_rules.tsv" 2>/dev/null || _imp_fail="app_rules.tsv invalid"
+  fi
   if [ -n "$_imp_fail" ]; then
     rm -rf "$_tmp"
     echo "error: import validation failed ($_imp_fail), nothing overwritten"
@@ -5949,7 +8137,7 @@ config-import)
   cfg_lock || { rm -rf "$_tmp"; echo "error: config busy"; exit 1; }
   _imp_done=""
   _imp_rc=0
-  for _f in config user_whitelist.txt user_blocklist.txt doh_hosts.txt doh_nets.txt; do
+  for _f in config user_whitelist.txt user_blocklist.txt doh_hosts.txt doh_nets.txt safety_whitelist.txt app_rules.tsv; do
     [ -f "$_tmp/$_f" ] || continue
     [ -f "$DATA/$_f" ] && cp -f "$DATA/$_f" "$DATA/$_f.$_imp_bak.bak" 2>/dev/null
     if cp -f "$_tmp/$_f" "$DATA/$_f.tmp.$$" 2>/dev/null && mv "$DATA/$_f.tmp.$$" "$DATA/$_f" 2>/dev/null; then
@@ -5982,6 +8170,9 @@ config-import)
       fi
       ;;
   esac
+  nora_reload_trigger
+  # r60: 导入可能换了 app_rules.tsv，uid 专用链即时对齐+入口后台重灌
+  case " $_imp_done " in *" app_rules.tsv "*) nora_ipblk_call ipblk_app_sync >/dev/null 2>&1; nora_ipblk_reapply_bg ;; esac
   echo "ok: restored from $_src files:$_imp_done dropped_keys:${_imp_dropped:-none} notes:${_imp_notes:-none}"
   ;;
 get-observe) sec_get_observe ;;
@@ -6025,6 +8216,14 @@ appeal)
   nora_log_gate_one "$DATA/appeals.log" 524288 rotate
   nora_ensure_trailing_newline "$DATA/appeals.log"
   echo "$(nora_now) $d uid=${_auid:-0} last=${_alast:-0}" >> "$DATA/appeals.log"
+  echo "ok"
+  ;;
+appeal-withdraw)
+  d=$(printf '%s' "$2" | tr 'A-Z' 'a-z')
+  case "$d" in ''|*[!a-z0-9.-]*) echo "error: bad domain"; exit 1 ;; esac
+  if [ -f "$DATA/appeals.log" ]; then
+    awk -v dom="$d" '$2 != dom' "$DATA/appeals.log" > "$DATA/.appeals.tmp.$$" && mv "$DATA/.appeals.tmp.$$" "$DATA/appeals.log"
+  fi
   echo "ok"
   ;;
 appeals) sec_appeals ;;
@@ -6302,9 +8501,9 @@ panel-data)
   if [ "$_pd_secs" = "--json" ]; then _pd_fmt=json; _pd_secs=${3:-core}; fi
   case "$_pd_secs" in
     core) _pd_list="status recent" ;;
-    tools) _pd_list="cloud lists top observe appeals doh" ;;
+    tools) _pd_list="cloud lists top observe appeals doh apps" ;;
     settings) _pd_list="" ;;
-    all) _pd_list="status recent cloud lists top observe appeals doh" ;;
+    all) _pd_list="status recent cloud lists top observe appeals doh apps" ;;
     *) _pd_list=$(printf '%s' "$_pd_secs" | tr ',' ' ') ;;
   esac
   # 1.4.2-fix18：panel-data 的真实执行情况落盘 —— 调用方式、耗时、退出码、
@@ -6320,28 +8519,79 @@ panel-data)
     core) _pd_cache="$DATA/.panel_core.cache" ;;
     tools) _pd_cache="$DATA/.panel_tools.cache" ;;
   esac
-  if [ -n "$_pd_cache" ] && [ "$_pd_fmt" = "sections" ] && [ -f "$_pd_cache" ]; then
-    _pd_cts=$(cat "$_pd_cache.ts" 2>/dev/null </dev/null); case "$_pd_cts" in ''|*[!0-9]*) _pd_cts=0 ;; esac
-    _pd_cage=$(( $(date '+%s' 2>/dev/null || echo 0) - _pd_cts ))
-    if [ "$_pd_cage" -ge 0 ] && [ "$_pd_cage" -lt 60 ]; then
-      cat "$_pd_cache" 2>/dev/null </dev/null
-      exit 0
+  _pd_up=$(nora_uptime)
+  if [ -n "$_pd_cache" ] && [ "$_pd_fmt" = "sections" ]; then
+    # r61: 空缓存（0 字节）当 miss——旧逻辑 .ts 新鲜就回空、
+    # 永不重算，面板一直空白。空文件顺手删掉。
+    if [ -f "$_pd_cache" ] && [ ! -s "$_pd_cache" ]; then
+      rm -f "$_pd_cache" "$_pd_cache.ts" 2>/dev/null
+    fi
+    # r62: 非空残缺缓存（首行非 @@sec:）同样删掉当 miss，
+    # 否则面板拿到无段数据、运行状态空白。
+    if [ -s "$_pd_cache" ]; then
+      _pd_ch=""; IFS= read -r _pd_ch < "$_pd_cache" 2>/dev/null; _pd_ch=${_pd_ch%"$_CR"}
+      case "$_pd_ch" in
+        '@@sec:'*) ;;
+        *) rm -f "$_pd_cache" "$_pd_cache.ts" 2>/dev/null ;;
+      esac
+    fi
+    if [ -s "$_pd_cache" ]; then
+      _pd_cts=0; [ -f "$_pd_cache.ts" ] && read -r _pd_cts _pd_d < "$_pd_cache.ts" 2>/dev/null
+      case "$_pd_cts" in ''|*[!0-9]*) _pd_cts=0 ;; esac
+      _pd_cage=$((_pd_up - _pd_cts))
+      # r69: 缓存命中也触发 ensure 自愈（守护未运行时 15 秒节流重试，
+      # 不再回 running=0 裸奔）；取数本身不等待。
+      [ "$_pd_secs" = "core" ] && nora_panel_ensure_trigger
+      if [ "$_pd_cage" -ge 0 ] && [ "$_pd_cage" -lt 60 ]; then
+        cat "$_pd_cache" 2>/dev/null </dev/null
+        exit 0
+      fi
+      # r69: 过期 stale-while-revalidate（与 panel.sh 同口径）：先回
+      # 旧缓存、后台单飞重算，面板刷新不再同步等 status 段。写操作
+      # 已清缓存走未命中同步算，不拿旧数骗人；NORA_PANEL_SYNC=1 或
+      # 本进程就是后台重算者（持锁 env）时同步算。
+      if [ -z "${NORA_PANEL_SYNC:-}" ] && [ "${NORA_PANEL_LOCK_HELD:-}" != "$_pd_secs" ]; then
+        if nora_panel_lock_try "$_pd_secs"; then
+          NORA_PANEL_LOCK_HELD=$_pd_secs
+          NORA_PANEL_LOCK_DIR=$_pd_lock
+          export NORA_PANEL_LOCK_HELD NORA_PANEL_LOCK_DIR
+          nora_detach sh -c 'trap '\''rm -rf "$NORA_PANEL_LOCK_DIR"'\'' EXIT; sh "$1" panel-data "$2"' sh "$MODDIR/adblock.sh" "$_pd_secs"
+        fi
+        cat "$_pd_cache" 2>/dev/null </dev/null
+        exit 0
+      fi
+      if ! nora_panel_lock_try "$_pd_secs"; then
+        cat "$_pd_cache" 2>/dev/null </dev/null
+        exit 0
+      fi
+    elif ! nora_panel_lock_try "$_pd_secs"; then
+      # 无缓存且别人在算：等它落缓存（最多约 15 秒），等不到自己算，
+      # 不让面板无限挂起
+      _pd_wait=0
+      while [ "$_pd_wait" -lt 15 ]; do
+        sleep 1; _pd_wait=$((_pd_wait + 1))
+        if [ -s "$_pd_cache" ]; then
+          _pd_cts=0; [ -f "$_pd_cache.ts" ] && read -r _pd_cts _pd_d < "$_pd_cache.ts" 2>/dev/null
+          case "$_pd_cts" in ''|*[!0-9]*) _pd_cts=0 ;; esac
+          _pd_cage=$(( $(nora_uptime) - _pd_cts ))
+          if [ "$_pd_cage" -ge 0 ] && [ "$_pd_cage" -lt 60 ]; then
+            cat "$_pd_cache" 2>/dev/null </dev/null
+            exit 0
+          fi
+        fi
+      done
     fi
   fi
-  # 缓存未命中才做重活：ensure 节流 60s（守护/名单自检），cfg_merge
-  # 合并默认键（stamp 快路径，配置没变时只付签名成本）。
-  _pd_ens_ts=$(cat "$DATA/.panel_ensure.stamp" 2>/dev/null </dev/null); case "$_pd_ens_ts" in ''|*[!0-9]*) _pd_ens_ts=0 ;; esac
-  if [ $(( $(date '+%s' 2>/dev/null || echo 0) - _pd_ens_ts )) -ge 60 ]; then
-    date '+%s' > "$DATA/.panel_ensure.stamp" 2>/dev/null
-    nora_ensure_all </dev/null >/dev/null 2>&1 &
-  fi
+  # 缓存未命中：ensure 后台自愈（节流见 nora_panel_ensure_trigger），
+  # cfg_merge 合并默认键（stamp 快路径）。
+  nora_panel_ensure_trigger
   cfg_merge
-  _pd_t0=$(date '+%s' 2>/dev/null)
-  _pd_ns0=$(date '+%s%N' 2>/dev/null); case "$_pd_ns0" in ''|*[!0-9]*) _pd_ns0=$((_pd_t0 * 1000000000)) ;; esac
+  # r62: 单调毫秒计时（墙钟校时回跳曾打出 ms=-2025）
+  _pd_ms0=$(nora_uptime_ms)
   _pd_secs_ms=""
   {
   for _pd_s in $_pd_list; do
-    _pd_s0=$(date '+%s%N' 2>/dev/null); case "$_pd_s0" in ''|*[!0-9]*) _pd_s0=$(date '+%s' 2>/dev/null)000000000 ;; esac
+    _pd_s0=$(nora_uptime_ms)
     printf '@@sec:%s\n' "$_pd_s"
     case "$_pd_s" in
       status) sec_status; nora_ipblk_status ;;
@@ -6356,16 +8606,64 @@ panel-data)
       top) printf '@@item:top\n'; sec_top 500 ;;
       observe) sec_observe_brief ;;
       appeals) sec_appeals ;;
+      apps) sec_app_list ;;
       doh) printf '@@item:dohwatch\n'; sec_doh_watch 20 ;;
       *) echo "error: bad section $_pd_s" ;;
     esac
-    _pd_s1=$(date '+%s%N' 2>/dev/null); case "$_pd_s1" in ''|*[!0-9]*) _pd_s1=$(date '+%s' 2>/dev/null)000000000 ;; esac
-    printf '@@secms:%s=%s\n' "$_pd_s" $(( (_pd_s1 - _pd_s0) / 1000000 )) >&2
+    _pd_s1=$(nora_uptime_ms); _pd_sms=$((_pd_s1 - _pd_s0)); [ "$_pd_sms" -lt 0 ] && _pd_sms=0
+    printf '@@secms:%s=%s\n' "$_pd_s" "$_pd_sms" >&2
   done
   } > "$DATA/.panel_data.out.$$" 2> "$DATA/.panel_data.err.$$"
-  _pd_secs_ms=$(grep '^@@secms:' "$DATA/.panel_data.err.$$" 2>/dev/null | sed 's/^@@secms://' | tr '\n' ',' | sed 's/,$//')
-  grep -v '^@@secms:' "$DATA/.panel_data.err.$$" > "$DATA/.panel_data.err2.$$" 2>/dev/null; mv "$DATA/.panel_data.err2.$$" "$DATA/.panel_data.err.$$" 2>/dev/null
+  # r62: 真 rc 立刻抓（旧版在 mv 之后抓，恒 0 掩盖段失败；
+  # 且脚本尾无 exit，尾命令假时进程退出码泄漏成 1，面板
+  # 把完整分段数据当 errno=1 失败丢弃——守护详情恒失败、
+  # core 概率失败的根因，见段尾 exit 0）。
   _pd_rc=$?
+  # fix55: 收尾内建读——secms 提取+err 过滤一趟 builtin 循环
+  # （旧版 grep|sed|tr|sed + grep 共 5 fork）
+  _pd_secs_ms=""; _pd_err1=""
+  : > "$DATA/.panel_data.err2.$$" 2>/dev/null
+  while IFS= read -r _pd_el || [ -n "$_pd_el" ]; do
+    case "$_pd_el" in
+      '@@secms:'*) _pd_secs_ms="${_pd_secs_ms:+$_pd_secs_ms,}${_pd_el#@@secms:}" ;;
+      *) printf '%s\n' "$_pd_el" >> "$DATA/.panel_data.err2.$$" 2>/dev/null
+         [ -z "$_pd_err1" ] && _pd_err1=$_pd_el ;;
+    esac
+  done < "$DATA/.panel_data.err.$$" 2>/dev/null
+  mv -f "$DATA/.panel_data.err2.$$" "$DATA/.panel_data.err.$$" 2>/dev/null
+  # r62: 输出校验+兜底。status/daemon 段缺 running=（段函数
+  # 失败/空输出）时追加完整兜底段（前端同名段后者覆盖），
+  # 守护未运行也渲染「未运行」而不是空白/失败；其余段缺失
+  # 补空段头。兜底数据不进缓存（_pd_valid=0），下轮重算。
+  _pd_valid=1; _pd_has_sec=0; _pd_st_run=0; _pd_dm_run=0; _pd_cur=""; _pd_running_val=""
+  while IFS= read -r _pd_vl || [ -n "$_pd_vl" ]; do
+    _pd_vl=${_pd_vl%"$_CR"}
+    case "$_pd_vl" in
+      '@@sec:'*) _pd_has_sec=1; _pd_cur=${_pd_vl#@@sec:} ;;
+      running=*) [ "$_pd_cur" = "status" ] && { _pd_st_run=1; _pd_running_val=${_pd_vl#running=}; }
+                 [ "$_pd_cur" = "daemon" ] && _pd_dm_run=1 ;;
+    esac
+  done < "$DATA/.panel_data.out.$$" 2>/dev/null
+  _pd_need_st=0; _pd_need_dm=0
+  case " $_pd_list " in *" status "*) [ "$_pd_st_run" = "1" ] || _pd_need_st=1 ;; esac
+  case " $_pd_list " in *" daemon "*) [ "$_pd_dm_run" = "1" ] || _pd_need_dm=1 ;; esac
+  if [ "$_pd_has_sec" = "0" ] || [ "$_pd_need_st" = "1" ] || [ "$_pd_need_dm" = "1" ]; then
+    _pd_valid=0
+    _pd_mv=$(module_version)
+    {
+      if [ "$_pd_has_sec" = "0" ]; then
+        for _pd_s in $_pd_list; do
+          case "$_pd_s" in status|daemon) ;; *) printf '@@sec:%s\n' "$_pd_s" ;; esac
+        done
+      fi
+      if [ "$_pd_need_st" = "1" ]; then
+        printf '@@sec:status\nrunning=0\nenabled=1\ncfg_keys=0\ntoday_total=0\ntoday_unique=0\ntoday_judged=0\ntoday_rate=0.0\nrules=0\nwhitelist=0\nuser_rules=0\nuser_whitelist=0\ncloud_block_wild=0\ncloud_allow_wild=0\nmodule_version=%s\ndaemon_bin_version=%s\ndaemon_pid=\nstatus_fallback=1\n' "$_pd_mv" "$_pd_mv"
+      fi
+      if [ "$_pd_need_dm" = "1" ]; then
+        printf '@@sec:daemon\npidfile_version=\nbinary_version=%s\nbinary_version_source=module_fallback\npid=\ncurrent=0\nlatest_log_version=\nexe=\nuptime=\nrunning=0\nstatus_fallback=1\n' "$_pd_mv"
+      fi
+    } >> "$DATA/.panel_data.out.$$" 2>/dev/null
+  fi
   # 1.4.2-fix19：--json 输出合法 JSON（默认仍是 @@sec: 分段，webroot 用的就是
   # 分段格式）。两种格式都由同一个 shell 进程产出，数字/字符串都带上。
   if [ "$_pd_fmt" = "json" ]; then
@@ -6412,29 +8710,55 @@ panel-data)
       }' "$DATA/.panel_data.out.$$" 2>/dev/null
   else
     cat "$DATA/.panel_data.out.$$" 2>/dev/null </dev/null
-    if [ -n "$_pd_cache" ]; then
-      cp -f "$DATA/.panel_data.out.$$" "$_pd_cache.tmp.$$" 2>/dev/null \
-        && mv -f "$_pd_cache.tmp.$$" "$_pd_cache" 2>/dev/null \
-        && date '+%s' > "$_pd_cache.ts" 2>/dev/null \
-        || rm -f "$_pd_cache.tmp.$$" 2>/dev/null
+    # r61: 空输出不进缓存；r62: 兜底/残缺输出同样不进缓存
+    # r69: mv 代 cp 少一 fork；running=0 时 ts 回拨 55 秒，下一次
+    # 打开即触发后台重算+ensure，不让「未运行」缓存躺满 60 秒。
+    _pd_out_file="$DATA/.panel_data.out.$$"
+    if [ -n "$_pd_cache" ] && [ "$_pd_valid" = "1" ] && [ -s "$DATA/.panel_data.out.$$" ]; then
+      if mv -f "$DATA/.panel_data.out.$$" "$_pd_cache" 2>/dev/null; then
+        _pd_out_file="$_pd_cache"
+        _pd_ts=$(nora_uptime)
+        [ "$_pd_running_val" = "0" ] && _pd_ts=$((_pd_ts - 55))
+        printf '%s\n' "$_pd_ts" > "$_pd_cache.ts" 2>/dev/null
+      fi
     fi
   fi
-  _pd_ns1=$(date '+%s%N' 2>/dev/null); case "$_pd_ns1" in ''|*[!0-9]*) _pd_ns1=$(date '+%s' 2>/dev/null)000000000 ;; esac
-  _pd_ms=$(( (_pd_ns1 - _pd_ns0) / 1000000 ))
-  _pd_bytes=$(wc -c < "$DATA/.panel_data.out.$$" 2>/dev/null | tr -d ' ')
-  _pd_head=$(head -c 200 "$DATA/.panel_data.out.$$" 2>/dev/null | tr '\n' '|' | tr -d '\r')
-  _pd_err=$(head -n 1 "$DATA/.panel_data.err.$$" 2>/dev/null | tr -d '\r')
-  _pd_ck=$(sed -n 's/^cfg_keys=//p' "$DATA/.panel_data.out.$$" 2>/dev/null | head -n 1)
-  # fix54r6: 外部 /system/bin/printf 在环境+参数超限时 Argument list
-  # too long（真机 stderr 刷屏）；改 shell 内建 echo 拼串，head/err 截断。
-  _pd_err=$(printf '%s' "$_pd_err" | cut -c1-160)
+  _pd_ms=$(( $(nora_uptime_ms) - _pd_ms0 )); [ "$_pd_ms" -lt 0 ] && _pd_ms=0
+  # fix55: 收尾日志内建读——bytes 用 stat，head/cfg_keys 一趟
+  # builtin 循环（cfg_keys 在 status 段靠前，找到即停），err 首行
+  # 上面过滤时已顺手拿到。旧版 wc/head/tr/sed/cut 共 8 个 fork。
+  _pd_bytes=$(stat -c %s "${_pd_out_file:-$DATA/.panel_data.out.$$}" 2>/dev/null)
+  case "$_pd_bytes" in ''|*[!0-9]*) _pd_bytes=0 ;; esac
+  _pd_head=""; _pd_ck=""; _pd_hn=0
+  while IFS= read -r _pd_ol || [ -n "$_pd_ol" ]; do
+    _pd_ol=${_pd_ol%"$_CR"}
+    if [ "$_pd_hn" -lt 3 ]; then
+      _pd_head="${_pd_head:+$_pd_head|}$_pd_ol"; _pd_hn=$((_pd_hn + 1))
+    fi
+    case "$_pd_ol" in
+      cfg_keys=*) _pd_ck=${_pd_ol#cfg_keys=}; break ;;
+    esac
+    [ "$_pd_hn" -ge 3 ] && [ "$_pd_secs" != "core" ] && [ "$_pd_secs" != "all" ] && break
+  done < "${_pd_out_file:-$DATA/.panel_data.out.$$}" 2>/dev/null
+  while [ ${#_pd_head} -gt 200 ]; do _pd_head=${_pd_head%??????????}; done
+  _pd_err=${_pd_err1%"$_CR"}
+  while [ ${#_pd_err} -gt 160 ]; do _pd_err=${_pd_err%??????????}; done
   echo "$(nora_now) panel-data args=$_pd_secs format=$_pd_fmt ms=$_pd_ms secs_ms=${_pd_secs_ms:-} rc=$_pd_rc bytes=${_pd_bytes:-0} cfg_keys=${_pd_ck:-?} head=${_pd_head:-(empty)} stderr=${_pd_err:-(none)}" >> "$DATA/panel.log" 2>/dev/null
-  _pl_n=$(wc -l < "$DATA/panel.log" 2>/dev/null | tr -d ' ')
-  case "$_pl_n" in ''|*[!0-9]*) _pl_n=0 ;; esac
+  # fix55: panel.log 行数内建数（文件封顶 200 行上下，循环很短），
+  # 超限才付一次 tail
+  _pl_n=0
+  while IFS= read -r _pl_l || [ -n "$_pl_l" ]; do _pl_n=$((_pl_n + 1)); done < "$DATA/panel.log" 2>/dev/null
   if [ "$_pl_n" -gt 200 ]; then
     tail -n 200 "$DATA/panel.log" > "$DATA/panel.log.tmp.$$" 2>/dev/null && mv -f "$DATA/panel.log.tmp.$$" "$DATA/panel.log" 2>/dev/null
   fi
   rm -f "$DATA/.panel_data.out.$$" "$DATA/.panel_data.err.$$" 2>/dev/null
+  # fix55: 本进程抢的单飞锁自己清（panel.sh wrapper 持的由其 trap 清）
+  [ "$_pd_lock_own" = "1" ] && rm -rf "$_pd_lock" 2>/dev/null
+  # r62: 显式 exit 0。旧版尾命令是 [ lock_own = 1 ] && rm，
+  # 不持锁时（daemon 段恒不持锁、core wrapper 持锁时）测试
+  # 为假、进程退出码=1，面板 errno=1 把完整数据当失败丢弃。
+  # 分段数据已输出（含兜底段），段级失败已记 panel.log rc。
+  exit 0
   ;;
 # fix54r2: iprev-* 全部守卫 ipblk 函数存在性（审查 P2）：ipblk.sh
 # 缺失时给明确 error，不报 rc127。status 类走 nora_ipblk_status。
@@ -6446,6 +8770,14 @@ iprev-tick)     if nora_maintain_active; then echo "ok maintain"; exit 0; fi; if
 iprev-boot|ipblk-boot) if ! nora_enabled; then echo "ok disabled"; exit 0; fi; if command -v ipblk_boot >/dev/null 2>&1; then ipblk_boot; else echo "error: ipblk.sh missing"; exit 1; fi ;;
 quic-residue-clean) if command -v quic_residue_clean >/dev/null 2>&1; then quic_residue_clean; else echo "error: ipblk.sh missing"; exit 1; fi ;;
 iprev-status)   nora_ipblk_status ;;
+ipblk-status-refresh)
+  _isr_lock="$DATA/.ipblk_status.lock"
+  if mkdir "$_isr_lock" 2>/dev/null; then
+    trap 'rm -rf "$_isr_lock" 2>/dev/null' EXIT INT TERM
+    NORA_STATUS_FRESH=1 nora_ipblk_status >/dev/null 2>&1
+    rm -rf "$_isr_lock" 2>/dev/null
+  fi
+  echo ok ;;
 status-slow-refresh) nora_status_slow_refresh; echo ok ;;
 iprev-sync)     if ! nora_enabled; then echo "ok disabled"; exit 0; fi; if command -v ipblk_sync >/dev/null 2>&1; then ipblk_sync && echo ok; else echo "error: ipblk.sh missing"; exit 1; fi ;;
 iprev-refresh)  if ! nora_enabled; then echo "error: ENABLED!=1（总开关关着，不刷新 IP 层）"; exit 1; fi; if command -v ipblk_refresh >/dev/null 2>&1; then ipblk_refresh; else echo "error: ipblk.sh missing"; exit 1; fi ;;

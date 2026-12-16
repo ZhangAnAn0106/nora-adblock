@@ -1,0 +1,15 @@
+[package]
+name = "nora-adblock-engine"
+version = "0.1.0"
+edition = "2021"
+description = "判定引擎: Go nora-adblockd list.go/apprules.go/dnsresp.go/ipverdict.go 的 Rust 移植, 零外部依赖"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

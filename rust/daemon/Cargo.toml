@@ -1,0 +1,26 @@
+[package]
+name = "nora-adblockd"
+version = "1.6.0"
+edition = "2021"
+description = "nora-adblockd daemon (Rust rewrite): NFQUEUE DNS/SNI/QUIC judging, iptables chains, subcommands. Replaces the Go daemon binary; scripts/panel unchanged."
+
+[[bin]]
+name = "nora-adblockd"
+path = "src/main.rs"
+
+[dependencies]
+nora-adblock-engine = { path = "../engine" }
+nora-packet = { path = "../packet" }
+# fetch/probe TLS: rustls + ring + Mozilla roots, plus Android system
+# CA store loaded at runtime (Go daemon used crypto/tls + Android CAs).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+# app-label: APK zip entries are deflate-compressed.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

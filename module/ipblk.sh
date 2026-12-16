@@ -29,6 +29,137 @@ ipblk_master_enabled() {
   [ -z "$_me_v" ] || [ "$_me_v" = "1" ]
 }
 
+# r60 按应用放行/拦截（IP 层）：app_rules.tsv（包名 uid allow|block）。
+# 有效规则按 uid 收敛：同 uid 多包（共享 uid）只认一条，后设覆盖前设
+# （文件里同 uid 冲突时末行胜，与守护/面板读取口径一致）；uid<10000
+# （系统/root）与畸形行一律不认。双开 uid=userId*100000+appId 是独立
+# uid，天然分开判定，不做任何折算。
+# 两层落地：
+#   a) 专用链 NORA_APP_UID/6 无条件挂 filter OUTPUT：block uid 全端口
+#      REJECT（整应用拦截，含直连 IP/非 443 端口），allow uid RETURN。
+#      不随 IPBLK_MODE 档位走——档位只管 IP 名单层，用户显式设的按
+#      应用规则在档位 0/1 也要生效；只受总开关 ENABLED 管。
+#   b) 三后端入口链（ipset/iptables 分桶/nft）在 IP DROP 前加 owner
+#      规则：allow RETURN（其域名 IP 在清单里也不拦）、block DROP。
+#      allow 只 RETURN 不 ACCEPT：不绕过系统 OUTPUT 其它链，靠入口链
+#      自己的 RETURN 放行 IP 层；443/DoQ 守护链同样加 allow RETURN。
+# 硬限制：owner 只认本机进程 uid——流量被代理进程封装转发（tun/
+# eBPF 重定向后以代理 uid 出网）时认不出原应用；netd 代发 DNS 同理
+# （uid=0/系统），那部分靠守护域名学习同步兜底，脚本侧无解。
+ipblk_app_chain() { if [ "$1" = "6" ]; then echo NORA_APP_UID6; else echo NORA_APP_UID; fi; }
+ipblk_app_rules_effective() { # → "uid allow|block" 逐行，uid 升序，同 uid 末行胜
+  [ -f "$DATA/app_rules.tsv" ] || return 0
+  awk -F'[ \t]+' '
+    { sub(/\r$/, "", $3) }
+    $1 ~ /^#/ || NF < 3 { next }
+    $2 !~ /^[0-9]+$/ || length($2) > 9 || $2 + 0 < 10000 { next }
+    $3 != "allow" && $3 != "block" { next }
+    { m[$2 + 0] = $3 }
+    END { for (u in m) print u, m[u] }
+  ' "$DATA/app_rules.tsv" 2>/dev/null | sort -n
+  return 0
+}
+ipblk_app_sig() { # 有效规则签名（sync/apply 判重灌用；空规则也有稳定值）
+  ipblk_app_rules_effective | cksum 2>/dev/null | awk '{print $1"-"$2}'
+}
+ipblk_app_off() { # 拆专用链（总开关关/卸载收敛；rules_off 不拆，见其注释）
+  for _ao_f in 4 6; do
+    _ao_b=$(ipblk_ipt_bin "$_ao_f")
+    command -v "$_ao_b" >/dev/null 2>&1 && ipblk_ipt_drop "$_ao_b" "$(ipblk_app_chain "$_ao_f")" >/dev/null 2>&1
+  done
+  rm -f "$DATA/.ipblk.appstate" 2>/dev/null
+  return 0
+}
+ipblk_app_sync() { # 专用 uid 链与 app_rules.tsv 对齐；签名没变且跳转在位零重建
+  if ! ipblk_master_enabled; then ipblk_app_off; return 0; fi
+  _as_eff=$(ipblk_app_rules_effective)
+  _as_sig=$(printf '%s\n' "$_as_eff" | cksum 2>/dev/null | awk '{print $1"-"$2}')
+  _as_avail=""
+  for _as_f in 4 6; do
+    command -v "$(ipblk_ipt_bin "$_as_f")" >/dev/null 2>&1 && _as_avail="$_as_avail$_as_f"
+  done
+  _as_state="$_as_sig|$_as_avail"
+  _as_prev=""; [ -f "$DATA/.ipblk.appstate" ] && read -r _as_prev < "$DATA/.ipblk.appstate" 2>/dev/null
+  if [ "$_as_state" = "$_as_prev" ]; then
+    # r69: 锁忙时不验跳转（每条 -C -w 5 等满），签名没变先放行，
+    # 下轮锁空了再验；不写假状态。
+    ipblk_ipt_lock_ok || return 0
+    # 签名没变只验跳转（被外力清掉就落到下面重建）；无规则时验无残留跳转
+    _as_ok=1
+    for _as_f in 4 6; do
+      _as_b=$(ipblk_ipt_bin "$_as_f"); _as_ch=$(ipblk_app_chain "$_as_f")
+      command -v "$_as_b" >/dev/null 2>&1 || continue
+      if [ -n "$_as_eff" ]; then
+        "$_as_b" -w 5 -t filter -C OUTPUT -j "$_as_ch" >/dev/null 2>&1 || _as_ok=0
+      else
+        "$_as_b" -w 5 -t filter -C OUTPUT -j "$_as_ch" >/dev/null 2>&1 && _as_ok=0
+      fi
+    done
+    [ "$_as_ok" = "1" ] && return 0
+  fi
+  # r69: 锁忙不重建、不写 appstate，下轮重试（旧版几十条 -w 5 堵死）
+  ipblk_ipt_lock_ok || return 1
+  _as_fail=""; _as_hard=""
+  _as_na=0; _as_nb=0
+  for _as_f in 4 6; do
+    _as_b=$(ipblk_ipt_bin "$_as_f"); _as_ch=$(ipblk_app_chain "$_as_f")
+    if ! command -v "$_as_b" >/dev/null 2>&1; then
+      # 该家族没 iptables：v6 还能靠 nft 入口规则（档位 2+nft 后端），
+      # 这里如实记日志但不让整轮失败反复重建另一家族。
+      [ -n "$_as_eff" ] && _as_fail="$_as_fail $_as_b缺失"
+      continue
+    fi
+    if [ -z "$_as_eff" ]; then
+      ipblk_ipt_drop "$_as_b" "$_as_ch" >/dev/null 2>&1
+      continue
+    fi
+    "$_as_b" -w 5 -t filter -N "$_as_ch" >/dev/null 2>&1
+    "$_as_b" -w 5 -t filter -F "$_as_ch" >/dev/null 2>&1
+    printf '%s\n' "$_as_eff" > "$DATA/.ipblk.app.$$"
+    while read -r _as_uid _as_mode; do
+      case "$_as_uid" in ''|*[!0-9]*) continue ;; esac
+      if [ "$_as_mode" = "allow" ]; then
+        "$_as_b" -w 5 -t filter -A "$_as_ch" -m owner --uid-owner "$_as_uid" -j RETURN >/dev/null 2>&1 || { _as_fail="$_as_fail $_as_b:uid$_as_uid"; _as_hard=1; }
+      elif [ "$_as_f" = "6" ]; then
+        "$_as_b" -w 5 -t filter -A "$_as_ch" -m owner --uid-owner "$_as_uid" -j REJECT --reject-with icmp6-port-unreachable >/dev/null 2>&1 || { _as_fail="$_as_fail $_as_b:uid$_as_uid"; _as_hard=1; }
+      else
+        "$_as_b" -w 5 -t filter -A "$_as_ch" -m owner --uid-owner "$_as_uid" -j REJECT --reject-with icmp-port-unreachable >/dev/null 2>&1 || { _as_fail="$_as_fail $_as_b:uid$_as_uid"; _as_hard=1; }
+      fi
+    done < "$DATA/.ipblk.app.$$"
+    rm -f "$DATA/.ipblk.app.$$" 2>/dev/null
+    ipblk_ipt_clean_jumps "$_as_b" "$_as_ch"
+    "$_as_b" -w 5 -t filter -I OUTPUT 1 -j "$_as_ch" >/dev/null 2>&1 || { _as_fail="$_as_fail $_as_b:jump"; _as_hard=1; }
+    _as_live=$("$_as_b" -w 5 -t filter -S "$_as_ch" 2>/dev/null | grep -c "^-A $_as_ch ")
+    _as_want=$(printf '%s\n' "$_as_eff" | grep -c .)
+    [ "$_as_live" = "$_as_want" ] || { _as_fail="$_as_fail $_as_b:$_as_live/$_as_want"; _as_hard=1; }
+  done
+  _as_na=$(printf '%s\n' "$_as_eff" | grep -c ' allow$'); _as_nb=$(printf '%s\n' "$_as_eff" | grep -c ' block$')
+  case "$_as_na" in ''|*[!0-9]*) _as_na=0 ;; esac
+  case "$_as_nb" in ''|*[!0-9]*) _as_nb=0 ;; esac
+  # r61: 硬失败不记成功。旧逻辑无条件写 appstate：部分 uid
+  # 规则没装上也记成功，下轮签名相同+跳转在位直接 return 0，
+  # 缺失规则永不重试（block 的应用照样联网/allow 的照样被拦）。
+  # 硬失败删 appstate 并返回非零，下轮 tick/apply 重建。
+  # iptables 二进制缺失是软失败：avail 已进 state 签名，
+  # 二进制出现后签名变化自然重建，不因此每轮重建另一家族。
+  if [ -n "$_as_hard" ]; then
+    rm -f "$DATA/.ipblk.appstate" 2>/dev/null
+  else
+    printf '%s\n' "$_as_state" > "$DATA/.ipblk.appstate" 2>/dev/null
+  fi
+  if [ "${_as_prev%%|*}" != "$_as_sig" ]; then
+    ipblk_log "按应用 uid 链已对齐 allow=$_as_na block=$_as_nb${_as_fail:+ 失败:$_as_fail}"
+    # 443/DoQ 守护链里也有 allow RETURN/block DROP，规则变了且守护链
+    # 在位时强制重建一次（不在位时下次装链自然读新规则，不白拆装）。
+    if [ "$(ipblk_quicguard_get guard)" = "1" ] || [ "$(ipblk_quicguard_get doq)" = "1" ]; then
+      ipblk_quic_guard >/dev/null 2>&1
+    fi
+  elif [ -n "$_as_fail" ]; then
+    ipblk_log "按应用 uid 链重建仍有失败:$_as_fail（下轮重试）"
+  fi
+  [ -z "$_as_hard" ]
+}
+
 # fix54r25: 内置静态 ipset（bin/ipset-<arch>，customize 复制为 $MODDIR/ipset）。
 # 系统没 ipset 命令的手机也能走 ipset 后端（hash:net 集合匹配，与 BoxProxy
 # 的 eBPF 不冲突）；内核不支持 ipset/-m set 时探测如实失败、降级 iptables。
@@ -110,9 +241,10 @@ ipblk_stop_worker() {
 ipblk_log() {
   [ -d "$DATA" ] || return 0
   printf '%s %s\n' "$(nora_now)" "$1" >> "$DATA/ipblk.log" 2>/dev/null
-  _ln=$(wc -l < "$DATA/ipblk.log" 2>/dev/null | tr -d ' ')
+  # fix55: 大小门代替每条日志 wc -l 全文件（200 行约 32KB，超了才 tail）
+  _ln=$(stat -c %s "$DATA/ipblk.log" 2>/dev/null)
   case "$_ln" in ''|*[!0-9]*) ;; *)
-    if [ "$_ln" -gt 200 ]; then
+    if [ "$_ln" -gt 32768 ]; then
       tail -n 200 "$DATA/ipblk.log" > "$DATA/ipblk.log.tmp" 2>/dev/null \
         && mv -f "$DATA/ipblk.log.tmp" "$DATA/ipblk.log" 2>/dev/null
     fi
@@ -210,7 +342,7 @@ ipblk_due() {
   case "$_le" in ''|*[!0-9]*) return 0 ;; esac
   for _df in "$LISTDIR/blocklist.txt" "$DATA/user_blocklist.txt" \
              "$LISTDIR/whitelist.txt" "$DATA/user_whitelist.txt" \
-             "$DATA/safety_whitelist.txt" "$LISTDIR/allow_wildcard.txt"; do
+             "$DATA/safety_whitelist.txt" "$DATA/app_allow_domains.txt" "$LISTDIR/allow_wildcard.txt"; do
     _dm=$(stat -c %Y "$_df" 2>/dev/null); case "$_dm" in ''|*[!0-9]*) continue ;; esac
     [ "$_dm" -gt "$_le" ] && return 0
   done
@@ -227,24 +359,52 @@ ipblk_apply_mark() { # $1=state_class $2=note：apply 状态机落盘（off/appl
   } > "$(ipblk_apply_file).tmp.$$" 2>/dev/null && mv -f "$(ipblk_apply_file).tmp.$$" "$(ipblk_apply_file)" 2>/dev/null
   return 0
 }
+# fix55: 关状态收敛只做一次。旧版每分钟 tick 的 ensure 在档位<2 时
+# 都跑一遍 rules_off（停 worker、ebpf-detach spawn、逐链 -S OUTPUT
+# 全表扫删跳转），随后 tick 尾 guard 再把 443/DoQ 链重建——每分钟
+# 一轮拆装+全表扫。apply 已是 off 墓碑且戳里记的档位没变就跳过；
+# 档位切换走 converge/ipblk_off（会更新戳），开机时 apply 不是
+# off 墓碑也会真清一次，残留不会因为跳过而常驻。
+ipblk_ensure_off_once() { # $1=戳值（档位或 off）
+  _eo_stamp="$DATA/.ipblk.offstamp"
+  _eo_prev=""; _eo_at=0
+  [ -f "$_eo_stamp" ] && read -r _eo_prev _eo_at < "$_eo_stamp" 2>/dev/null
+  case "$_eo_at" in ''|*[!0-9]*) _eo_at=0 ;; esac
+  _eo_now=$(date '+%s' 2>/dev/null); case "$_eo_now" in ''|*[!0-9]*) _eo_now=0 ;; esac
+  _eo_cls=$(ipblk_apply_field state_class)
+  # 戳 1 小时内有效：残留链被外力装回时最迟 1 小时被清（guard 链
+  # 随后由 tick 尾 fast 重建，空窗秒级）
+  if [ "$_eo_prev" = "$1" ] && [ "$_eo_cls" = "off" ] && [ "$_eo_now" -gt 0 ] \
+     && [ $((_eo_now - _eo_at)) -ge 0 ] && [ $((_eo_now - _eo_at)) -lt 3600 ]; then return 0; fi
+  # r69: 锁忙不收敛不写戳（写了戳 1 小时内不再清，残留链常驻）
+  ipblk_ipt_lock_ok || return 0
+  ipblk_rules_off >/dev/null 2>&1
+  ipblk_ipt_off_all >/dev/null 2>&1
+  printf '%s %s\n' "$1" "$_eo_now" > "$_eo_stamp" 2>/dev/null
+  return 0
+}
 ipblk_ensure() {
   if ! ipblk_master_enabled; then
     # r37: 关总开关只收敛清理，绝不灌链/刷新（防关后复活）
-    ipblk_rules_off >/dev/null 2>&1
-    ipblk_ipt_off_all >/dev/null 2>&1
-    ipblk_quicguard_put 0 "总开关关：IP 层与 443 守护链已清"
+    ipblk_app_off
+    ipblk_ensure_off_once off
+    if [ "$(ipblk_quicguard_get guard)" != "0" ] || [ "$(ipblk_quicguard_get doq)" != "0" ]; then
+      ipblk_quicguard_put 0 "总开关关：IP 层与 443 守护链已清" 0 0
+    fi
     return 0
   fi
+  # r60: 按应用 uid 链独立于 IP 档位，ensure 每轮先对齐（签名没变只
+  # 验跳转）；档位 0/1 时 IP 名单层照旧收敛关，app 规则不跟着关。
+  ipblk_app_sync >/dev/null 2>&1
   if [ "$(ipblk_enabled)" != "1" ]; then
-    ipblk_rules_off >/dev/null 2>&1
-    ipblk_ipt_off_all >/dev/null 2>&1
+    ipblk_ensure_off_once "$(ipblk_mode)"
     return 0
   fi
   # fix54r10: safety/用户放行名单比清单新（升级补了快手 CDN 豁免）
   # 时先 restore 从缓存重建清单——buildList 会剔除被 safety 覆盖
   # 域名的旧缓存 IP，否则旧清单里的 CDN IP 继续被 IP 层丢。
   if ipblk_list_ready; then
-    for _ie_w in "$DATA/safety_whitelist.txt" "$DATA/user_whitelist.txt" "$LISTDIR/whitelist.txt"; do
+    for _ie_w in "$DATA/safety_whitelist.txt" "$DATA/user_whitelist.txt" "$DATA/app_allow_domains.txt" "$LISTDIR/whitelist.txt"; do
       if [ -f "$_ie_w" ] && [ "$_ie_w" -nt "$(ipblk_list)" ]; then
         ipblk_builder --restore >/dev/null 2>&1
         break
@@ -277,7 +437,8 @@ ipblk_ensure() {
     else case "$_ie_cls" in applying|off|error|"") ipblk_apply_mark error "IP 层灌装失败 rc=$_ie_rc applied=$_ie_tot（下轮 tick 自动重试）" ;; esac; fi
     return 1
   fi
-  ipblk_log "ensure 灌装完成 applied=$_ie_tot"
+  # fix55: 健康 ensure 不记日志（每分钟一条灌装完成纯刷屏+写盘；
+  # 失败/状态变化上面已记，applied 以 ipblk.apply 为准）
   return 0
 }
 # service.sh 每分钟调一次：先收敛，再按间隔（或面板的「立即刷新」标记）跑一轮解析。
@@ -285,6 +446,7 @@ ipblk_tick() {
   # r37: ENABLED 门 + quic_guard 提到 tick 开头（守护刚死时 443
   # 回落不等 ensure/刷新跑完；fast 路径状态没变只验跳转，不全表扫）。
   if ! ipblk_master_enabled; then
+    ipblk_app_off
     ipblk_quic_guard fast >/dev/null 2>&1
     return 0
   fi
@@ -428,25 +590,43 @@ ipblk_scope_all_items() { printf 'udp 443\nudp 8443\nudp 2053\nudp 2083\nudp 208
 # 等新字段）让 r4 刷入后永不重探、eBPF 根本没试过。版本不符/缺新字段
 # 一律作废为 unknown，apply/sync 路径自动重探；status 只读不探。
 IPBLK_BACKEND_CACHE_VER=3
-ipblk_module_code() { grep -m1 '^versionCode=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2- | tr -d '\r '; }
-ipblk_backend_cache_valid() { # 0=缓存可用 1=作废（旧格式/版本变更/缺字段）
-  _bf=$(ipblk_backend_file); [ -f "$_bf" ] || return 1
-  _cv=$(grep -m1 '^cache_ver=' "$_bf" 2>/dev/null | cut -d= -f2- | tr -d '\r')
-  [ "$_cv" = "$IPBLK_BACKEND_CACHE_VER" ] || return 1
-  _mc=$(grep -m1 '^module_code=' "$_bf" 2>/dev/null | cut -d= -f2- | tr -d '\r ')
-  [ -n "$_mc" ] && [ "$_mc" = "$(ipblk_module_code)" ] || return 1
-  grep -q '^probe_ipset=' "$_bf" 2>/dev/null || return 1
-  grep -q '^probe_nft=' "$_bf" 2>/dev/null || return 1
+ipblk_module_code() {
+  _mc_v=""
+  while IFS='=' read -r _mc_k _mc_rest; do
+    [ "$_mc_k" = "versionCode" ] && { _mc_v=${_mc_rest%"$_CR"}; break; }
+  done < "$MODDIR/module.prop" 2>/dev/null
+  printf '%s\n' "$_mc_v"
+}
+# r69: backend 缓存一趟内建读完（旧版 grep x4 + module_code 三 fork，
+# status/quic_guard 每轮都付）
+_IPBLK_BACKEND_CACHE=""
+ipblk_backend_cache_load() {
+  _IPBLK_BACKEND_CACHE=unknown
+  _bf="$DATA/ipblk.backend"; [ -f "$_bf" ] || return 0
+  _cv=""; _mc=""; _bc=""; _has_ipset=0; _has_nft=0
+  while IFS='=' read -r _bk3 _bv3; do
+    _bv3=${_bv3%"$_CR"}
+    case "$_bk3" in
+      cache_ver) _cv=$_bv3 ;;
+      module_code) _mc=$_bv3 ;;
+      backend) _bc=$_bv3 ;;
+      probe_ipset) _has_ipset=1 ;;
+      probe_nft) _has_nft=1 ;;
+    esac
+  done < "$_bf" 2>/dev/null
+  [ "$_cv" = "$IPBLK_BACKEND_CACHE_VER" ] || return 0
+  [ -n "$_mc" ] && [ "$_mc" = "$(ipblk_module_code)" ] || return 0
+  [ "$_has_ipset" = "1" ] && [ "$_has_nft" = "1" ] || return 0
+  case "$_bc" in ipset|nft|iptables|none) _IPBLK_BACKEND_CACHE=$_bc ;; esac
   return 0
 }
+ipblk_backend_cache_valid() { # 0=缓存可用 1=作废（旧格式/版本变更/缺字段）
+  ipblk_backend_cache_load
+  [ "$_IPBLK_BACKEND_CACHE" != "unknown" ]
+}
 ipblk_backend_cached() { # 只读：ipset / nft / iptables / none / unknown（没探过或缓存作废）
-  ipblk_backend_cache_valid || { echo unknown; return 0; }
-  _bc=""
-  while IFS='=' read -r _bc_k _bc_v; do
-    if [ "$_bc_k" = "backend" ]; then _bc=$_bc_v; break; fi
-  done < "$(ipblk_backend_file)" 2>/dev/null
-  _bc=${_bc%"$_CR"}
-  case "$_bc" in ipset|nft|iptables|none) echo "$_bc" ;; *) echo unknown ;; esac
+  ipblk_backend_cache_load
+  printf '%s\n' "$_IPBLK_BACKEND_CACHE"
 }
 ipblk_probe_why() { # $1=ipset|nft|iptables → 缓存里的失败原因（只读）
   grep -m1 "^why_$1=" "$(ipblk_backend_file)" 2>/dev/null | cut -d= -f2- | tr -d '\r'
@@ -655,6 +835,9 @@ ipblk_rules_off() {
   # 旁路 nat/MARK/ip rule/策略路由表，并停 refresh worker。
   # 注意调用顺序：清掉 443 守护链后，tick/boot 必须在收敛之后再跑 ipblk_quic_guard
   # 按档位决定要不要重建（tick_wrap/boot 已按此顺序）。
+  # r60: 按应用 uid 专用链不在这里拆——它独立于 IP 档位/后端，换档位、
+  # 换后端、清单刷新都不许把用户显式 app 规则拆掉；总开关关走
+  # ipblk_app_off，停守护/卸载走 clear_chain_shell/动态枚举。
   ipblk_stop_worker >/dev/null 2>&1
   # fix54r25: eBPF 路径已删除；这里只做旧版残留清理——mark 规则摘掉、
   # 守护 --ebpf-detach 摘掉 r24 以前可能挂着的 tc/cgroup 程序，防升级后
@@ -667,7 +850,7 @@ ipblk_rules_off() {
   ipblk_ipset_off
   ipblk_nft_off
   ipblk_probe_residue_clean >/dev/null 2>&1
-  for _lc in NORA_QUIC_IP4 NORA_QUIC_IP6 NORA_AD_443 NORA_AD_443_6; do
+  for _lc in NORA_QUIC_IP4 NORA_QUIC_IP6 NORA_AD_443 NORA_AD_443_6 NORA_AD_DOQ NORA_AD_DOQ6; do
     if command -v iptables >/dev/null 2>&1; then
       ipblk_ipt_drop iptables "$_lc"
     fi
@@ -848,7 +1031,7 @@ ipblk_ipt_count() { # $1=bin $2=入口链 → 入口+全部子链的 DROP 条数
   [ -n "$2" ] || { echo 0; return 0; }
   set -- "$1" "$2" $(ipblk_bucket_pat "$2")
   _ic=$("$1" -w 5 -t filter -S 2>/dev/null | awk -v e="$2" -v p="$3_$4" '
-    $1 == "-A" && $NF == "DROP" && $(NF - 1) == "-j" {
+    $1 == "-A" && $NF == "DROP" && $(NF - 1) == "-j" && $0 !~ /--uid-owner/ {
       c = $2
       if (c == e) { n++; next }
       if (substr(c, 1, length(p)) == p && substr(c, length(p) + 1) ~ /^[0-9a-f]+$/) n++
@@ -877,13 +1060,13 @@ ipblk_ipt_live() { # $1=4|6
   fi
   if ! command -v "$_lv_bin" >/dev/null 2>&1; then echo "0 0 "; return 0; fi
   set -- "$_lv_bin" "$_lv_ch" $(ipblk_bucket_pat "$_lv_ch")
-  _lv_out=$("$_lv_bin" -w 5 -t filter -L -v -x -n 2>/dev/null | awk -v ch="$_lv_ch" -v p="$3_" '
+  _lv_out=$("$_lv_bin" -w 1 -t filter -L -v -x -n 2>/dev/null | awk -v ch="$_lv_ch" -v p="$3_" '
     $1 == "Chain" { cur = $2; next }
     cur == "OUTPUT" && ($3 == ch || $3 == ch "_t" || $3 == ch "_n") {
       if ($3 == ch) act = ch; else if (act == "") act = $3
       next
     }
-    $3 == "DROP" {
+    $3 == "DROP" && $0 !~ /owner/ {
       c = cur
       # gen 字母在 p 末尾：正式 a / 暂存 t / 旧代 n 三代子链都数，
       # 但只数与活动代一致的那代，避免双代并存时翻倍
@@ -957,11 +1140,60 @@ ipblk_ipt_drop() { # $1=bin $2=入口链 → 删跳转 + 清空并删入口链�
 }
 ipblk_apply_field() { awk -F= -v k="$1" '$1==k{v=substr($0,index($0,"=")+1); gsub(/\r/,"",v); print v; exit}' "$DATA/ipblk.apply" 2>/dev/null; }
 ipblk_apply2_field() { awk -F= -v k="$1" '$1==k{v=substr($0,index($0,"=")+1); gsub(/\r/,"",v); print v; exit}' "$DATA/ipblock.state" 2>/dev/null; }
-ipblk_list_total() { _lt_f=$(ipblk_list); if [ -f "$_lt_f" ]; then _lt_t=$(grep -c '^[46]' "$_lt_f" 2>/dev/null); else _lt_t=0; fi
-  case "$_lt_t" in ''|*[!0-9]*) _lt_t=0 ;; esac; echo "$_lt_t"; }
+ipblk_list_total() {
+  # fix55: 条数缓存——缓存文件比清单新就直接读（tick/due/ensure
+  # 每分钟多次调用，旧版每次 grep 全清单）。清单一重写 mtime 变新，
+  # 缓存自动失效重算并回填。
+  _lt_f=$(ipblk_list); _lt_cf="$DATA/.ipblk.listtotal"
+  if [ -f "$_lt_f" ] && [ -f "$_lt_cf" ] && [ "$_lt_cf" -nt "$_lt_f" ]; then
+    read -r _lt_t < "$_lt_cf" 2>/dev/null
+    case "$_lt_t" in ''|*[!0-9]*) ;; *) echo "$_lt_t"; return 0 ;; esac
+  fi
+  if [ -f "$_lt_f" ]; then _lt_t=$(grep -c '^[46]' "$_lt_f" 2>/dev/null); else _lt_t=0; fi
+  case "$_lt_t" in ''|*[!0-9]*) _lt_t=0 ;; esac
+  [ -f "$_lt_f" ] && printf '%s\n' "$_lt_t" > "$_lt_cf.tmp.$$" 2>/dev/null && mv -f "$_lt_cf.tmp.$$" "$_lt_cf" 2>/dev/null
+  echo "$_lt_t"
+}
 
+# r69: xtables 锁探针。锁被挂死的 netd iptables-restore 占住时
+# （diag1734：ip6tables-restore 挂 4 分钟、iptables-restore 挂
+# 3 分钟），每条 iptables -w 5 都等满 5 秒：quic_guard fast 验
+# 跳转 32 条 -C = 160 秒、app_sync/empty_guard 同理，service
+# 看护与 ensure 全堵在里面，守护没人拉、443 链也没装上。
+# 先探锁（-w 1，只看是不是 lock 错误，链不存在算锁可用），
+# 忙就整轮跳过保留旧状态，下轮 5 秒轮调重试；进程内缓存 3 秒。
+_IPT_LOCK_OK=""; _IPT_LOCK_AT=0
+ipblk_ipt_lock_ok() {
+  _lk_up=0; read -r _lk_up _lk_d < /proc/uptime 2>/dev/null; _lk_up=${_lk_up%%.*}
+  case "$_lk_up" in ''|*[!0-9]*) _lk_up=0 ;; esac
+  if [ -n "$_IPT_LOCK_OK" ] && [ $((_lk_up - _IPT_LOCK_AT)) -ge 0 ] && [ $((_lk_up - _IPT_LOCK_AT)) -lt 3 ]; then
+    [ "$_IPT_LOCK_OK" = "1" ]
+    return $?
+  fi
+  _IPT_LOCK_AT=$_lk_up
+  command -v iptables >/dev/null 2>&1 || { _IPT_LOCK_OK=1; return 0; }
+  _lk_err=$(iptables -w 1 -t filter -L NORA_AD_443 -n 2>&1 >/dev/null)
+  case "$_lk_err" in
+    *lock*|*Lock*|*"Resource temporarily unavailable"*)
+      _IPT_LOCK_OK=0
+      _lk_stamp="$DATA/.ipt_lock_busy.stamp"
+      _lk_last=0; [ -f "$_lk_stamp" ] && read -r _lk_last _lk_d < "$_lk_stamp" 2>/dev/null
+      case "$_lk_last" in ''|*[!0-9]*) _lk_last=0 ;; esac
+      if [ $((_lk_up - _lk_last)) -ge 60 ] || [ $((_lk_up - _lk_last)) -lt 0 ]; then
+        printf '%s\n' "$_lk_up" > "$_lk_stamp" 2>/dev/null
+        ipblk_log "xtables 锁被占（$_lk_err），本轮跳过 iptables 收敛，下轮重试"
+      fi
+      return 1 ;;
+    *) _IPT_LOCK_OK=1; return 0 ;;
+  esac
+}
 # 面板/诊断用的三态判定：解析未运行 / 解析被代理劫持 / 清单为空 / 运行中
-ipblk_daemon_up() { "$BIN" --status 2>/dev/null | grep -q '^running'; }
+# r69: 不再 spawn 守护 --status（guard 高频路径）；is_running 带
+# 节流且 pidfile 丢失时全扫兜底，语义不降级。
+ipblk_daemon_up() {
+  if command -v is_running >/dev/null 2>&1; then is_running; return $?; fi
+  ipblk_daemon_up_fast
+}
 # r37: 5s 轮调的快速判活——读 pidfile+cmdline，不 spawn 二进制。
 ipblk_daemon_up_fast() {
   _du_pid=$(awk 'NR==1{print $1}' "$DATA/daemon.pid" 2>/dev/null)
@@ -972,13 +1204,68 @@ ipblk_daemon_up_fast() {
     *) return 1 ;;
   esac
 }
-ipblk_quicguard_put() { printf 'guard=%s\nnote=%s\nupdated=%s\n' "$1" "$2" "$(nora_now)" > "$DATA/ipblk.quicguard" 2>/dev/null; }
+ipblk_quicguard_put() { # $1=guard $2=note $3=doq $4=doq_want
+  printf 'guard=%s\ndoq=%s\ndoq_want=%s\nnote=%s\nupdated=%s\n' "$1" "${3:-0}" "${4:-0}" "$2" "$(nora_now)" > "$DATA/ipblk.quicguard" 2>/dev/null
+}
 ipblk_quicguard_get() { awk -F= -v k="$1" '$1==k{v=substr($0,index($0,"=")+1); gsub(/\r/,"",v); print v; exit}' "$DATA/ipblk.quicguard" 2>/dev/null; }
 ipblk_quic_guard_chain() { if [ "$1" = "6" ]; then echo NORA_AD_443_6; else echo NORA_AD_443; fi; }
+ipblk_doq_chain() { if [ "$1" = "6" ]; then echo NORA_AD_DOQ6; else echo NORA_AD_DOQ; fi; }
+# fix55 DoQ 覆盖：DOT_FILTER 开 + 档位 1 时，UDP 853/784（DNS-over-QUIC）
+# 由模块自己在内核侧 REJECT——守护档位 1 只拒 QUIC 端口、DOT 只进队列
+# 判 TCP 853，DoQ 原来整条漏过。装链前过系统解析器预检（与 dot-precheck
+# 同口径）：私人 DNS 是 hostname 模式且解析器在拦截表里（又不在放行表）
+# 时不装，防系统解析被自己掐断；opportunistic/off 不受影响（UDP 853
+# 被拒只会回落 DoT/53）。预检结果缓存 120 秒，guard 高频轮调不反复
+# spawn settings/扫大名单；hostname 模式才扫名单（私人 DNS 自动切换
+# 开着时恒为 opportunistic，零扫描）。
+ipblk_doq_precheck_ok() {
+  _dp_stamp="$DATA/.doq_precheck"
+  _dp_now=$(date '+%s' 2>/dev/null); case "$_dp_now" in ''|*[!0-9]*) _dp_now=0 ;; esac
+  if [ -f "$_dp_stamp" ]; then
+    read -r _dp_at _dp_res _dp_why < "$_dp_stamp" 2>/dev/null
+    case "$_dp_at" in ''|*[!0-9]*) _dp_at=0 ;; esac
+    if [ "$_dp_now" -gt 0 ] && [ $((_dp_now - _dp_at)) -ge 0 ] && [ $((_dp_now - _dp_at)) -lt 120 ]; then
+      _doq_why=$_dp_why
+      [ "$_dp_res" = "ok" ] && return 0 || return 1
+    fi
+  fi
+  _dp_res=ok; _doq_why="-"
+  if command -v settings >/dev/null 2>&1; then
+    _dp_pm=$(settings get global private_dns_mode 2>/dev/null | tr -d ' \r\n')
+    if [ "$_dp_pm" = "hostname" ]; then
+      _dp_pd=$(settings get global private_dns_specifier 2>/dev/null | tr -d ' \r\n')
+      _dp_pd=${_dp_pd%.}
+      case "$_dp_pd" in ''|null) : ;;
+        *)
+          _dp_in() { # $1=域名 $2=文件：精确或子域命中
+            [ -f "$2" ] && awk -v d="$1" '
+              { sub(/#.*/, ""); gsub(/[ \t\r]/, ""); sub(/^!/, ""); if ($0 == "") next
+                if ($0 == d || (length($0) < length(d) && substr(d, length(d)-length($0)) == "."$0)) hit = 1 }
+              END { exit(hit ? 0 : 1) }' "$2" 2>/dev/null
+          }
+          if _dp_in "$_dp_pd" "$DATA/user_whitelist.txt" || _dp_in "$_dp_pd" "$DATA/safety_whitelist.txt"; then
+            _doq_why="系统私人 DNS $_dp_pd 在放行表"
+          else
+            for _dp_f in "$DATA/doh_hosts.txt" "$LISTDIR/blocklist.txt" "$DATA/user_blocklist.txt"; do
+              if _dp_in "$_dp_pd" "$_dp_f"; then
+                _dp_res=blocked; _doq_why="系统私人 DNS $_dp_pd 在拦截表，DoQ 拒绝不装防断网"
+                break
+              fi
+            done
+          fi
+          ;;
+      esac
+    fi
+  fi
+  [ "$_dp_now" -gt 0 ] && printf '%s %s %s\n' "$_dp_now" "$_dp_res" "$_doq_why" > "$_dp_stamp" 2>/dev/null
+  [ "$_dp_res" = "ok" ]
+}
 
 # 解析/守护起不来时的档位回落：档位 1（或 2 档回落 1）而守护没在跑时，模块自己在内核侧
 # 拒绝 UDP 443，让 App 回 TCP。只用 iptables 逐条链 + REJECT，**不用 NFQUEUE、不碰 ipset/nft**。
 ipblk_quic_guard() { # $1=fast: service 5s 轮调/tick 开头用，状态没变不全表扫
+  # r69: 锁忙整轮跳过、保留旧状态文件（不假报已收敛），下轮重试
+  ipblk_ipt_lock_ok || return 0
   _qg_fast=0; [ "${1:-}" = "fast" ] && _qg_fast=1
   _qg_m=$(ipblk_mode); _qg_run=0
   if [ "$_qg_fast" = "1" ]; then ipblk_daemon_up_fast && _qg_run=1; else ipblk_daemon_up && _qg_run=1; fi
@@ -989,9 +1276,12 @@ ipblk_quic_guard() { # $1=fast: service 5s 轮调/tick 开头用，状态没变�
     # 守护恢复后链仍挂 OUTPUT 第 1 位全拒 UDP，判定永远进不了队列。
     for _qg_f in 4 6; do
       _qg_b=$(ipblk_ipt_bin "$_qg_f")
-      command -v "$_qg_b" >/dev/null 2>&1 && ipblk_ipt_drop "$_qg_b" "$(ipblk_quic_guard_chain "$_qg_f")"
+      if command -v "$_qg_b" >/dev/null 2>&1; then
+        ipblk_ipt_drop "$_qg_b" "$(ipblk_quic_guard_chain "$_qg_f")"
+        ipblk_ipt_drop "$_qg_b" "$(ipblk_doq_chain "$_qg_f")"
+      fi
     done
-    ipblk_quicguard_put 0 "无可用内核后端（$(ipblk_backend_all_why)）：IP 层降级，UDP443 由守护 QUIC 解析兜底"
+    ipblk_quicguard_put 0 "无可用内核后端（$(ipblk_backend_all_why)）：IP 层降级，UDP443 由守护 QUIC 解析兜底" 0 0
     return 0
   fi
   _qg_want=0; _qg_note="-"
@@ -1025,63 +1315,116 @@ ipblk_quic_guard() { # $1=fast: service 5s 轮调/tick 开头用，状态没变�
       else _qg_want=1; _qg_note="档位 2 但守护未跑且 IP 层没起来：按档位回落，内核侧拒绝 UDP 443 让 App 回 TCP"; fi ;;
   esac
   # r37: 总开关关 = want 恒 0（拆链），任何调用方都装不回来。
+  _qg_master=1
   if ! ipblk_master_enabled; then
+    _qg_master=0
     _qg_want=0; _qg_note="总开关关：不拦 UDP 443，守护链已清"
   fi
+  # fix55: DoQ 独立于 443 guard——守护在跑时 guard=0，但档位 1+DOT 开
+  # 时 UDP 853/784 仍要拒（守护不判 DoQ）。档位 2 由守护 QUIC 解析
+  # 判定覆盖、档位 0 不拦，都不装 DoQ 链。
+  _qg_doq_want=0; _doq_why="-"
+  if [ "$_qg_master" = "1" ] && [ "$_qg_m" = "1" ] && [ "$(cfg_get_or DOT_FILTER 0)" = "1" ]; then
+    if ipblk_doq_precheck_ok; then
+      _qg_doq_want=1
+      _qg_note="$_qg_note；DoQ UDP 853/784 已拒绝（DOT 开+档位 1）"
+    else
+      _qg_note="$_qg_note；$_doq_why"
+    fi
+  fi
   _qg_prev=$(ipblk_quicguard_get guard)
+  _qg_prev_doq=$(ipblk_quicguard_get doq)
   # r50: guard 回落端口与守护 quicPorts 对齐（旧版只拒 443，守护一死
   # alt 端口 QUIC 全漏，档位 1 的拒绝语义只剩一半）。
   _qg_ports="443 8443 2053 2083 2087 2096"
-  if [ "$_qg_fast" = "1" ] && [ "$_qg_want" = "$_qg_prev" ]; then
-    if [ "$_qg_want" = "0" ]; then
-      # r50: 状态文件说 guard=0 不等于链真不在（旧版残留/后端切换遗留
-      # 都能让链挂着全拒）；验一遍跳转，残留就落到下面真拆。
-      _qg_left=0
+  _qg_doq_ports="853 784"
+  if [ "$_qg_fast" = "1" ] && [ "$_qg_want" = "$_qg_prev" ] && [ "$_qg_doq_want" = "$_qg_prev_doq" ]; then
+    # 状态没变：只验跳转（want=1 全在 / want=0 全不在，残留就落到
+    # 下面真拆），不重建链、不全表扫。443 与 DoQ 两条链同口径。
+    _qg_ok=1
+    for _qg_spec in "guard $_qg_want $_qg_ports" "doq $_qg_doq_want $_qg_doq_ports"; do
+      set -- $_qg_spec; _qg_kind=$1; _qg_w=$2; shift 2
       for _qg_f in 4 6; do
-        _qg_b=$(ipblk_ipt_bin "$_qg_f"); _qg_ch=$(ipblk_quic_guard_chain "$_qg_f")
+        _qg_b=$(ipblk_ipt_bin "$_qg_f")
+        if [ "$_qg_kind" = "doq" ]; then _qg_ch=$(ipblk_doq_chain "$_qg_f"); else _qg_ch=$(ipblk_quic_guard_chain "$_qg_f"); fi
         command -v "$_qg_b" >/dev/null 2>&1 || continue
-        for _qg_p in $_qg_ports; do
-          "$_qg_b" -w 5 -t filter -C OUTPUT -p udp --dport "$_qg_p" -j "$_qg_ch" >/dev/null 2>&1 && _qg_left=1
+        for _qg_p in "$@"; do
+          if [ "$_qg_w" = "1" ]; then
+            "$_qg_b" -w 5 -t filter -C OUTPUT -p udp --dport "$_qg_p" -j "$_qg_ch" >/dev/null 2>&1 || _qg_ok=0
+          else
+            "$_qg_b" -w 5 -t filter -C OUTPUT -p udp --dport "$_qg_p" -j "$_qg_ch" >/dev/null 2>&1 && _qg_ok=0
+          fi
         done
       done
-      [ "$_qg_left" = "0" ] && return 0
-    else
-      # want=1 且上轮已装：只验两族全部端口跳转还在，不重建链/不全表扫。
-      _qg_ok=1
-      for _qg_f in 4 6; do
-        _qg_b=$(ipblk_ipt_bin "$_qg_f"); _qg_ch=$(ipblk_quic_guard_chain "$_qg_f")
-        command -v "$_qg_b" >/dev/null 2>&1 || continue
-        for _qg_p in $_qg_ports; do
-          "$_qg_b" -w 5 -t filter -C OUTPUT -p udp --dport "$_qg_p" -j "$_qg_ch" >/dev/null 2>&1 || _qg_ok=0
-        done
-      done
-      [ "$_qg_ok" = "1" ] && return 0
-    fi
+    done
+    [ "$_qg_ok" = "1" ] && return 0
   fi
-  for _qg_f in 4 6; do
-    _qg_b=$(ipblk_ipt_bin "$_qg_f"); _qg_ch=$(ipblk_quic_guard_chain "$_qg_f")
-    command -v "$_qg_b" >/dev/null 2>&1 || continue
-    if [ "$_qg_want" = "1" ]; then
-      ipblk_ipt_clean_jumps "$_qg_b" "$_qg_ch"
-      "$_qg_b" -w 5 -t filter -N "$_qg_ch" >/dev/null 2>&1
-      "$_qg_b" -w 5 -t filter -F "$_qg_ch" >/dev/null 2>&1
-      for _qg_p in $_qg_ports; do
-        if [ "$_qg_f" = "6" ]; then
-          "$_qg_b" -w 5 -t filter -A "$_qg_ch" -p udp --dport "$_qg_p" -j REJECT --reject-with icmp6-port-unreachable >/dev/null 2>&1
-        else
-          "$_qg_b" -w 5 -t filter -A "$_qg_ch" -p udp --dport "$_qg_p" -j REJECT --reject-with icmp-port-unreachable >/dev/null 2>&1
-        fi
-        "$_qg_b" -w 5 -t filter -C OUTPUT -p udp --dport "$_qg_p" -j "$_qg_ch" >/dev/null 2>&1 \
-          || "$_qg_b" -w 5 -t filter -I OUTPUT 1 -p udp --dport "$_qg_p" -j "$_qg_ch" >/dev/null 2>&1
-      done
-    else
-      ipblk_ipt_drop "$_qg_b" "$_qg_ch"
-    fi
+  for _qg_spec in "guard $_qg_want $_qg_ports" "doq $_qg_doq_want $_qg_doq_ports"; do
+    set -- $_qg_spec; _qg_kind=$1; _qg_w=$2; shift 2
+    for _qg_f in 4 6; do
+      _qg_b=$(ipblk_ipt_bin "$_qg_f")
+      if [ "$_qg_kind" = "doq" ]; then _qg_ch=$(ipblk_doq_chain "$_qg_f"); else _qg_ch=$(ipblk_quic_guard_chain "$_qg_f"); fi
+      command -v "$_qg_b" >/dev/null 2>&1 || continue
+      if [ "$_qg_w" = "1" ]; then
+        ipblk_ipt_clean_jumps "$_qg_b" "$_qg_ch"
+        "$_qg_b" -w 5 -t filter -N "$_qg_ch" >/dev/null 2>&1
+        "$_qg_b" -w 5 -t filter -F "$_qg_ch" >/dev/null 2>&1
+        # r60: 按应用规则排在端口 REJECT 前——allow 应用的 UDP443/DoQ
+        # 不被守护链误拒（RETURN 回 OUTPUT 继续走其余判定），block 应用
+        # 直接 DROP。规则变化时 ipblk_app_sync 会强制重建本链。
+        ipblk_app_rules_effective | while read -r _qg_uid _qg_mode; do
+          case "$_qg_uid" in ''|*[!0-9]*) continue ;; esac
+          if [ "$_qg_mode" = "allow" ]; then
+            "$_qg_b" -w 5 -t filter -A "$_qg_ch" -m owner --uid-owner "$_qg_uid" -j RETURN >/dev/null 2>&1
+          else
+            "$_qg_b" -w 5 -t filter -A "$_qg_ch" -m owner --uid-owner "$_qg_uid" -j DROP >/dev/null 2>&1
+          fi
+        done
+        for _qg_p in "$@"; do
+          if [ "$_qg_f" = "6" ]; then
+            "$_qg_b" -w 5 -t filter -A "$_qg_ch" -p udp --dport "$_qg_p" -j REJECT --reject-with icmp6-port-unreachable >/dev/null 2>&1
+          else
+            "$_qg_b" -w 5 -t filter -A "$_qg_ch" -p udp --dport "$_qg_p" -j REJECT --reject-with icmp-port-unreachable >/dev/null 2>&1
+          fi
+          "$_qg_b" -w 5 -t filter -C OUTPUT -p udp --dport "$_qg_p" -j "$_qg_ch" >/dev/null 2>&1 \
+            || "$_qg_b" -w 5 -t filter -I OUTPUT 1 -p udp --dport "$_qg_p" -j "$_qg_ch" >/dev/null 2>&1
+        done
+      else
+        ipblk_ipt_drop "$_qg_b" "$_qg_ch"
+      fi
+    done
   done
-  ipblk_quicguard_put "$_qg_want" "$_qg_note"
+  # r69: 装/拆后验跳转再写状态。旧版 iptables 全失败也写 want，
+  # 面板显示「已拒绝 UDP443」而内核根本没链（diag1734 OUTPUT 无
+  # NORA 跳转、note 却称已拒绝）。验首端口每家族，失败如实写
+  # 实际状态，下轮 fast 轮调 want!=prev 自动重试。
+  _qg_actual=$_qg_want; _qg_doq_actual=$_qg_doq_want
+  for _qg_spec in "guard $_qg_want 443" "doq $_qg_doq_want 853"; do
+    set -- $_qg_spec; _qg_kind=$1; _qg_w=$2; _qg_p=$3
+    for _qg_f in 4 6; do
+      _qg_b=$(ipblk_ipt_bin "$_qg_f")
+      if [ "$_qg_kind" = "doq" ]; then _qg_ch=$(ipblk_doq_chain "$_qg_f"); else _qg_ch=$(ipblk_quic_guard_chain "$_qg_f"); fi
+      command -v "$_qg_b" >/dev/null 2>&1 || continue
+      if [ "$_qg_w" = "1" ]; then
+        if ! "$_qg_b" -w 2 -t filter -C OUTPUT -p udp --dport "$_qg_p" -j "$_qg_ch" >/dev/null 2>&1; then
+          if [ "$_qg_kind" = "doq" ]; then _qg_doq_actual=0; else _qg_actual=0; fi
+          _qg_note="$_qg_note；guard 链装载失败（$_qg_b 跳转不在位，下轮重试）"
+        fi
+      else
+        if "$_qg_b" -w 2 -t filter -C OUTPUT -p udp --dport "$_qg_p" -j "$_qg_ch" >/dev/null 2>&1; then
+          if [ "$_qg_kind" = "doq" ]; then _qg_doq_actual=1; else _qg_actual=1; fi
+          _qg_note="$_qg_note；guard 链拆除未完成（$_qg_b 跳转残留，下轮重试）"
+        fi
+      fi
+    done
+  done
+  ipblk_quicguard_put "$_qg_actual" "$_qg_note" "$_qg_doq_actual" "$_qg_doq_want"
   # fix54r4: 只在状态变化时记日志，tick 每分钟调不刷屏
-  if [ "$_qg_want" = "1" ] && [ "$_qg_prev" != "1" ]; then
+  if [ "$_qg_actual" = "1" ] && [ "$_qg_prev" != "1" ]; then
     ipblk_log "档位回落：内核侧拒绝 UDP 443（$_qg_note）"
+  fi
+  if [ "$_qg_doq_actual" = "1" ] && [ "$_qg_prev_doq" != "1" ]; then
+    ipblk_log "DoQ 覆盖：内核侧拒绝 UDP 853/784（DOT 开+档位 1，系统解析器预检通过）"
   fi
   return 0
 }
@@ -1137,7 +1480,7 @@ ipblk_empty_retry() {
 }
 ipblk_tick_wrap() {
   # r37: 关总开关 tick 只做 443 链清理收敛，不拿 tick 锁不 ensure。
-  if ! ipblk_master_enabled; then ipblk_quic_guard fast >/dev/null 2>&1; return 0; fi
+  if ! ipblk_master_enabled; then ipblk_app_off; ipblk_quic_guard fast >/dev/null 2>&1; return 0; fi
   # fix54r2 (P1-15): tick 锁移 $DATA（不再 /data/local/tmp），owner 写 pid+token，
   # 函数内显式解锁、不设 trap 污染调用方；stale 只回收锁主已死或超龄的锁。
   _tl="$DATA/nora_tick.lock"
@@ -1159,7 +1502,10 @@ ipblk_tick_wrap() {
   ipblk_tick
   _trc=$?
   case "$(ipblk_state_class)" in idle|empty) ipblk_empty_retry ;; esac
-  ipblk_quic_guard
+  # fix55: tick 尾 guard 走 fast（want 没变只验跳转）；旧版非 fast
+  # 每分钟无条件拆链重建 443 链。applied 变化导致 want 翻转时
+  # fast 路径 want!=prev 照样真装/真拆，不迟到。
+  ipblk_quic_guard fast
   # fix54r2: 只删自己那把锁（token 校验）
   [ "$(cat "$_tl/owner" 2>/dev/null)" = "$_ttok" ] && rm -rf "$_tl" 2>/dev/null
   return $_trc
@@ -1167,6 +1513,7 @@ ipblk_tick_wrap() {
 ipblk_boot() { # 开机：清残留 → 兜底对齐 → 按档位守 443 → 立刻跑一轮（清单空/没跑过/过期）
   quic_residue_clean >/dev/null 2>&1
   if ! ipblk_master_enabled; then
+    ipblk_app_off
     ipblk_probe_residue_clean >/dev/null 2>&1
     ipblk_rules_off >/dev/null 2>&1
     ipblk_ipt_off_all >/dev/null 2>&1
@@ -1197,10 +1544,13 @@ ipblk_ipt_fill() { # $1=bin $2=入口链 $3=家族 $4=CIDR 列表（addr/plen �
   set -- $_fi_b $(ipblk_bucket_pat "$_fi_c"); _fi_p=$2; _fi_gen=$3
   _fi_bf="$DATA/ipblk.ipt.fill.$$"
   _fi_subs="$DATA/ipblk.ipt.subs.$$"
+  _fi_app="$DATA/ipblk.ipt.app.$$"
+  ipblk_app_rules_effective > "$_fi_app" 2>/dev/null
   # fix54r4: awk 生成分桶 restore 文件。入口链 uid0 RETURN 最先，其后本层
   # DROP（聚合出的大网段），最后分发跳转；中层/叶链同理 DROP 在分发之前，
   # 保证大网段不被分发绕过。CIDR 再过一遍严格校验，防调用方直传注入。
-  printf '%s\n' "$_fi_ipl" | awk -v entry="$_fi_c" -v P="$_fi_p" -v gen="$_fi_gen" -v fm="$_fi_fm" -v subsfile="$_fi_subs" '
+  printf '%s\n' "$_fi_ipl" | awk -v entry="$_fi_c" -v P="$_fi_p" -v gen="$_fi_gen" -v fm="$_fi_fm" -v subsfile="$_fi_subs" -v appfile="$_fi_app" '
+    BEGIN { while ((getline al < appfile) > 0) { split(al, ap, " "); if (ap[1] ~ /^[0-9]+$/ && (ap[2] == "allow" || ap[2] == "block")) { na++; auid[na] = ap[1]; amode[na] = ap[2] } } close(appfile) }
     function hexv(h,   v,i) { v = 0; for (i = 1; i <= length(h); i++) v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1; return v }
     function addrule(chain, rule) { rules[chain] = rules[chain] rule "\n"; chains[chain] = 1 }
     function dispatch(chain, dst, target, weight,   k) {
@@ -1285,6 +1635,9 @@ ipblk_ipt_fill() { # $1=bin $2=入口链 $3=家族 $4=CIDR 列表（addr/plen �
       print "-A " entry " -m mark --mark 33554432/33554432 -j RETURN"
       print "-A " entry " -m mark --mark 50331648/50331648 -j RETURN"
       print "-A " entry " -m owner --uid-owner 0 -j RETURN"
+      # r60: 按应用 owner 规则在 IP DROP/分发前——allow 放行（其域名
+      # IP 在清单里也不拦），block 整应用 DROP（scope 端口内）。
+      for (ai = 1; ai <= na; ai++) print "-A " entry " -m owner --uid-owner " auid[ai] " -j " (amode[ai] == "allow" ? "RETURN" : "DROP")
       # 分发规则按桶大小降序，热点桶先匹配，平均扫描再降一截
       for (i = 2; i <= nd; i++) {
         tc = dchain[i]; td = ddst[i]; tt = dtgt[i]; tw = dw[i]; j = i - 1
@@ -1328,7 +1681,7 @@ ipblk_ipt_fill() { # $1=bin $2=入口链 $3=家族 $4=CIDR 列表（addr/plen �
     "$_fi_b" -w 5 -t filter -F "$_fi_old" >/dev/null 2>&1
     "$_fi_b" -w 5 -t filter -X "$_fi_old" >/dev/null 2>&1
   done
-  rm -f "$_fi_bf" "$_fi_subs" 2>/dev/null
+  rm -f "$_fi_bf" "$_fi_subs" "$_fi_app" 2>/dev/null
   return 0
 }
 
@@ -1465,7 +1818,7 @@ ipblk_ipt_off_fam() { # $1=4|6
   # 跳转按 -S OUTPUT 全文逐条删到删不动（clean_jumps），不再只删固定形态/条数。
   _bin=$(ipblk_ipt_bin "$1"); _ch=$(ipblk_ipt_chain "$1")
   if ! command -v "$_bin" >/dev/null 2>&1; then return 0; fi
-  for _c in "$_ch" "${_ch}_t" "${_ch}_n" "$(ipblk_quic_guard_chain "$1")"; do
+  for _c in "$_ch" "${_ch}_t" "${_ch}_n" "$(ipblk_quic_guard_chain "$1")" "$(ipblk_doq_chain "$1")"; do
     ipblk_ipt_drop "$_bin" "$_c"
   done
   return 0
@@ -1533,10 +1886,10 @@ ipblk_rules_state() { # $1=4|6
   case "$(ipblk_backend_cached)" in
     ipset)
       if [ "$1" = "4" ]; then
-        _rvs=$(iptables -w 5 -t filter -S OUTPUT 2>/dev/null | grep -c -- "-j $(ipblk_ichain4)\$")
+        _rvs=$(iptables -w 1 -t filter -S OUTPUT 2>/dev/null | grep -c -- "-j $(ipblk_ichain4)\$")
       else
         command -v ip6tables >/dev/null 2>&1 || { echo 0; return; }
-        _rvs=$(ip6tables -w 5 -t filter -S OUTPUT 2>/dev/null | grep -c -- "-j $(ipblk_ichain6)\$")
+        _rvs=$(ip6tables -w 1 -t filter -S OUTPUT 2>/dev/null | grep -c -- "-j $(ipblk_ichain6)\$")
       fi
       case "$_rvs" in ''|*[!0-9]*) _rvs=0 ;; esac
       [ "$_rvs" -ge "$_rs_need" ] && echo 1 || echo 0
@@ -1550,7 +1903,7 @@ ipblk_rules_state() { # $1=4|6
     iptables|unknown)
       _rs_bin=$(ipblk_ipt_bin "$1"); _rs_ch=$(ipblk_ipt_chain "$1")
       command -v "$_rs_bin" >/dev/null 2>&1 || { echo 0; return; }
-      _rvs=$("$_rs_bin" -w 5 -t filter -S OUTPUT 2>/dev/null | grep -c -- "-j $_rs_ch\$")
+      _rvs=$("$_rs_bin" -w 1 -t filter -S OUTPUT 2>/dev/null | grep -c -- "-j $_rs_ch\$")
       case "$_rvs" in ''|*[!0-9]*) _rvs=0 ;; esac
       [ "$_rvs" -ge "$_rs_need" ] && echo 1 || echo 0
       ;;
@@ -1609,6 +1962,22 @@ ipblk_ipset_ensure_chain() { # $1=bin $2=入口链 $3=集合名
       "$1" -w 5 -t filter -I "$2" 1 -m mark --mark "$_ec_m/$_ec_m" -j RETURN >/dev/null 2>&1
     done
   fi
+  # r60: 按应用 owner 规则——先删全部非 root 的旧 owner 规则（防陈旧
+  # uid/排在 set DROP 后），再按有效规则插到豁免头（前 4 条）之后、
+  # set DROP 之前：allow RETURN、block DROP。
+  "$1" -w 5 -t filter -S "$2" 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i == "--uid-owner") print $(i + 1) }' | sort -u | while read -r _ec_uid; do
+    case "$_ec_uid" in ''|*[!0-9]*|0) continue ;; esac
+    while "$1" -w 5 -t filter -D "$2" -m owner --uid-owner "$_ec_uid" -j RETURN >/dev/null 2>&1; do :; done
+    while "$1" -w 5 -t filter -D "$2" -m owner --uid-owner "$_ec_uid" -j DROP >/dev/null 2>&1; do :; done
+  done
+  _ec_pos=5
+  ipblk_app_rules_effective > "$DATA/.ipblk.app.$$" 2>/dev/null
+  while read -r _ec_uid _ec_mode; do
+    case "$_ec_uid" in ''|*[!0-9]*) continue ;; esac
+    if [ "$_ec_mode" = "allow" ]; then _ec_tgt=RETURN; else _ec_tgt=DROP; fi
+    "$1" -w 5 -t filter -I "$2" "$_ec_pos" -m owner --uid-owner "$_ec_uid" -j "$_ec_tgt" >/dev/null 2>&1 && _ec_pos=$((_ec_pos + 1))
+  done < "$DATA/.ipblk.app.$$"
+  rm -f "$DATA/.ipblk.app.$$" 2>/dev/null
   ipblk_scope_items | while read -r _ec_p _ec_port; do # r48 alt-HTTPS
     "$1" -w 5 -t filter -C "$2" -p "$_ec_p" --dport "$_ec_port" -m set --match-set "$3" dst -j DROP >/dev/null 2>&1 \
       || "$1" -w 5 -t filter -A "$2" -p "$_ec_p" --dport "$_ec_port" -m set --match-set "$3" dst -j DROP >/dev/null 2>&1
@@ -1678,6 +2047,17 @@ ipblk_nft_apply() { # → "<v4>|<v6>|ok" / "<v4>|<v6>|error:…"
     echo "add rule inet $_nf_tab output meta mark & 33554432 == 33554432 accept"
     echo "add rule inet $_nf_tab output meta mark & 50331648 == 50331648 accept"
     echo "add rule inet $_nf_tab output meta skuid 0 accept"
+    # r60: 按应用 skuid 规则在 scope DROP 前且不限端口——allow accept
+    # （只放行本 nft 链，iptables 侧靠专用链 RETURN+入口 RETURN）、
+    # block counter drop 整应用（含直连 IP/非 scope 端口）。
+    ipblk_app_rules_effective | while read -r _nf_uid _nf_mode; do
+      case "$_nf_uid" in ''|*[!0-9]*) continue ;; esac
+      if [ "$_nf_mode" = "allow" ]; then
+        echo "add rule inet $_nf_tab output meta skuid $_nf_uid accept"
+      else
+        echo "add rule inet $_nf_tab output meta skuid $_nf_uid counter drop"
+      fi
+    done
     ipblk_scope_items | while read -r _nf_p _nf_port; do # r48 alt-HTTPS
       echo "add rule inet $_nf_tab output $_nf_p dport $_nf_port ip daddr @ip4 counter drop"
       echo "add rule inet $_nf_tab output $_nf_p dport $_nf_port ip6 daddr @ip6 counter drop"
@@ -1707,10 +2087,14 @@ ipblk_mark_cleanup() {
 
 ipblk_apply() {
   ipblk_master_enabled || return 1 # r37: 关总开关不灌链
+  # r61: app_sync 硬失败并入 apply 错误（apply_ok=0 下轮重试），
+  # 不再吞掉——旧版 uid 链缺规则 apply 还报成功。
+  _app_err=""
+  ipblk_app_sync >/dev/null 2>&1 || _app_err="app_uid_chain_sync_failed"
   # fix54r2 (P1-19): apply 前强制 net_filter，假地址/保留段不进内核链
   ipblk_net_filter >/dev/null 2>&1
   _f=$(ipblk_list)
-  _a4=0; _a6=0; _err=""; _note=""; _cap=$(ipblk_max); _i6=0
+  _a4=0; _a6=0; _err="$_app_err"; _note=""; _cap=$(ipblk_max); _i6=0
   _v4=0; _v6=0; _cut=0
   if [ ! -f "$_f" ]; then
     _note="no_list"
@@ -1777,6 +2161,10 @@ ipblk_apply() {
     [ "$_i6" = "0" ] && _note="$_note；v6 这条没动（没有可用 ip6tables）"
   fi
   rm -f "$DATA/.ipblk.counts.4" "$DATA/.ipblk.counts.6" 2>/dev/null # fix54r6: 灌装后计数缓存作废
+  # r61: app uid 链硬失败合并进 _err（分支里 _err 可能被覆写）
+  if [ -n "$_app_err" ]; then
+    case " $_err " in *" $_app_err "*) ;; *) _err="${_err:+$_err }$_app_err" ;; esac
+  fi
   _ok=0; [ -z "$_err" ] && _ok=1
   # fix54r24: 灌装失败原因人话落 ipblk.log（真机只见 rc=1 无从下手）
   [ "$_ok" = "1" ] || ipblk_log "IP 灌装失败 backend=$(ipblk_backend_cached) applied=$((_a4 + _a6)) 原因：${_err:-未知}"
@@ -1804,6 +2192,9 @@ ipblk_apply() {
     echo "state_text=$(ipblk_state_text $((_a4 + _a6)))"
     echo "apply_note=$_note"
     echo "list_hash=$(cksum "$(ipblk_list)" 2>/dev/null | awk '{print $1"-"$2}')"
+    echo "app_sig=$(ipblk_app_sig)"
+    echo "app_allow_uids=$(ipblk_app_rules_effective | awk '$2=="allow"{printf "%s%s", (n++ ? "," : ""), $1}')"
+    echo "app_block_uids=$(ipblk_app_rules_effective | awk '$2=="block"{printf "%s%s", (n++ ? "," : ""), $1}')"
   } > "$_ap_tmp" 2>/dev/null && mv -f "$_ap_tmp" "$(ipblk_apply_file)" 2>/dev/null || rm -f "$_ap_tmp" 2>/dev/null
   [ "$_ok" = "1" ]
 }
@@ -1849,15 +2240,40 @@ ipblk_net_put() {
   # fix54r2: 键限 [A-Za-z0-9_]、值清洗换行/CR，状态文件不被注入多行键值
   case "$1" in ''|*[!A-Za-z0-9_]*) return 0 ;; esac
   _npv=$(printf '%s' "$2" | tr -d '\r\n')
+  # fix55: 值没变不重写状态文件（net_filter 每分钟写 net_fake 两次）
+  [ "$(ipblk_net_get "$1")" = "$_npv" ] && return 0
   _nff=$(ipblk_net_state_file); _tmp="$_nff.tmp.$$"
   { if [ -f "$_nff" ]; then grep -v "^$1=" "$_nff" 2>/dev/null; fi; printf '%s=%s\n' "$1" "$_npv"; } > "$_tmp" 2>/dev/null && mv "$_tmp" "$_nff" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
   return 0
 }
+_NET_SNAP=0
+ipblk_net_snapshot() {
+  _NET_net_bypass=""; _NET_net_dev=""; _NET_net_table=""; _NET_net_note=""
+  _NET_net_fake=""; _NET_net_egress=""; _NET_net_hijacked=""; _NET_net_active=""
+  _NET_net_probe_domain=""; _NET_net_probe_direct=""; _NET_net_probe_bypass=""
+  if [ -f "$DATA/ipblk.net" ]; then
+    while IFS='=' read -r _ns_k _ns_v; do
+      case "$_ns_k" in
+        net_bypass|net_dev|net_table|net_note|net_fake|net_egress|net_hijacked|net_active|net_probe_domain|net_probe_direct|net_probe_bypass)
+          _ns_v=${_ns_v%"$_CR"}; eval "_NET_$_ns_k=\$_ns_v" ;;
+      esac
+    done < "$DATA/ipblk.net" 2>/dev/null
+  fi
+  _NET_SNAP=1
+  return 0
+}
 ipblk_net_get() { # fix54r10: 内建 read 零 fork（status 每轮调十余次）
+  # r69: 快照命中直接打印，不再每键重读 ipblk.net
+  if [ "${_NET_SNAP:-0}" = "1" ]; then
+    case "$1" in
+      net_bypass|net_dev|net_table|net_note|net_fake|net_egress|net_hijacked|net_active|net_probe_domain|net_probe_direct|net_probe_bypass)
+        eval "printf '%s\\n' \"\$_NET_$1\""; return 0 ;;
+    esac
+  fi
   _ng_v=""
   while IFS='=' read -r _ng_k _ng_rest; do
     if [ "$_ng_k" = "$1" ]; then _ng_v=$_ng_rest; break; fi
-  done < "$(ipblk_net_state_file)" 2>/dev/null
+  done < "$DATA/ipblk.net" 2>/dev/null
   printf '%s\n' "${_ng_v%"$_CR"}"
 }
 # 假地址 / 不可路由地址：代理的 fake-ip 池、保留段、RFC1918、组播、链路本地等
@@ -2123,25 +2539,59 @@ ipblk_net_bypass_off() {
 }
 # 兜底过滤：万一还是进来了假地址 / 不可路由地址，直接从清单和缓存里剔掉（免得白占 IPBLK_MAX 条上限）
 ipblk_net_filter() {
-  _lf=$(ipblk_list); _fd=0
-  if [ -s "$_lf" ]; then
-    _tmp="$_lf.tmp.$$"; : > "$_tmp"
-    while IFS= read -r _ln; do
-      case "$_ln" in '#'*|'') printf '%s\n' "$_ln" >> "$_tmp"; continue ;; esac
-      set -- $_ln
-      _fam=$1; _ip=$2
-      if [ -z "$_ip" ] || ipblk_is_bogus_ip "$_ip"; then _fd=$((_fd + 1)); continue; fi
-      printf '%s\t%s\n' "$_fam" "$_ip" >> "$_tmp"
-    done < "$_lf"
-    # fix54r2: 临时文件不存在（写失败）就不覆盖清单
-    if [ -f "$_tmp" ]; then mv "$_tmp" "$_lf" 2>/dev/null || rm -f "$_tmp"; fi
+  # fix55: mtime+size 戳——清单与 ipcache 都没变就直接返回。旧版
+  # 每分钟 tick 都逐行重写 ipblock.list（每行一个 tr fork）+ awk
+  # 重写 ipcache 并无条件 mv，mtime 每分钟刷新还连带触发下游
+  # 到期/重灌判定。过滤改 awk 一遍；写 tmp 后内容无变化不 mv。
+  _lf=$(ipblk_list); _cf="$DATA/ipcache.tsv"; _fd=0; _cfd=0
+  _nf_sig="$(stat -c '%Y-%s' "$_lf" 2>/dev/null)|$(stat -c '%Y-%s' "$_cf" 2>/dev/null)"
+  _nf_stamp="$DATA/.netfilter.stamp"
+  if [ -f "$_nf_stamp" ]; then
+    read -r _nf_prev < "$_nf_stamp" 2>/dev/null
+    if [ "$_nf_prev" = "$_nf_sig" ] && [ -n "$(ipblk_net_get net_fake)" ]; then
+      return 0
+    fi
   fi
-  _cf="$DATA/ipcache.tsv"; _cfd=0
-  if [ -s "$_cf" ]; then
-    _tmp="$_cf.tmp.$$"; _cfn=$(wc -l < "$_cf")
-    awk -v now="$(date +%s)" 'BEGIN{FS="\t"}
+  if [ -s "$_lf" ]; then
+    _tmp="$_lf.tmp.$$"
+    awk -v dropfile="$_tmp.drop" '
       function bogus(ip,   low,m) {
-        # fix54r2: 与 ipblk_is_bogus_ip 同步——大写 v6、::ffff:127.*、TEST-NET、240/4
+        # 与 ipblk_is_bogus_ip 同步——大写 v6、::ffff:127.*、TEST-NET、240/4
+        if (ip == "") return 1
+        low = tolower(ip)
+        if (index(low, ":") > 0) {
+          if (low == "::" || low == "::1" || low ~ /^0:/ || low ~ /^(fc|fd|ff)/ || low ~ /^fe[89ab]/ || low ~ /^2001:db8:/ || low ~ /^64:ff9b::/) return 1
+          if (low ~ /^::ffff:/) { m = substr(low, 8); if (index(m, ".") > 0) return bogus(m); if (m ~ /^(7f|a00|c0a8|a9fe|c612|c613)/) return 1 }
+          return 0
+        }
+        if (low ~ /^(0\.|10\.|127\.|169\.254\.|192\.168\.|198\.18\.|198\.19\.|255\.)/) return 1
+        if (low ~ /^(192\.0\.2\.|198\.51\.100\.|203\.0\.113\.)/) return 1
+        if (low ~ /^(22[4-9]\.|23[0-9]\.|24[0-9]\.|25[0-5]\.)/) return 1
+        if (low ~ /^100\.(6[4-9]|[7-9][0-9]|1[0-2][0-7])\./) return 1
+        if (low ~ /^172\.(1[6-9]|2[0-9]|3[01])\./) return 1
+        return 0
+      }
+      /^#/ || NF == 0 { print; next }
+      NF < 2 || bogus($2) { dropped++; next }
+      { printf "%s\t%s\n", $1, $2 }
+      END { print dropped + 0 > dropfile }
+    ' "$_lf" > "$_tmp" 2>/dev/null
+    _arc=$?
+    if [ "$_arc" -eq 0 ] && [ -f "$_tmp" ]; then
+      read -r _fd < "$_tmp.drop" 2>/dev/null; case "$_fd" in ''|*[!0-9]*) _fd=0 ;; esac
+      if cmp -s "$_tmp" "$_lf" 2>/dev/null; then rm -f "$_tmp" 2>/dev/null
+      else mv "$_tmp" "$_lf" 2>/dev/null || rm -f "$_tmp" 2>/dev/null; fi
+    else
+      ipblk_log "net_filter 清单 awk 失败 rc=$_arc，保留原清单"
+      rm -f "$_tmp" 2>/dev/null; _fd=0
+    fi
+    rm -f "$_tmp.drop" 2>/dev/null
+  fi
+  if [ -s "$_cf" ]; then
+    _tmp="$_cf.tmp.$$"
+    awk -v now="$(date +%s)" -v dropfile="$_tmp.drop" 'BEGIN{FS="\t"}
+      function bogus(ip,   low,m) {
+        # 与 ipblk_is_bogus_ip 同步——大写 v6、::ffff:127.*、TEST-NET、240/4
         if (ip == "") return 1
         low = tolower(ip)
         if (index(low, ":") > 0) {
@@ -2159,23 +2609,28 @@ ipblk_net_filter() {
       /^#/ || NF < 2 { print; next }
       {
         ip = $2; eqt = $3
-        if (ip == "0.0.0.0" || ip == "::") { if (eqt ~ /^[0-9]+$/ && eqt + 0 <= now) next; print; next }
-        if (bogus(ip)) next
+        if (ip == "0.0.0.0" || ip == "::") { if (eqt ~ /^[0-9]+$/ && eqt + 0 <= now) { dropped++; next } print; next }
+        if (bogus(ip)) { dropped++; next }
         print
-      }' "$_cf" > "$_tmp"
+      }
+      END { print dropped + 0 > dropfile }' "$_cf" > "$_tmp" 2>/dev/null
     _arc=$?
     # fix54r2: awk 失败不覆盖缓存（旧逻辑无条件 mv，awk 挂了就把 ipcache 清空）
     if [ "$_arc" -eq 0 ] && [ -f "$_tmp" ]; then
-      _cfd=$((_cfn - $(wc -l < "$_tmp")))
-      mv "$_tmp" "$_cf" 2>/dev/null || rm -f "$_tmp"
+      read -r _cfd < "$_tmp.drop" 2>/dev/null; case "$_cfd" in ''|*[!0-9]*) _cfd=0 ;; esac
+      if cmp -s "$_tmp" "$_cf" 2>/dev/null; then rm -f "$_tmp" 2>/dev/null
+      else mv "$_tmp" "$_cf" 2>/dev/null || rm -f "$_tmp" 2>/dev/null; fi
     else
       ipblk_log "fix54r2: net_filter 缓存 awk 失败 rc=$_arc，保留原 ipcache"
       rm -f "$_tmp" 2>/dev/null
       _cfd=0
     fi
+    rm -f "$_tmp.drop" 2>/dev/null
   fi
   ipblk_net_put net_fake "$_fd"
   ipblk_net_put net_fake_cache "$_cfd"
+  # 戳记过滤后的 mtime+size，下轮没变直接返回
+  printf '%s\n' "$(stat -c '%Y-%s' "$_lf" 2>/dev/null)|$(stat -c '%Y-%s' "$_cf" 2>/dev/null)" > "$_nf_stamp" 2>/dev/null
   [ "$_fd" -gt 0 ] && ipblk_log "过滤假地址：清单里剔掉 $_fd 条（缓存 $_cfd 条）"
   return 0
 }
@@ -2222,23 +2677,39 @@ ipblk_netcheck() {
 ipblk_doh_merge() { # 把 DoH 解析结果（data/doh.cache）并进 IP 清单（建表器不看这个文件）
   _df="$DATA/doh.cache"; _lf=$(ipblk_list)
   [ -s "$_df" ] && [ -f "$_lf" ] || return 0
+  # fix55: mtime+size 戳——doh.cache 与清单都没变不重复 sort 全清单
+  _dm_sig="$(stat -c '%Y-%s' "$_df" 2>/dev/null)|$(stat -c '%Y-%s' "$_lf" 2>/dev/null)"
+  _dm_stamp="$DATA/.dohmerge.stamp"
+  if [ -f "$_dm_stamp" ]; then
+    read -r _dm_prev < "$_dm_stamp" 2>/dev/null
+    [ "$_dm_prev" = "$_dm_sig" ] && return 0
+  fi
   _dnw=$(date +%s)
   # fix54r2: DoH 缓存并入前同样只收 IP 字符集、临时名带 $$、结果非空才替换
   { head -1 "$_lf"
     { tail -n +2 "$_lf"; awk -F'\t' -v n="$_dnw" '$1=="b" && $3+0 > n && $2 ~ /^[0-9a-fA-F:.]+$/ && $2 !~ /:::/ && $2 !~ /\.\./ { print (index($2, ":") > 0 ? "6" : "4") "\t" $2 }' "$_df" 2>/dev/null; } | sort -u
   } > "$_lf.dh.$$" 2>/dev/null
-  if [ -s "$_lf.dh.$$" ]; then mv "$_lf.dh.$$" "$_lf" 2>/dev/null || rm -f "$_lf.dh.$$"; else rm -f "$_lf.dh.$$" 2>/dev/null; fi
+  if [ -s "$_lf.dh.$$" ] && ! cmp -s "$_lf.dh.$$" "$_lf" 2>/dev/null; then
+    mv "$_lf.dh.$$" "$_lf" 2>/dev/null || rm -f "$_lf.dh.$$"
+  else
+    rm -f "$_lf.dh.$$" 2>/dev/null
+  fi
+  printf '%s\n' "$(stat -c '%Y-%s' "$_df" 2>/dev/null)|$(stat -c '%Y-%s' "$_lf" 2>/dev/null)" > "$_dm_stamp" 2>/dev/null
   return 0
 }
 ipblk_sync_locked() {
   if ! ipblk_master_enabled; then
+    ipblk_app_off
     ipblk_rules_off >/dev/null 2>&1; ipblk_ipt_off_all >/dev/null 2>&1; return 0
   fi
   ipblk_doh_merge >/dev/null 2>&1
   # 档位是这一层唯一的事实来源：只有「IP 拦截」(2) 才工作。
-  [ "$(ipblk_enabled)" = "1" ] || { ipblk_rules_off >/dev/null 2>&1; ipblk_ipt_off_all >/dev/null 2>&1; return 0; }
+  # r60: 按应用 uid 链独立于档位，sync 直调（iprev-sync）也要对齐。
+  ipblk_app_sync >/dev/null 2>&1
+  [ "$(ipblk_enabled)" = "1" ] || { ipblk_rules_off >/dev/null 2>&1; ipblk_ipt_off_all >/dev/null 2>&1; ipblk_app_sync >/dev/null 2>&1; return 0; }
   _bk=$(ipblk_backend)
   if [ "$_bk" = "none" ]; then
+    ipblk_app_sync >/dev/null 2>&1 # r60: IP 后端全挂时 uid 专用链仍尽量生效
     # fix54r2: 后端不行只落盘原因、记状态，不写回 IPBLK_MODE=1 改用户档位
     # （面板下拉下方与卡里红字都读这条原因；修好后下轮 sync 自动清）。
     ipblock_fallback "无可用后端（$(ipblk_backend_all_why)）：IP 层降级，UDP443 由守护 QUIC 解析兜底，档位保持 2"
@@ -2247,32 +2718,27 @@ ipblk_sync_locked() {
   ipblock_fallback_clear
   _f=$(ipblk_list)
   _ap=$(ipblk_apply_file)
-  _now_hash=""
-  [ -f "$_f" ] && _now_hash=$(cksum "$_f" 2>/dev/null | awk '{print $1"-"$2}')
-  _last_hash=$(grep -m1 '^list_hash=' "$_ap" 2>/dev/null | cut -d= -f2-)
-  _rs=$(ipblk_rules_state 4)
-  _sc=$(ipblk_scope); _sc_last=$(cat "$(ipblk_scope_file)" 2>/dev/null)
-  _bk_last=$(grep -m1 '^backend=' "$_ap" 2>/dev/null | cut -d= -f2-)
-  _cap=$(ipblk_max); _cap_last=$(grep -m1 '^max=' "$_ap" 2>/dev/null | cut -d= -f2-)
-  # fix54r2 (P1-12): v6 链缺失也修复——清单有 v6 且 ip6tables 可用但 v6 跳转
-  # 不在，就不能因为 v4 正常而跳过 apply
-  _rs6=1
-  if [ "$(ipblk_ipt6_cached)" = "1" ]; then
-    _l6n=$(awk -F'\t' '$1=="6" && $2!=""' "$_f" 2>/dev/null | grep -c .)
-    case "$_l6n" in ''|*[!0-9]*) _l6n=0 ;; esac
-    if [ "$_l6n" -gt 0 ]; then _rs6=$(ipblk_rules_state 6); fi
+  # apply 文件内建一次读齐（旧版每字段 grep|cut 两 fork，sync 每分钟跑）
+  _last_hash=""; _bk_last=""; _cap_last=""; _ap_class=""; _ap_tot=0; _ap_ok=""; _ap_app=""
+  if [ -f "$_ap" ]; then
+    while IFS='=' read -r _ak _av || [ -n "$_ak" ]; do
+      case "$_ak" in
+        list_hash) _last_hash=${_av%"$_CR"} ;;
+        backend) _bk_last=${_av%"$_CR"} ;;
+        max) _cap_last=${_av%"$_CR"} ;;
+        state_class) _ap_class=${_av%"$_CR"} ;;
+        applied_total) _ap_tot=${_av%"$_CR"} ;;
+        apply_ok) _ap_ok=${_av%"$_CR"} ;;
+        app_sig) _ap_app=${_av%"$_CR"} ;;
+      esac
+    done < "$_ap" 2>/dev/null
   fi
-  # fix54r10: off 墓碑绝不走「已灌好」早退——restart 后 apply 停在
-  # off/applied=0 就是没人重灌；墓碑在就必须真 apply 一次。
-  _ap_class=$(grep -m1 '^state_class=' "$_ap" 2>/dev/null | cut -d= -f2-)
-  # fix54r23: 早退必须核对 applied——后端切换后 apply 可能停在
-  # applied=0（真机 r22 降级 iptables 显示 0 条、入库 2134 内核 0），
-  # 只比 hash/后端会永远早退不重灌。清单非空且 applied=0/apply_ok!=1
-  # 或 state_class=error/applying 一律真 apply。
-  _ap_tot=$(grep -m1 '^applied_total=' "$_ap" 2>/dev/null | cut -d= -f2-)
   case "$_ap_tot" in ''|*[!0-9]*) _ap_tot=0 ;; esac
-  _ap_ok=$(grep -m1 '^apply_ok=' "$_ap" 2>/dev/null | cut -d= -f2-)
+  _sc=$(ipblk_scope); _sc_last=""; [ -f "$(ipblk_scope_file)" ] && read -r _sc_last < "$(ipblk_scope_file)" 2>/dev/null
+  _cap=$(ipblk_max)
   _list_n=$(ipblk_list_total)
+  # fix54r10/r23: off 墓碑/applied=0/apply_ok!=1/error/applying
+  # 一律不健康，必须真 apply，不许走任何早退。
   _ap_healthy=1
   if [ "$_list_n" -gt 0 ] && { [ "$_ap_tot" -le 0 ] || [ "$_ap_ok" != "1" ]; }; then _ap_healthy=0; fi
   case "$_ap_class" in off|error|applying) _ap_healthy=0 ;; esac
@@ -2280,8 +2746,38 @@ ipblk_sync_locked() {
     ipblk_log "后端切换 ${_bk_last:-none} -> $_bk，强制重灌"
     rm -f "$DATA/.ipblk.counts.4" "$DATA/.ipblk.counts.6" 2>/dev/null
   fi
+  # fix55: 验证戳——清单（mtime+size）/后端/scope/上限/链名/applied
+  # 都没变且 10 分钟内验过（rules_state 全表扫 OUTPUT 确认跳转在位
+  # 或刚 apply 成功），跳过 -S 全表导出、cksum 与计数。任一变化
+  # 或戳过期就真验；跳转被外力清掉最迟 10 分钟被发现重灌。
+  _app_sig=$(ipblk_app_sig)
+  _sy_sig="$(stat -c '%Y-%s' "$_f" 2>/dev/null)|$_bk|$_sc|$_cap|$(ipblk_ichain4)|$(ipblk_ichain6)|$_ap_tot|$_app_sig"
+  _sy_stamp="$DATA/.ipblk.syncstamp"
+  _sy_now=$(date '+%s' 2>/dev/null); case "$_sy_now" in ''|*[!0-9]*) _sy_now=0 ;; esac
+  if [ "$_ap_healthy" = "1" ] && [ "$_bk" = "$_bk_last" ] && [ "$_sc" = "$_sc_last" ] && [ "$_cap" = "$_cap_last" ] && [ -f "$_sy_stamp" ]; then
+    read -r _sy_at _sy_prev < "$_sy_stamp" 2>/dev/null
+    case "$_sy_at" in ''|*[!0-9]*) _sy_at=0 ;; esac
+    if [ "$_sy_prev" = "$_sy_sig" ] && [ "$_sy_now" -gt 0 ] \
+       && [ $((_sy_now - _sy_at)) -ge 0 ] && [ $((_sy_now - _sy_at)) -lt 600 ]; then
+      return 0
+    fi
+  fi
+  _now_hash=""
+  [ -f "$_f" ] && _now_hash=$(cksum "$_f" 2>/dev/null | awk '{print $1"-"$2}')
+  _rs=$(ipblk_rules_state 4)
+  # fix54r2 (P1-12): v6 链缺失也修复——清单有 v6 且 ip6tables 可用但 v6 跳转
+  # 不在，就不能因为 v4 正常而跳过 apply
+  _rs6=1
+  if [ "$(ipblk_ipt6_cached)" = "1" ]; then
+    _l6n=$(awk -F'\t' '$1=="6" && $2!=""{n++} END{print n+0}' "$_f" 2>/dev/null)
+    case "$_l6n" in ''|*[!0-9]*) _l6n=0 ;; esac
+    if [ "$_l6n" -gt 0 ]; then _rs6=$(ipblk_rules_state 6); fi
+  fi
+  # r60: app_rules 变了（签名与上次 apply 落盘不一致）必须重灌入口链，
+  # 否则入口 owner 规则停在旧 uid 上（专用链已即时对齐，入口靠这里）。
   if [ "$_ap_healthy" = "1" ] && [ "$_now_hash" = "$_last_hash" ] && [ "$_rs" = "1" ] && [ "$_rs6" = "1" ] && [ "$_sc" = "$_sc_last" ] \
-     && [ "$_bk" = "$_bk_last" ] && [ "$_cap" = "$_cap_last" ]; then
+     && [ "$_bk" = "$_bk_last" ] && [ "$_cap" = "$_cap_last" ] && [ "$_app_sig" = "$_ap_app" ]; then
+    printf '%s %s\n' "$_sy_now" "$_sy_sig" > "$_sy_stamp" 2>/dev/null
     return 0
   fi
   # fix54r2 (P1-12): 只 apply 一次（旧逻辑无条件连跑两遍，双倍灌链）
@@ -2300,11 +2796,16 @@ ipblk_sync_locked() {
   [ "$_ap_rc" = "0" ] || return 1
   # fix54r2: scope 落盘，上面 _sc_last 的比较才有意义（旧逻辑从不写、恒不相等）
   printf '%s\n' "$_sc" > "$(ipblk_scope_file)" 2>/dev/null
+  # apply 内 net_filter 可能改过清单，hash 按落盘后现算
+  [ -f "$_f" ] && _now_hash=$(cksum "$_f" 2>/dev/null | awk '{print $1"-"$2}')
   if [ -f "$_ap" ]; then
     grep -v '^list_hash=' "$_ap" > "$_ap.tmp.$$" 2>/dev/null
     printf 'list_hash=%s\n' "$_now_hash" >> "$_ap.tmp.$$" 2>/dev/null
     mv -f "$_ap.tmp.$$" "$_ap" 2>/dev/null || rm -f "$_ap.tmp.$$" 2>/dev/null
   fi
+  # fix55: apply 成功即已验证，写戳供下 10 分钟跳过全表扫
+  _sy_sig="$(stat -c '%Y-%s' "$_f" 2>/dev/null)|$_bk|$_sc|$_cap|$(ipblk_ichain4)|$(ipblk_ichain6)|$_ap_tot2|$(ipblk_app_sig)"
+  printf '%s %s\n' "$(date '+%s' 2>/dev/null)" "$_sy_sig" > "$_sy_stamp" 2>/dev/null
   return 0
 }
 
@@ -2352,7 +2853,7 @@ ipblk_neg_seed() { # 把上一轮没解析出来的域名写一条短期负缓�
       if mkdir "$_dl" 2>/dev/null; then
         _dtok="$$-$(date +%s 2>/dev/null)"
         printf '%s\n' "$_dtok" > "$_dl/owner" 2>/dev/null
-        ( sh "$MODDIR/dohfill.sh" >>"$DATA/doh.log" 2>&1
+        ( exec </dev/null; nora_close_fds; sh "$MODDIR/dohfill.sh" >>"$DATA/doh.log" 2>&1
           date +%s > "$DATA/nora_doh.stamp" 2>/dev/null
           [ "$(cat "$DATA/nora_doh.lock/owner" 2>/dev/null)" = "$_dtok" ] && rm -rf "$DATA/nora_doh.lock" 2>/dev/null
         ) >/dev/null 2>&1 &
@@ -2447,7 +2948,7 @@ ipblk_domain_base() { # 本轮解析的域名基数（= blocklist 里的有效�
   # fix54r16: 缓存自愈——签名/计数格式或量级对不上（截断、写坏、
   # toybox stat 不可靠）一律重算并原子重写，不拿残基数建表。
   _db_sig=$(stat -c '%Y-%s' "$_db_f" 2>/dev/null)
-  _db_size=$(wc -c < "$_db_f" 2>/dev/null | tr -d ' ')
+  _db_size=${_db_sig##*-}
   case "$_db_size" in ''|*[!0-9]*) _db_size=0 ;; esac
   case "$_db_sig" in *[!0-9-]*|'') _db_sig="" ;; esac
   _db_cf="$DATA/.ipblk.domain_base"
@@ -2478,13 +2979,24 @@ ipblk_domain_base() { # 本轮解析的域名基数（= blocklist 里的有效�
   echo "$_db_n"
 }
 ipblk_build_reason() { # 1.4.2-fix54：产出为 0 时说清是哪种 0
-  _br_base=$(ipblk_domain_base)
-  _br_bs="$DATA/ipblock.state"
-  _br_q=$(ipblk_build_field "$_br_bs" queried); case "$_br_q" in ''|*[!0-9]*) _br_q=0 ;; esac
-  _br_i4=$(ipblk_build_field "$_br_bs" ips4); case "$_br_i4" in ''|*[!0-9]*) _br_i4=0 ;; esac
-  _br_i6=$(ipblk_build_field "$_br_bs" ips6); case "$_br_i6" in ''|*[!0-9]*) _br_i6=0 ;; esac
-  _br_note=$(ipblk_build_field "$_br_bs" note)
-  _br_last=$(ipblk_build_field "$_br_bs" last_run)
+  # r69: status_compute 已读过 state/domain_base 时复用，不再
+  # grep|cut|tr 五遍 + domain_base 重算
+  if [ "${_BF_LOADED:-0}" = "1" ]; then
+    _br_base=${_dbb:-0}; case "$_br_base" in ''|*[!0-9]*) _br_base=$(ipblk_domain_base) ;; esac
+    _br_q=$_bf_queried; case "$_br_q" in ''|*[!0-9]*) _br_q=0 ;; esac
+    _br_i4=$_bf_ips4; case "$_br_i4" in ''|*[!0-9]*) _br_i4=0 ;; esac
+    _br_i6=$_bf_ips6; case "$_br_i6" in ''|*[!0-9]*) _br_i6=0 ;; esac
+    _br_note=$_bf_note
+    _br_last=$_bf_last_run
+  else
+    _br_base=$(ipblk_domain_base)
+    _br_bs="$DATA/ipblock.state"
+    _br_q=$(ipblk_build_field "$_br_bs" queried); case "$_br_q" in ''|*[!0-9]*) _br_q=0 ;; esac
+    _br_i4=$(ipblk_build_field "$_br_bs" ips4); case "$_br_i4" in ''|*[!0-9]*) _br_i4=0 ;; esac
+    _br_i6=$(ipblk_build_field "$_br_bs" ips6); case "$_br_i6" in ''|*[!0-9]*) _br_i6=0 ;; esac
+    _br_note=$(ipblk_build_field "$_br_bs" note)
+    _br_last=$(ipblk_build_field "$_br_bs" last_run)
+  fi
   _br_fake=$(ipblk_net_get net_fake); case "$_br_fake" in ''|*[!0-9]*) _br_fake=0 ;; esac
   _br_ips=$((_br_i4 + _br_i6))
   if [ "$_br_base" -lt 1 ]; then
@@ -2515,6 +3027,8 @@ ipblk_build_reason() { # 1.4.2-fix54：产出为 0 时说清是哪种 0
   echo "解析产出正常：$_br_ips 条"
 }
 ipblk_empty_guard() { # 只清理旧版死规则，不再绕过 UDP443 判定
+  # r69: 锁忙跳过（残留清理不紧急，下轮 guard 再清）
+  ipblk_ipt_lock_ok || { echo "empty_guard=off list_ips=0 list_src=lock_busy"; return 0; }
   # r37: 关总开关仍清残留（删除操作不复活），但不扫域名基数。
   # 旧版往 mangle NORA_ADBLOCK 头插 udp443 RETURN 想“清单空时放行”，
   # 但 QUIC NFQUEUE 在 filter 表 NORA_ADBLOCK_REJ，mangle RETURN
@@ -2705,14 +3219,18 @@ ipblk_refresh() {
   [ -f "$DATA/ipblk.refresh.log" ] && cp -f "$DATA/ipblk.refresh.log" "$DATA/ipblk.refresh.prev" 2>/dev/null
   rm -f "$DATA/ipblk.refresh.done" "$DATA/ipblk.refresh.log" 2>/dev/null
   IPBLK_REFRESH_TOKEN="$_rtok"; export IPBLK_REFRESH_TOKEN
-  if command -v setsid >/dev/null 2>&1; then
-    setsid sh "$MODDIR/adblock.sh" iprev-worker </dev/null >/dev/null 2>&1 &
-  else
-    ( trap '' HUP; ipblk_refresh_worker ) </dev/null >/dev/null 2>&1 &
-  fi
-  _np=$!
+  # r62: worker 长驻（解析预算分钟级），必须关全部继承 fd，
+  # 否则从安装/面板拉起时占管道不 EOF。pid 由子 shell 回写。
+  ( exec </dev/null >/dev/null 2>&1; nora_close_fds; export IPBLK_REFRESH_TOKEN
+    if command -v setsid >/dev/null 2>&1; then
+      setsid sh "$MODDIR/adblock.sh" iprev-worker &
+    else
+      trap '' HUP; ipblk_refresh_worker &
+    fi
+    printf '%s\n' "$!" > "$_rp" 2>/dev/null
+  )
+  _np=$(cat "$_rp" 2>/dev/null); case "$_np" in ''|*[!0-9]*) _np=0 ;; esac
   unset IPBLK_REFRESH_TOKEN
-  echo "$_np" > "$_rp" 2>/dev/null
   echo "ok refresh_started=1 pid=$_np"
 }
 
@@ -2722,7 +3240,11 @@ ipblk_off() {
   # 这里再清状态文件并把 quic_guard 状态记为关。
   ipblk_rules_off >/dev/null 2>&1
   ipblk_ipt_off_all >/dev/null 2>&1
-  ipblk_quicguard_put 0 "off：IP 层已拆干净"
+  # r60: off 是 IP 名单层收敛（换档位也走这里），按应用 uid 链按总
+  # 开关对齐：开着保留/重装，关着拆掉。停守护另有 clear_chain_shell。
+  ipblk_app_sync >/dev/null 2>&1
+  printf '%s %s\n' "$(ipblk_mode)" "$(date '+%s' 2>/dev/null)" > "$DATA/.ipblk.offstamp" 2>/dev/null
+  ipblk_quicguard_put 0 "off：IP 层已拆干净" 0 0
   # fix54r9: apply 文件不删，写 off 墓碑——真机诊断 cat 不到文件
   # 分不清「没灌过/被删/路径错」；面板读 applied=0+state=off 如实。
   { echo "updated=$(nora_now)"; echo "backend=$(ipblk_backend_cached)"
@@ -2762,6 +3284,7 @@ ipblock_fallback() {
   # 用户档位仍是 2，修好后端后下轮 sync 成功会自动清掉 fallback 提示。
   ipblk_rules_off >/dev/null 2>&1
   ipblk_ipt_off_all >/dev/null 2>&1
+  ipblk_app_sync >/dev/null 2>&1 # r60: 后端回落不拆按应用 uid 链
   [ "$_prev" = "$_why" ] || ipblk_log "IP 拦截回落状态：$_why（档位保持 2 未改写，443 由 quic_guard 回落拒绝兜底）"
   return 0
 }
@@ -2769,6 +3292,7 @@ ipblock_fallback() {
 ipblk_flush() {
   ipblk_rules_off >/dev/null 2>&1
   ipblk_ipt_off_all >/dev/null 2>&1
+  ipblk_app_sync >/dev/null 2>&1 # r60: flush 只清 IP 清单层，app 规则保留
   _bin=$(ipblk_bin)
   [ "$_bin" != "missing" ] && "$_bin" -data "$DATA" --flush >/dev/null 2>&1
   rm -f "$(ipblk_apply_file)" "$DATA/ipblk.refresh" "$(ipblk_scope_file)" "$DATA/ipblk.backend" \
@@ -2778,8 +3302,14 @@ ipblk_flush() {
 
 # 面板要的一份合并输出：后端可用性 + 表条目/刷新时间 + 分项计数 + 不可用原因。
 ipblk_status_compute() {
+  # r69: cfg 定向快照一趟 + net 快照一趟（旧版 cfg_get 十余次全扫
+  # config、net_get 每键重读 ipblk.net）
+  if command -v cfg_snapshot_keys >/dev/null 2>&1; then
+    cfg_snapshot_keys IPBLK_MODE IPBLOCK_INTERVAL_H IPBLOCK_UPSTREAM IPBLOCK_UPSTREAM2 IPBLK_CHAIN4 IPBLK_CHAIN6 IPBLK_MAX ENABLED DOT_FILTER
+  fi
+  ipblk_net_snapshot
   # fix54r2 (P1-19): status 只读探测缓存，不再真往 OUTPUT 插跳转探测
-  _bk=$(ipblk_backend_cached)
+  ipblk_backend_cache_load; _bk=$_IPBLK_BACKEND_CACHE
   echo "ipblk_mode=$(ipblk_mode)"
   echo "ipblk_enable=$(ipblk_enabled)"
   echo "ipblk_scope=$(ipblk_scope)"
@@ -2813,27 +3343,22 @@ ipblk_status_compute() {
       esac
     done < "$_bs"
   fi
+  _BF_LOADED=1
   _lr_raw=$_bf_last_run
   # 1.4.2-fix54：状态里的 last_run 会写成未来时间（真机 04:42 显示成 12-12 10:42），
   # 完成标记 .done 是 date +%s 的 epoch，与时区无关，有它就以它为准。
-  _lr_dn=$(cat "$DATA/ipblk.refresh.done" 2>/dev/null)
-  case "$_lr_dn" in *[!0-9]*) _lr_dn="" ;; esac
+  _lr_dn=""; [ -f "$DATA/ipblk.refresh.done" ] && read -r _lr_dn _lr_d < "$DATA/ipblk.refresh.done" 2>/dev/null
+  case "$_lr_dn" in ''|*[!0-9]*) _lr_dn="" ;; esac
+  _lr_fmt=""
+  [ -n "$_lr_dn" ] && _lr_fmt=$(date -d @$_lr_dn '+%Y-%m-%d %H:%M:%S' 2>/dev/null)
   if [ -n "$_lr_dn" ]; then
-    echo "ipblk_build_last_run=$(date -d @$_lr_dn '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
+    echo "ipblk_build_last_run=$_lr_fmt"
     echo "ipblk_build_last_run_src=done"
   else
     echo "ipblk_build_last_run=$_lr_raw"
     echo "ipblk_build_last_run_src=state"
   fi
-  # 1.4.2-fix54：二进制的 last_run 会写成未来时间（真机 See 2026-12-12 10:42 而本地是 12-11 04:42）。
-  # 完成标记 .done 是脚本用 date +%s 写的 epoch，与时区无关，拿它做权威时间。
-  _dn=$(cat "$DATA/ipblk.refresh.done" 2>/dev/null)
-  case "$_dn" in *[!0-9]*) _dn="" ;; esac
-  if [ -n "$_dn" ]; then
-    echo "ipblk_build_last_done=$(date -d @$_dn '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
-  else
-    echo "ipblk_build_last_done="
-  fi
+  echo "ipblk_build_last_done=$_lr_fmt"
   _bq=$_bf_queried; case "$_bq" in ''|*[!0-9]*) _bq=0 ;; esac
   _bf=$_bf_fail_domains; case "$_bf" in ''|*[!0-9]*) _bf=0 ;; esac
   _bb=$(ipblk_domain_base); _dbb=$_bb; case "$_bb" in ''|*[!0-9]*) _bb=0 ;; esac
@@ -2867,9 +3392,16 @@ ipblk_status_compute() {
   if [ -f "$(ipblk_apply_file)" ]; then
     _ap_out=$(awk -F= '$1 ~ /^[A-Za-z0-9_]+$/ && !seen[$1]++ { gsub(/\r/, ""); print }' "$(ipblk_apply_file)" 2>/dev/null)
     printf '%s\n' "$_ap_out"
-    _c4=$(printf '%s\n' "$_ap_out" | sed -n 's/^chain4=//p' | head -n 1)
-    _cd=$(printf '%s\n' "$_ap_out" | sed -n 's/^cap_dropped=//p' | head -n 1)
-    _ap_total=$(printf '%s\n' "$_ap_out" | sed -n 's/^applied_total=//p' | head -n 1)
+    _old_ifs=$IFS; IFS='
+'
+    for _ap_l in $_ap_out; do
+      case "$_ap_l" in
+        chain4=*) [ -z "$_c4" ] && _c4=${_ap_l#chain4=} ;;
+        cap_dropped=*) [ -z "$_cd" ] && _cd=${_ap_l#cap_dropped=} ;;
+        applied_total=*) [ -z "$_ap_total" ] && _ap_total=${_ap_l#applied_total=} ;;
+      esac
+    done
+    IFS=$_old_ifs
   fi
   case "$_cd" in ''|*[!0-9]*) _cd=0 ;; esac
   if [ -n "${NORA_STATUS_FRESH:-}" ] || ! command -v nora_status_slow_load >/dev/null 2>&1; then
@@ -2930,9 +3462,24 @@ ipblk_status_compute() {
   echo "ipblk_net_active=$(ipblk_net_get net_active)"
   echo "ipblk_net_verdict=$(ipblk_net_verdict)"
   echo "ipblk_state_class=$(ipblk_state_class)"
-  echo "ipblk_state_text=$(ipblk_state_text)"
-  echo "ipblk_quic_guard=$(ipblk_quicguard_get guard)"
-  echo "ipblk_quic_guard_note=$(ipblk_quicguard_get note)"
+  echo "ipblk_state_text=$(ipblk_state_text "$_live")"
+  # r69: app 计数一趟 awk（旧版 effective 全算两遍 + grep 两遍）；
+  # quicguard 状态一趟内建读（旧版每键 awk 一遍）
+  _au_counts=$(ipblk_app_rules_effective | awk '$2=="allow"{a++} $2=="block"{b++} END{print a+0, b+0}')
+  set -- $_au_counts
+  echo "app_uid_allow=${1:-0}"
+  echo "app_uid_block=${2:-0}"
+  echo "app_uid_chain4=NORA_APP_UID"
+  echo "app_uid_chain6=NORA_APP_UID6"
+  _qg_g=""; _qg_d=""; _qg_n=""
+  if [ -f "$DATA/ipblk.quicguard" ]; then
+    while IFS='=' read -r _qg_k _qg_v; do
+      case "$_qg_k" in guard) _qg_g=${_qg_v%"$_CR"} ;; doq) _qg_d=${_qg_v%"$_CR"} ;; note) _qg_n=$_qg_v ;; esac
+    done < "$DATA/ipblk.quicguard" 2>/dev/null
+  fi
+  echo "ipblk_quic_guard=$_qg_g"
+  echo "ipblk_doq_guard=$_qg_d"
+  echo "ipblk_quic_guard_note=$_qg_n"
   if [ -n "${NORA_STATUS_FRESH:-}" ] || ! command -v nora_status_slow_load >/dev/null 2>&1; then
     set -- $(ipblk_ipt_live 4); echo "ipblk_chain_live4=${3:-}"
     set -- $(ipblk_ipt_live 6); echo "ipblk_chain_live6=${3:-}"
@@ -3060,6 +3607,7 @@ chain_official6=$(ipblk_ichain6)
 chain_live4=$(ipblk_ipt_active 4)
 chain_live6=$(ipblk_ipt_active 6)
 quic_guard=$(ipblk_quicguard_get guard)
+doq_guard=$(ipblk_quicguard_get doq)
 quic_guard_note=$(ipblk_quicguard_get note)
 net_domain=$(ipblk_net_get net_probe_domain)
 probe_direct=$(ipblk_net_get net_probe_direct)
@@ -3081,10 +3629,25 @@ $_o"
 # 是 panel-data status 段 1.4s 的大头；字段变化慢，20s 缓存无感。
 ipblk_status() {
   _isc="$DATA/.ipblk_status.cache"
-  if [ -z "${NORA_STATUS_FRESH:-}" ] && [ -f "$_isc" ]; then
-    _its=$(cat "$_isc.ts" 2>/dev/null); case "$_its" in ''|*[!0-9]*) _its=0 ;; esac
-    _iage=$(( $(date '+%s' 2>/dev/null || echo 0) - _its ))
-    cat "$_isc"; if [ "$_iage" -ge 60 ]; then ( ipblk_status_compute > "$_isc.tmp.$$" 2>/dev/null && mv -f "$_isc.tmp.$$" "$_isc" && date '+%s' > "$_isc.ts" ) & fi; return 0
+  if [ -z "${NORA_STATUS_FRESH:-}" ]; then
+    if [ -f "$_isc" ]; then
+      _its=0; [ -f "$_isc.ts" ] && read -r _its _its_d < "$_isc.ts" 2>/dev/null
+      case "$_its" in ''|*[!0-9]*) _its=0 ;; esac
+      _inow=${_NORA_NOW_EPOCH:-}
+      case "$_inow" in ''|*[!0-9]*|0) _inow=$(date '+%s' 2>/dev/null || echo 0) ;; esac
+      _iage=$((_inow - _its))
+      cat "$_isc"
+      if [ "$_iage" -ge 60 ]; then nora_detach sh "$MODDIR/adblock.sh" ipblk-status-refresh; fi
+      return 0
+    fi
+    # r68: 冷缓存不现算（iptables -w 等锁曾把 status 拖到 4.5s）：
+    # 回骨架，后台单飞现算落缓存，下轮读真值。
+    nora_detach sh "$MODDIR/adblock.sh" ipblk-status-refresh
+    echo "ipblk_mode=$(ipblk_mode 2>/dev/null || echo 1)"
+    echo "ipblk_set_entries=0"; echo "applied_total=0"
+    echo "ipblk_pkt4=0"; echo "ipblk_pkt6=0"
+    echo "ipblk_state_text=读取中…"
+    return 0
   fi
   ipblk_status_compute > "$_isc.tmp.$$" 2>/dev/null
   mv -f "$_isc.tmp.$$" "$_isc" 2>/dev/null

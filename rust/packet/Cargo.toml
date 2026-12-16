@@ -1,0 +1,11 @@
+[package]
+name = "nora-packet"
+version = "0.1.0"
+edition = "2021"
+description = "Packet parsing for nora-adblockd (Rust port): IP/TCP/UDP, DNS query/response CNAME/SVCB, TLS SNI, QUIC Initial, DoT, HTTP Host. Zero dependencies."
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3

@@ -5,6 +5,26 @@
 # 旧目录改名后后台删除（改名瞬间完成，大目录删除不阻塞）。
 # env: NORA_DATA_DIR=目标 NORA_OLD_DATA_DIR=旧目录 NORA_LEGACY_MODULE_DIR=旧模块
 
+# r62: 关全部继承 fd（不只 3-20，管理器管道常在 21+），
+# 只在子 shell 调用，防长驻子进程占安装/面板管道不 EOF。
+nora_close_fds() {
+  # r69: mksh FDBASE=10，用户重定向只认单数字 fd 0-9。旧版对
+  # /proc/self/fd 里每个 fd 都 eval "exec N>&-"，N>=10 时 mksh
+  # 把 N 当命令名（或重定向越界），exec 特殊内建失败直接退出
+  # 整个子 shell——脚本 fd 本身就在 >=10，测速/下载/看门狗等
+  # 后台子 shell 一调用就死且无结果文件（2026-12-16 18:10
+  # 云端更新 sources_ok=0、通配新名单 0、DoH 0 即此因）。
+  # shell 里只关 3-9；>=10 的继承管道靠守护 --detach 关
+  # （长驻进程走 nora_detach），短命子 shell 由父进程 wait
+  # 收尾，不占管道 EOF。
+  for _cf in /proc/self/fd/*; do
+    _cfn=${_cf##*/}
+    case "$_cfn" in [3-9]) ;; *) continue ;; esac
+    [ -e "/proc/self/fd/$_cfn" ] || continue
+    eval "exec $_cfn>&-" 2>/dev/null
+  done
+}
+
 _nora_mig_log() {
   # r37: migrate.log 大小门 256KB 轮转（留 .1/.2/.3），不无限涨。
   _ml_sz=$(stat -c %s "$_mig_new/migrate.log" 2>/dev/null)
@@ -27,12 +47,12 @@ _nora_mig_salvage() {
   [ -s "$_ms_dst" ] && return 0
   _ms_sz=$(stat -c %s "$_ms_src" 2>/dev/null)
   case "$_ms_sz" in ''|*[!0-9]*) _ms_sz=999999999 ;; esac
-  if [ "$_ms_sz" -gt 262144 ]; then
+  if [ "$_ms_sz" -gt 1048576 ]; then
     _nora_mig_say "放弃过大的旧文件 ${_ms_src##*/}（$_ms_sz 字节），用种子"
     return 0
   fi
   _ms_tmp="$_ms_dst.mig.$$"
-  if dd if="$_ms_src" of="$_ms_tmp" bs=65536 count=4 2>/dev/null && [ -s "$_ms_tmp" ]; then
+  if dd if="$_ms_src" of="$_ms_tmp" bs=65536 count=16 2>/dev/null && [ -s "$_ms_tmp" ]; then
     mv -f "$_ms_tmp" "$_ms_dst" 2>/dev/null && _mig_n=$((_mig_n + 1))
   fi
   rm -f "$_ms_tmp" 2>/dev/null
@@ -50,10 +70,10 @@ _nora_mig_abandon_old() {
   esac
   _mig_trash="${_mig_old}.delete.$$"
   if mv "$_mig_old" "$_mig_trash" 2>/dev/null; then
-    ( rm -rf "$_mig_trash" >/dev/null 2>&1 & )
+    ( exec </dev/null >/dev/null 2>&1; nora_close_fds; rm -rf "$_mig_trash" & )
     _nora_mig_say "旧目录已移除（后台删除，不卡安装）"
   else
-    ( rm -rf "$_mig_old" >/dev/null 2>&1 & )
+    ( exec </dev/null >/dev/null 2>&1; nora_close_fds; rm -rf "$_mig_old" & )
     _nora_mig_say "旧目录后台删除中（不卡安装）"
   fi
 }
@@ -66,7 +86,18 @@ nora_migrate_data() {
   _nora_mig_say "旧数据处理：只保留小配置，名单云端下载"
   # r50: doh 表与订阅源一并抢救——旧名单只救 config/user/safety，
   # 用户改过的 DoH 端点/网段与订阅源在旧目录迁移时整份丢、只剩种子。
-  for _f in config user_blocklist.txt user_whitelist.txt safety_whitelist.txt doh_hosts.txt doh_nets.txt rule_sources.txt; do
+  # r16: 夜间状态/override 与按应用规则一并抢救——旧版清单没有，
+  # 夜间切档中刷包升级后状态丢失、档位永久停 1 恢复不到 2。
+  # r61: 一次性迁移标记是空文件，_nora_mig_salvage 的 [ -s ]
+  # 判定搬不过去，升级后一次性迁移重跑。标记单独抢救：
+  # 源存在、目标缺失就 touch（内容无意义，存在即已迁移）。
+  for _mk in .r27_dns_capture_migrated .r13_ip_defaults_migrated .fix55_defaults_migrated .datadir_migrated; do
+    [ -e "$_mig_new/$_mk" ] && continue
+    if [ -f "$_mig_old/$_mk" ] || [ -f "$_mig_legacy/data/$_mk" ]; then
+      : > "$_mig_new/$_mk" 2>/dev/null && _mig_n=$((_mig_n + 1))
+    fi
+  done
+  for _f in config user_blocklist.txt user_whitelist.txt safety_whitelist.txt doh_hosts.txt doh_nets.txt rule_sources.txt .night_ip.state .night_ip.override app_rules.tsv app_labels.tsv app_domains.tsv app_allow_domains.txt app_allow_sync.tsv blocked_stats block_observe.tsv hour_stats.tsv root_mode.user; do
     _nora_mig_salvage "$_mig_old/$_f" "$_mig_new/$_f"
     # 旧模块 data/ 同名小文件次优先（云端名单不在此列）
     _nora_mig_salvage "$_mig_legacy/data/$_f" "$_mig_new/$_f"

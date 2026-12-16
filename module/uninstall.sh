@@ -21,6 +21,44 @@ OLD_DATA=${NORA_OLD_DATA_DIR:-/data/adb/nora_adblock}
 LEGACY=${NORA_LEGACY_MODULE_DIR:-/data/adb/modules/nora_adblock}
 BIN="$MODDIR/nora-adblockd"
 
+# r61: staging 误跑保护前置、零副作用。升级时管理器可能误跑
+# modules_update staging 里的 uninstall.sh（已装模块还在、无
+# remove 标记）——旧逻辑把 staging 判定放在脚本末尾，前面已经
+# 杀守护、清链、删 DATA，误跑一次等于真卸载。判定必须在任何
+# 副作用（settings/杀进程/清链/删目录）之前：staging 且已装
+# 模块存在且三处都无 remove 标记 -> 直接退出，什么都不动。
+# 有 remove 标记 = 真卸载（管理器可能从 staging 跑），照常全清。
+_r61_staging=0
+case "$MODDIR" in
+  */modules_update/nora_adblock)
+    _r61_installed="${MODDIR%/modules_update/nora_adblock}/modules/nora_adblock"
+    if [ -f "$_r61_installed/module.prop" ] \
+       && [ ! -f "$MODDIR/remove" ] \
+       && [ ! -f "$_r61_installed/remove" ]; then
+      _r61_staging=1
+    fi
+    ;;
+esac
+[ "$_r61_staging" = "1" ] && exit 0
+
+# r40: WiFi 探测地址恢复系统默认（只删本模块写过的值）。
+if command -v settings >/dev/null 2>&1; then
+  for _wc_pair in \
+    "captive_portal_mode 1" \
+    "captive_portal_use_https 1" \
+    "captive_portal_detection_enabled 1" \
+    "captive_portal_server conn1.oppomobile.com" \
+    "captive_portal_http_url http://conn1.oppomobile.com/generate_204" \
+    "captive_portal_https_url https://conn1.oppomobile.com/generate_204" \
+    "captive_portal_fallback_url https://conn2.oppomobile.com/generate_204" \
+    "captive_portal_other_fallback_urls https://connectivitycheck.platform.hicloud.com/generate_204,https://connectivitycheck.coloros.com/generate_204"
+  do
+    _wc_key=${_wc_pair%% *}; _wc_val=${_wc_pair#* }
+    [ "$(settings get global "$_wc_key" 2>/dev/null | tr -d '\r\n')" = "$_wc_val" ] && \
+      settings delete global "$_wc_key" >/dev/null 2>&1
+  done
+fi
+
 # fix54r2: 删目录前先把要用的记录读出来（config 里的自定义链名/上游、
 # ipblk.net 记的旁路表号）。读不到就用写死默认值，绝不因为读不到而跳过清理。
 nora_cfg() {
@@ -55,8 +93,10 @@ nora_kill_ours() {
     _ko_cmd=$(tr '\0' ' ' < "$_ko_d/cmdline" 2>/dev/null)
     [ -n "$_ko_cmd" ] || continue
     case "$_ko_cmd" in
-      *"$MODDIR/service.sh"*|*"/nora_adblock/service.sh"*) ;;
-      *"$MODDIR/daemon-run.sh"*|*"/nora_adblock/daemon-run.sh"*) ;;
+      *"$MODDIR/service.sh"*|*"/nora_adblock/service.sh"*|*"/nora_adblock_temproot/service.sh"*) ;;
+      *"$MODDIR/daemon-run.sh"*|*"/nora_adblock/daemon-run.sh"*|*"/nora_adblock_temproot/daemon-run.sh"*) ;;
+      *"/nora_adblock_temproot/adblock.sh"*) ;;
+      *"/nora_adblock_temproot/nora-ipblock"*) ;;
       *"/nora_adblock/adblock.sh"*"iprev-worker"*) ;;
       *"/nora_adblock/adblock.sh"*"iprev-refresh"*) ;;
       *"/nora_adblock/adblock.sh"*"iprev-tick"*) ;;
@@ -84,6 +124,9 @@ nora_kill_ours() {
   done
   return 0
 }
+# r54: 先写维护标志防看护在卸载期间把守护/链拉回来 (180s 过期)
+mkdir -p "$DATA" 2>/dev/null
+printf '%s %s\n' "$(date '+%s' 2>/dev/null)" "$$" > "$DATA/.maintain-stop" 2>/dev/null
 nora_kill_ours
 
 # fix54r2: 停守护。直接 exec 前补执行位；二进制不在/--stop 失败时，
@@ -120,9 +163,10 @@ nora_kill_ours
 # 循环到删不动为止（跳转可能被插过多次）；再 -F/-X 链本身。
 nora_del_chain() { # $1=iptables|ip6tables $2=表 $3=链
   _dc_bin=$1; _dc_tab=$2; _dc_ch=$3
+  for _dc_hook in OUTPUT INPUT; do
   _dc_i=0
   while [ "$_dc_i" -lt 16 ]; do
-    _dc_line=$("$_dc_bin" -w 5 -t "$_dc_tab" -S OUTPUT 2>/dev/null \
+    _dc_line=$("$_dc_bin" -w 5 -t "$_dc_tab" -S "$_dc_hook" 2>/dev/null \
       | awk -v c="-j $_dc_ch" '{ if (index($0, c) == length($0) - length(c) + 1) { print; exit } }')
     [ -n "$_dc_line" ] || break
     _dc_rest=${_dc_line#-A }
@@ -139,8 +183,9 @@ nora_del_chain() { # $1=iptables|ip6tables $2=表 $3=链
   # fix54r2: 解析不到时的兜底：裸跳转形状再试删几次。
   _dc_i=0
   while [ "$_dc_i" -lt 4 ]; do
-    "$_dc_bin" -w 5 -t "$_dc_tab" -D OUTPUT -j "$_dc_ch" >/dev/null 2>&1 || break
+    "$_dc_bin" -w 5 -t "$_dc_tab" -D "$_dc_hook" -j "$_dc_ch" >/dev/null 2>&1 || break
     _dc_i=$((_dc_i + 1))
+  done
   done
   "$_dc_bin" -w 5 -t "$_dc_tab" -F "$_dc_ch" >/dev/null 2>&1
   "$_dc_bin" -w 5 -t "$_dc_tab" -X "$_dc_ch" >/dev/null 2>&1
@@ -149,11 +194,13 @@ nora_del_chain() { # $1=iptables|ip6tables $2=表 $3=链
 for _bin in iptables ip6tables; do
   command -v "$_bin" >/dev/null 2>&1 || continue
   for _tab in filter mangle nat; do
-    for _ch in NORA_ADBLOCK NORA_ADBLOCK_REJ \
+    for _ch in NORA_ADBLOCK NORA_ADBLOCK_IN NORA_ADBLOCK_REJ \
                NORA_AD_IP NORA_AD_IP_t NORA_AD_IP_n \
                NORA_AD_IP6 NORA_AD_IP6_t NORA_AD_IP6_n \
                NORA_AD_443 NORA_AD_443_6 \
+               NORA_AD_DOQ NORA_AD_DOQ6 \
                NORA_QUIC_IP4 NORA_QUIC_IP6 \
+               NORA_APP_UID NORA_APP_UID6 \
                "$_CHAIN4" "${_CHAIN4}_t" "${_CHAIN4}_n" \
                "$_CHAIN6" "${_CHAIN6}_t" "${_CHAIN6}_n"; do
       nora_del_chain "$_bin" "$_tab" "$_ch"
@@ -328,13 +375,32 @@ if [ -n "$LEGACY" ] && [ "$LEGACY" != "$MODDIR" ] && [ -d "$LEGACY/data" ]; then
     */modules/nora_adblock) rm -rf "$LEGACY/data" 2>/dev/null ;;
   esac
 fi
-# 1.5.1-r1: 真卸载（从已装目录跑）才删自愈备份与开机守护脚本；
-# staging 里误跑不删，防升级时把自愈也拆掉。
+# r58: 自愈已去掉; 真卸载仍清旧自愈备份与恢复脚本残留。
+# staging 误跑已在脚本顶部零副作用退出 (r61), 这里只剩真卸载。
+_r54_staging=0
 case "$MODDIR" in
-  */modules/nora_adblock)
-    rm -f /data/adb/post-fs-data.d/nora-adblock-restore.sh 2>/dev/null
-    rm -rf /data/adb/.nora_adblock_restore 2>/dev/null ;;
+  */modules_update/nora_adblock)
+    [ -f /data/adb/modules/nora_adblock/module.prop ] && _r54_staging=1 ;;
 esac
+# r56: remove 标记在 = 真卸载, staging 例外不成立 (待装更新+卸载时
+# 管理器可能从 staging 跑 uninstall, 旧逻辑漏删备份/staging 复活)。
+_r56_remove=0
+if [ -f "$MODDIR/remove" ] || [ -f /data/adb/modules/nora_adblock/remove ] \
+   || [ -f /data/adb/modules_update/nora_adblock/remove ]; then
+  _r56_remove=1; _r54_staging=0
+fi
+if [ "$_r54_staging" = "0" ]; then
+  rm -f /data/adb/post-fs-data.d/nora-adblock-restore.sh 2>/dev/null
+  rm -rf /data/adb/.nora_adblock_restore 2>/dev/null
+  if [ "$_r56_remove" = "1" ]; then
+    # 真卸载: 待装更新整目录删, 防开机换目录复活
+    rm -rf /data/adb/modules_update/nora_adblock 2>/dev/null
+  elif [ -d /data/adb/modules_update/nora_adblock ] && [ ! -f /data/adb/modules_update/nora_adblock/module.prop ]; then
+    # 清待更新残留 (无 module.prop 的毒目录/旧 staging), 防开机换空壳
+    rm -rf /data/adb/modules_update/nora_adblock 2>/dev/null
+  fi
+  rm -rf /data/adb/nora_adblock_temproot 2>/dev/null
+fi
 rm -f "$MODDIR/.migrated" "$MODDIR/.service.lock/owner" 2>/dev/null
 rmdir "$MODDIR/.service.lock" 2>/dev/null
 exit 0

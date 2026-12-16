@@ -45,6 +45,52 @@ for _f in "$LOG" "$ERR"; do
     exit 3
   fi
 done
+# r69: wrapper 单飞。两路 ensure 并发时两个 daemon-run 同时轮转
+# daemon.log/stderr、同时拉守护，日志证据互相冲掉（r68 开机
+# daemon.log 只剩两行 start、无退出行，无法定性）。锁等最多
+# 10 秒：旧 wrapper 正在收尾（守护已死、写退出行）就等它释放；
+# 超时仍被占说明旧守护大概率还活着，本轮直接退出不双拉——
+# 守护自身 flock 也是单例，第二实例本就会被拒，提前退更干净。
+# 锁龄/owner 异常按死锁清（owner 缺失给 3 秒写窗口）。
+case "$LOG" in */*) _dr_data=${LOG%/*} ;; *) _dr_data=. ;; esac
+_dr_lock="$_dr_data/.daemon-run.lock"
+_dr_got=0; _dr_wait=0
+while [ "$_dr_wait" -lt 50 ]; do
+  if mkdir "$_dr_lock" 2>/dev/null; then _dr_got=1; break; fi
+  _dr_owner=""; [ -f "$_dr_lock/owner" ] && read -r _dr_owner _dr_d < "$_dr_lock/owner" 2>/dev/null
+  case "$_dr_owner" in
+    ''|*[!0-9]*)
+      _dr_mt=$(stat -c %Y "$_dr_lock" 2>/dev/null); case "$_dr_mt" in ''|*[!0-9]*) _dr_mt=0 ;; esac
+      _dr_epoch=$(date '+%s' 2>/dev/null); case "$_dr_epoch" in ''|*[!0-9]*) _dr_epoch=0 ;; esac
+      if [ "$_dr_mt" -gt 0 ] && [ "$_dr_epoch" -gt 0 ] && [ $((_dr_epoch - _dr_mt)) -gt 3 ]; then
+        rm -rf "$_dr_lock" 2>/dev/null; continue
+      fi
+      ;;
+    *)
+      if ! kill -0 "$_dr_owner" 2>/dev/null; then
+        rm -rf "$_dr_lock" 2>/dev/null; continue
+      fi
+      ;;
+  esac
+  sleep 0.2; _dr_wait=$((_dr_wait + 1))
+done
+if [ "$_dr_got" != "1" ]; then
+  printf '%s daemon-run: another wrapper (pid=%s) still active after 10s, not starting a second daemon\n' \
+    "$(nora_now)" "${_dr_owner:-?}" >>"$LOG" 2>/dev/null
+  exit 0
+fi
+printf '%s %s\n' "$$" "$(date '+%s' 2>/dev/null)" > "$_dr_lock/owner" 2>/dev/null
+# r69: wrapper pid 落盘，诊断能区分「守护死了 wrapper 还在等」
+# 与「wrapper 一起被杀」（后者无退出行，指向 OOM/cgroup 强杀）。
+printf '%s\n' "$$" > "$_dr_data/daemon-run.pid" 2>/dev/null
+_dr_unlock() {
+  _dr_cur=""; [ -f "$_dr_lock/owner" ] && read -r _dr_cur _dr_d < "$_dr_lock/owner" 2>/dev/null
+  [ "$_dr_cur" = "$$" ] && rm -rf "$_dr_lock" 2>/dev/null
+  _dr_cur=""; [ -f "$_dr_data/daemon-run.pid" ] && read -r _dr_cur _dr_d < "$_dr_data/daemon-run.pid" 2>/dev/null
+  [ "$_dr_cur" = "$$" ] && rm -f "$_dr_data/daemon-run.pid" 2>/dev/null
+  return 0
+}
+trap '_dr_unlock' EXIT
 # fix54r2: stderr 按轮次分隔——上一轮留一份 .1，本轮从空文件开始，
 # 回灌进 daemon.log 的就只是本轮的，不再把陈年 stderr 反复贴出来。
 if [ -s "$ERR" ]; then
@@ -58,7 +104,60 @@ printf '%s daemon-run: stderr 本轮开始 (wrapper pid=%s)\n' \
   "$(nora_now)" "$$" >>"$ERR" 2>/dev/null
 _start_up=$(cut -d. -f1 /proc/uptime 2>/dev/null); case "$_start_up" in ''|*[!0-9]*) _start_up=0 ;; esac
 
-"$BIN" --start >>"$LOG" 2>>"$ERR" &
+# r62: 常驻进程不占拉起方管道：0/1/2 全重定向到 /dev/null，
+# 关全部继承 fd（不只 3-20，管理器管道常在 21+；r61 漏关
+# 是安装/软重启界面读不到 EOF 卡住的一环）。跳过自身脚本 fd，
+# 否则 shell 读不到后续脚本。日志走文件，不需要继承 stdio。
+exec </dev/null >/dev/null 2>&1
+# r70: 主 shell 同样只关 3-9（r69 只改了 nora_close_fds，漏了
+# 这处主循环）：mksh 对 fd>=10 的 eval "exec N>&-" 是特殊内建
+# 失败、整个 shell 直接退出，daemon-run 写完 start 行就死、
+# 守护子进程根本没拉起，ensure 等满 20 秒 rc=1（2026-12-16
+# 18:12 诊断：daemon-run start 后无 started/无 exited 行、
+# daemon-run.pid 被 EXIT trap 清掉）。>=10 继承管道由拉起方
+# --detach 在 exec 前关（见 detach.go），这里不碰。
+for _cf in /proc/self/fd/*; do
+  _cfn=${_cf##*/}
+  case "$_cfn" in [3-9]) ;; *) continue ;; esac
+  [ -e "/proc/self/fd/$_cfn" ] || continue
+  eval "exec $_cfn>&-" 2>/dev/null
+done
+# r62: 关全部继承 fd（不只 3-20，管理器管道常在 21+），
+# 只在子 shell 调用，防长驻子进程占安装/面板管道不 EOF。
+nora_close_fds() {
+  # r69: mksh FDBASE=10，用户重定向只认单数字 fd 0-9。旧版对
+  # /proc/self/fd 里每个 fd 都 eval "exec N>&-"，N>=10 时 mksh
+  # 把 N 当命令名（或重定向越界），exec 特殊内建失败直接退出
+  # 整个子 shell——脚本 fd 本身就在 >=10，测速/下载/看门狗等
+  # 后台子 shell 一调用就死且无结果文件（2026-12-16 18:10
+  # 云端更新 sources_ok=0、通配新名单 0、DoH 0 即此因）。
+  # shell 里只关 3-9；>=10 的继承管道靠守护 --detach 关
+  # （长驻进程走 nora_detach），短命子 shell 由父进程 wait
+  # 收尾，不占管道 EOF。
+  for _cf in /proc/self/fd/*; do
+    _cfn=${_cf##*/}
+    case "$_cfn" in [3-9]) ;; *) continue ;; esac
+    [ -e "/proc/self/fd/$_cfn" ] || continue
+    eval "exec $_cfn>&-" 2>/dev/null
+  done
+}
+nora_detach() { # $@=外部命令
+  # r68: mksh 关不掉 fd>=10，shell 版 detach 漏管理器管道；
+  # 走守护二进制 --detach（setsid+关全部 fd>2+exec）。
+  for _nd_b in "${MODPATH:-}/nora-adblockd" "${MODDIR:-}/nora-adblockd" "${BIN:-}" "${SELFDIR:-}/nora-adblockd" "${DEST:-}/nora-adblockd"; do
+    if [ -n "$_nd_b" ] && [ -x "$_nd_b" ]; then
+      "$_nd_b" --detach -- "$@" </dev/null >/dev/null 2>&1 9<&- &
+      return 0
+    fi
+  done
+  ( exec </dev/null >/dev/null 2>&1 9<&-; nora_close_fds
+    if command -v setsid >/dev/null 2>&1; then setsid "$@" &
+    elif command -v nohup >/dev/null 2>&1; then nohup "$@" &
+    else "$@" & fi
+  )
+}
+
+"$BIN" --start </dev/null >>"$LOG" 2>>"$ERR" &
 _child=$!
 # fix54r2: 信号转发给子进程——stop 时杀 wrapper 必须能带走守护，
 # 否则守护成孤儿继续占端口，下一轮启动 bind 失败。
@@ -67,7 +166,11 @@ _fwd() {
   # r47: TERM/INT 转发后守护若卡死不退，10 秒后强杀——否则 wrapper
   # 在 wait 上无限挂着，stop 路径还要靠外部枚举兜底。
   case "$1" in
-    TERM|INT) ( sleep 10; kill -9 "$_child" 2>/dev/null ) >/dev/null 2>&1 & ;;
+    # r69: 强杀前验 cmdline 身份，防子进程已退、pid 被复用时误杀
+    TERM|INT) ( exec </dev/null >/dev/null 2>&1 9<&-; nora_close_fds; sleep 10
+      _kc=""; IFS= read -r _kc < "/proc/$_child/cmdline" 2>/dev/null
+      case "$_kc" in *nora-adblockd*) kill -9 "$_child" 2>/dev/null ;; esac
+    ) & ;;
   esac
 }
 trap '_fwd TERM' TERM
