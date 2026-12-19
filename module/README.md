@@ -6,8 +6,8 @@ SNI** 送进自研的 Go 守护进程判定，命中就返回 NXDOMAIN 或直接
 
 | | |
 |---|---|
-| 版本 | **1.4.2-fix54r4**（versionCode 57，IP层优化版；双架构守护二进制同为 1.4.2-fix54，fix54r3 修复重编） |
-| 架构 | **arm64-v8a** 为主，**x86_64** 同版（守护与 IP 层建表器均为双架构；建表器为反推重写版，见「已知限制」） |
+| 版本 | **1.6.0**（versionCode 160） |
+| 架构 | **arm64-v8a**（仅 arm64） |
 | 环境 | KernelSU / APatch / Magisk；内核需支持 NFQUEUE（`nfnetlink_queue`） |
 | 许可 | GPL-3.0 |
 | 作者 | 桉桉（GitHub [@ZhangAnAn0106](https://github.com/ZhangAnAn0106)） |
@@ -60,7 +60,6 @@ BoxProxy 的流量带自己的 fwmark（默认 `16777216,33554432,50331648`）�
 - 三份本地名单：放行 / 拦截 / **DoH 端点表**，面板里分段编辑、保存前校验
 - 可选 **DoT（853）拦截**（默认关，开前过 `dot-precheck`）、**DoH 端点表拦截**（默认关，域名 + IP 兜底）
 - **QUIC / IP 拦截三档**（`IPBLK_MODE` 单一来源）：`0` 关、`1` 拒绝（默认）、`2` 解析 Initial + IP 拦截
-- 误杀申诉、临时放行（趋势图 / 今日排行 / DoH 观察榜的面板 DOM 已删，不再提供）
 - 连接日志（默认关）、诊断打包、配置备份 / 恢复、清 DNS 缓存
 - 面板自带主题（跟随管理器 / 浅色 / 深色、Monet 取色、液态玻璃底栏、界面动画开关）
 
@@ -98,7 +97,6 @@ sh /data/adb/modules/nora_adblock/adblock.sh restart
 |---|---|---|
 | 云端规则 | 更新状态 | 上次更新的时间、结果、源成功数、磁盘条数；「立即更新」「刷新」 |
 | 名单 | 放行 / 拦截 / DoH 端点表 | 三个分段各自编辑并保存；保存前做语法与危险域校验 |
-| 观测诊断 | 误杀申诉 | 面板里点过「申诉」的域名，只写本地 `appeals.log`，不上传（趋势图 / 排行 / DoH 观察榜 DOM 已删） |
 
 ### 设置页
 
@@ -130,7 +128,7 @@ sh $M/adblock.sh <命令> [参数]
 | `panel-timing show` | 查看面板切页时序打点（最近 20 行） |
 | `panel-data core\|tools\|all\|<分段>` | 面板批量取数（一次 shell 输出多段） |
 | `recent` / `top` / `top-apps` / `get-observe [小时]` | 最近拦截 / 今日排行 / 按 App 排行 / 趋势数据 |
-| `allow <域名>` / `temp-allow <域名> [分钟]` / `appeal <域名>` / `appeals` | 放行、临时放行、写申诉、看申诉 |
+| `allow <域名>` / `temp-allow <域名> [分钟]` | 放行、临时放行 |
 | `get-userwhite` / `get-userblock` / `list-begin\|list-chunk\|list-commit <white\|block\|doh>` | 读名单 / 分块写名单（面板用） |
 | `get-sources` / `save-sources` / `sources-status` | 规则源读取、保存、状态 |
 | `conn-log [条数]` / `log` / `daemon-state` | 连接日志 / 运行日志 / 守护状态 |
@@ -194,7 +192,6 @@ sh $M/adblock.sh <命令> [参数]
 | `BLOCK_OBSERVE` | `1` | 按「域名 + 小时 + uid」聚合写 `block_observe.tsv`，5 分钟落盘 |
 | `BLOCK_OBSERVE_KEEP` / `BLOCK_OBSERVE_UID` | `7` / `1` | 保留天数 / 是否记 uid |
 | `TEMP_ALLOW_MIN` | `10` | 临时放行默认时长（分钟，0 关闭） |
-| `APPEAL_ENABLE` | `1` | 允许面板写本地申诉 |
 | `CONN_LOG` | `0` | 连接日志开关（只记已解析的 SNI） |
 | `CONN_LOG_KEEP` / `CONN_LOG_MAX` | `3600` / `200` | 保留秒数 / 环形条数 |
 | `THEME_MODE` / `MONET` / `LIQUID_GLASS` / `BLUR` | `auto` / `1` / `1` / `1` | 面板外观 |
@@ -217,7 +214,7 @@ daemon-run.sh        守护拉起包装
 service.sh           开机启动守护与看护
 post-fs-data.sh      开机早期钩子（装链、清毒目录）
 action.sh            管理器「操作」按钮入口
-customize.sh         安装脚本（播种、备份、自愈脚本写入）
+customize.sh         安装脚本（播种、升级清理）
 uninstall.sh         卸载清理
 skip_mount           告诉管理器不挂载 system 文件（本模块无 system 覆盖）
 nora-adblockd        守护二进制（安装时按架构从 bin/ 复制）
@@ -242,22 +239,11 @@ META-INF/            Magisk 兼容安装模板（KernelSU 不走这里）
 | 内置保险表 | `safety_whitelist.txt`、`doh_hosts.txt`、`doh_nets.txt` | 支付/系统/连通性放行与 DoH/DoT 端点，升级合并补齐 |
 | IP 层 | `ipblock.list`、`ipcache.tsv`、`ipblock.state`、`ipblock.apply`、`ipblock.backend`、`iprev.*`、`quic.state` | 解析出的 IP 清单、缓存与后端状态，删了会自动重建 |
 | 统计 | `blocked_stats`、`block_observe.tsv`、`counts.env`、`app_labels.tsv` | 今日拦截计数、域名聚合、名单条数缓存、应用名缓存 |
-| 日志 | `daemon.log`、`blocked.log`、`panel.log`、`panel_perf.log`、`ipblock.log`、`update-rules.log`、`conn.log`、`appeals.log`、`migrate.log` | 均有大小上限自动轮转，见「日志与诊断」 |
+| 日志 | `daemon.log`、`blocked.log`、`panel.log`、`panel_perf.log`、`ipblock.log`、`update-rules.log`、`conn.log`、`migrate.log` | 均有大小上限自动轮转，见「日志与诊断」 |
 | 状态/缓存 | `boxproxy.state`、`.panel_core.cache`、`.panel_tools.cache`、`.status_slow.env`、`src_probe_cache.txt` | 面板与探测缓存，删了自动重建 |
 | 锁/临时 | `.maintain-stop`、`.service.lock`、`.cloud_update.lock`、`.cloud_tmp.*` 等点文件 | 运行中短暂存在，正常退出自清；不要手动建删 |
 
-### 3. 自愈备份（模块目录外）
-
-```
-/data/adb/.nora_adblock_restore/module/   代码+关键名单备份（安装时写入）
-/data/adb/post-fs-data.d/nora-adblock-restore.sh
-                                          开机自检：先删毒目录（见下），
-                                          模块目录被删空时从备份恢复
-```
-
-真卸载时两者一并删除，不留残留。
-
-### 4. 禁区：`/data/adb/modules_update/`
+### 3. 禁区：`/data/adb/modules_update/`
 
 这是管理器的待更新暂存区。**任何脚本都不要在这里建 `nora_adblock` 目录**：
 管理器开机时会用它替换正式模块，里面只有空 `data/` 就会把模块换成空壳
@@ -274,7 +260,6 @@ META-INF/            Magisk 兼容安装模板（KernelSU 不走这里）
 | `block_observe.tsv` | 域名 + 小时 + uid 聚合 | 观测数据文件（面板趋势图已删，`get-observe` 仍可查） |
 | `doh_watch.log` | 见过的 DoH 端点 | 仅 `DOH_WATCH=1` |
 | `conn.log` | 已解析的连接 | 仅 `CONN_LOG=1`，环形保留 |
-| `appeals.log` | 本地申诉 | 只写本地，不上传 |
 | `panel_perf.log` | 面板切页时序打点 | 最近 200 行 |
 
 `status` 里最值得看的字段：

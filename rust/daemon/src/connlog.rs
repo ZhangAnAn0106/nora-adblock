@@ -105,7 +105,7 @@ impl ConnLogger {
                 e.queue
             ));
         }
-        if crate::util::write_file_atomic(&dir.join("conn.log"), sb.as_bytes()).is_err() {
+        if crate::util::write_file_atomic(&dir.join("log/conn.log"), sb.as_bytes()).is_err() {
             return;
         }
         let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());

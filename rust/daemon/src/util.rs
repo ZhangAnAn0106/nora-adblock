@@ -28,27 +28,17 @@ pub fn stat_sig(path: &Path) -> FileSig {
     }
 }
 
-/// Atomic write: tmp in same dir (pid-suffixed like Go writeFileAtomic)
-/// + rename, mode 0644.
+/// Atomic write, mode 0644. r201: 与 mode 版同走唯一 tmp 名
+/// (旧 pid 后缀同进程多线程并发写同文件会撕裂) + fsync。
 pub fn write_file_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
-    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), crate::sys::getpid_safe()));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(body)?;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o644));
-    }
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    write_file_atomic_mode(path, body, 0o644)
 }
 
 /// Unique-tmp atomic write with mode (app_domains 0600 path): O_EXCL
 /// random-ish suffix so a pre-planted symlink cannot redirect it.
 pub fn write_file_atomic_mode(path: &Path, body: &[u8], mode: u32) -> std::io::Result<()> {
+    // r222: 子目录布局, 写前确保父目录存在 (lists/run/log)。
+    crate::paths::ensure_parent(path);
     let dir = path.parent().unwrap_or(Path::new("."));
     let base = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     for attempt in 0..16u32 {
@@ -64,8 +54,14 @@ pub fn write_file_atomic_mode(path: &Path, body: &[u8], mode: u32) -> std::io::R
             Ok(mut f) => {
                 let r = f.write_all(body).and_then(|_| {
                     let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
+                    // r201: fsync 文件+目录, 强杀/断电后状态文件不变零长。
+                    let _ = f.sync_all();
                     drop(f);
-                    std::fs::rename(&tmp, path)
+                    std::fs::rename(&tmp, path)?;
+                    if let Ok(d) = std::fs::File::open(dir) {
+                        let _ = d.sync_all();
+                    }
+                    Ok(())
                 });
                 if r.is_err() {
                     let _ = std::fs::remove_file(&tmp);
@@ -207,4 +203,22 @@ pub fn look_path(name: &str) -> Option<PathBuf> {
 /// parse (config lines, file fields). Unicode spaces are not expected.
 pub fn trim_space(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_ascii_whitespace())
+}
+
+/// 自身可执行路径：安装替换二进制后，运行中进程 /proc/self/exe
+/// 带 " (deleted)" 后缀，直接 exec 必 ENOENT（r152 诊断守护拉不起）。
+/// 去后缀后存在则用它（新二进制同路径），否则退 fallback。
+pub fn self_exe_path(fallback: &Path) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        let s = exe.to_string_lossy();
+        let clean = s.strip_suffix(" (deleted)").unwrap_or(&s);
+        let p = PathBuf::from(clean);
+        if p.is_file() {
+            return p;
+        }
+    }
+    fallback.to_path_buf()
+}
+pub fn self_exe_string(fallback: &Path) -> String {
+    self_exe_path(fallback).to_string_lossy().into_owned()
 }

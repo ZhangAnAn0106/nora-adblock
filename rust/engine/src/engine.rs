@@ -7,7 +7,7 @@
 //! (含 $important) 救回; 否则 DoH 表定。云黑不影响 DoH 判定。
 //! Engine 为不可变快照: 判定无锁零分配, 热重载由调用方 Arc 交换整表。
 use crate::app::AppAllowSync;
-use crate::domain::{is_protected_bare_domain, normalize_domain, DomainSet};
+use crate::domain::{is_business_name, is_business_name_norm, is_protected_bare_domain, normalize_domain, DomainSet};
 use crate::hash::FxMap;
 use crate::ipverdict::IpVerdictCache;
 use crate::wildcard::WildcardSet;
@@ -31,6 +31,9 @@ pub struct Engine {
     pub block: DomainSet,
     pub white: DomainSet,
     pub user_block: DomainSet,
+    /// r174: 内置补充拦截 (r172 遥测域), 判定阶梯同 user_block,
+    /// 但计数单独, 不冒充「我的名单」。
+    pub supplement_block: DomainSet,
     pub user_white: DomainSet,
     pub safety_white: DomainSet,
     pub safety_wild: WildcardSet,
@@ -69,7 +72,17 @@ impl Engine {
     /// 一次归一 + 一遍阶梯, want 位决定算哪些字段 (未要的字段恒 false,
     /// 且不扫对应表, 保留 Go 短路语义)。
     pub fn judge(&self, name: &str, want: u8, now: i64) -> NameVerdict {
-        self.judge_norm(&normalize_domain(name), want, now)
+        // r191: 非 ASCII 名先转 punycode 再判 (名单是 punycode
+        // 形态; packet 侧已转, 这里兜住其它入口的 Unicode 名)。
+        // 转不了 (非法字符) 按原样走, 名单不会命中。
+        if name.is_ascii() {
+            self.judge_norm(&normalize_domain(name), want, now)
+        } else {
+            match to_punycode_name(name) {
+                Some(puny) => self.judge_norm(&normalize_domain(&puny), want, now),
+                None => self.judge_norm(&normalize_domain(name), want, now),
+            }
+        }
     }
 
     #[allow(unused_assignments)] // doh_known 由宏置位, 部分路径只写不读
@@ -103,7 +116,7 @@ impl Engine {
             v.explicit_allow = true;
             finish!();
         }
-        if self.user_block.match_norm(name) {
+        if self.user_block.match_norm(name) || self.supplement_block.match_norm(name) {
             v.blocked = true;
             if want & WANT_DOH_BLOCKED != 0 {
                 v.doh_blocked = doh!();
@@ -125,9 +138,11 @@ impl Engine {
             v.explicit_allow = true;
             finish!();
         }
+        // r212: 业务名不被通配连坐 (精确条目照拦)。
+        let wild_ok = !is_business_name_norm(name);
         if want & WANT_BLOCKED != 0
             && (self.block_important.match_norm(name)
-                || self.block_important_wild.match_norm(name))
+                || (wild_ok && self.block_important_wild.match_norm(name)))
         {
             v.blocked = true;
             if want & (WANT_EXPLICIT_ALLOW | WANT_DOH_BLOCKED) != 0 {
@@ -146,7 +161,7 @@ impl Engine {
                 finish!();
             }
         } else if want & WANT_BLOCKED != 0 {
-            v.blocked = self.block.match_norm(name) || self.block_wild.match_norm(name);
+            v.blocked = self.block.match_norm(name) || (wild_ok && self.block_wild.match_norm(name));
         }
         if want & WANT_DOH_BLOCKED != 0 && !white {
             v.doh_blocked = doh!();
@@ -214,6 +229,7 @@ impl Engine {
             block: self.block.len() + self.block_important.len(),
             white: self.white.len() + self.white_important.len(),
             user_block: self.user_block.len(),
+            supplement: self.supplement_block.len(),
             user_white: self.user_white.len(),
             safety: self.safety_white.len() + self.safety_wild.len(),
             wild_block: self.block_wild.len() + self.block_important_wild.len(),
@@ -228,6 +244,7 @@ pub struct Counts {
     pub block: usize,
     pub white: usize,
     pub user_block: usize,
+    pub supplement: usize,
     pub user_white: usize,
     pub safety: usize,
     pub wild_block: usize,
@@ -243,7 +260,7 @@ pub fn is_dot_port(p: u16) -> bool {
     p == DOT_PORT || p == DOQ_ALT_PORT
 }
 pub fn is_https_port(p: u16) -> bool {
-    matches!(p, 443 | 8443 | 2053 | 2083 | 2087 | 2096 | 9443)
+    matches!(p, 443 | 8443 | 2053 | 2083 | 2087 | 2096 | 9443 | 8080 | 8888 | 8000)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -366,7 +383,7 @@ impl Engine {
         app_allow: &AppAllowSync,
         now: i64,
     ) -> bool {
-        if name.is_empty() || ECH_PUBLIC_NAMES.contains(&name) || app_allow.covers(name) {
+        if name.is_empty() || is_ech_public_name(name) || app_allow.covers(name) {
             return false;
         }
         self.candidate_judge(name, dst_port, sw, false, false, now)
@@ -401,6 +418,162 @@ impl Engine {
 
 pub const ECH_PUBLIC_NAMES: &[&str] = &["cloudflare-ech.com"];
 
+/// r191: 已知 ECH 公开名豁免含子域 (x.cloudflare-ech.com
+/// 同样是外层公开名, 拦它误杀整片 ECH 站), 大小写/尾点
+/// 不敏感; 后缀冒充 (cloudflare-ech.com.evil.com、
+/// notcloudflare-ech.com) 不豁免。
+pub fn is_ech_public_name(name: &str) -> bool {
+    let name = name.trim_end_matches('.');
+    ECH_PUBLIC_NAMES.iter().any(|&public| {
+        name.eq_ignore_ascii_case(public)
+            || (name.len() > public.len()
+                && name.as_bytes()[name.len() - public.len() - 1] == b'.'
+                && name
+                    .get(name.len() - public.len()..)
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(public)))
+    })
+}
+
+/// 非 ASCII 名转 punycode (与 packet::name 同口径; engine 不
+/// 依赖 packet crate, 故此处一份。RFC 3492, UTS46 非过渡:
+/// ß 不转 ss)。非法字符/超长返回 None。
+fn to_punycode_name(s: &str) -> Option<String> {
+    if s.is_empty() || s.len() > 768 {
+        return None;
+    }
+    let mut mapped = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => mapped.push('.'),
+            '\u{ff01}'..='\u{ff5e}' => mapped.push(char::from_u32(c as u32 - 0xfee0)?),
+            c if c.is_whitespace() || c.is_control() => return None,
+            c => mapped.push(c),
+        }
+    }
+    let (wildcard, body) = match mapped.strip_prefix("*.") {
+        Some(rest) => (true, rest),
+        None => (false, mapped.as_str()),
+    };
+    let body = body.trim_end_matches('.');
+    if body.is_empty() || body.starts_with('.') || body.contains("..") {
+        return None;
+    }
+    let mut out = String::new();
+    if wildcard {
+        out.push_str("*.");
+    }
+    for (i, label) in body.split('.').enumerate() {
+        if label.is_empty() {
+            return None;
+        }
+        if i > 0 {
+            out.push('.');
+        }
+        if label.is_ascii() {
+            if label.len() > 63
+                || !label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            {
+                return None;
+            }
+            out.push_str(&label.to_ascii_lowercase());
+        } else {
+            if !label
+                .chars()
+                .all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return None;
+            }
+            let lower: String = label.chars().flat_map(|c| c.to_lowercase()).collect();
+            let enc = punycode_encode_label(&lower)?;
+            if enc.len() + 4 > 63 {
+                return None;
+            }
+            out.push_str("xn--");
+            out.push_str(&enc);
+        }
+        if out.len() > 253 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn punycode_encode_label(label: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    const SKEW: u32 = 38;
+    const DAMP: u32 = 700;
+    fn adapt(mut delta: u32, num_points: u32, first: bool) -> u32 {
+        delta = if first { delta / DAMP } else { delta / 2 };
+        delta += delta / num_points;
+        let mut k = 0;
+        while delta > ((BASE - TMIN) * TMAX) / 2 {
+            delta /= BASE - TMIN;
+            k += BASE;
+        }
+        k + (((BASE - TMIN + 1) * delta) / (delta + SKEW))
+    }
+    fn digit(d: u32) -> u8 {
+        if d < 26 {
+            b'a' + d as u8
+        } else {
+            b'0' + (d - 26) as u8
+        }
+    }
+    let chars: Vec<char> = label.chars().collect();
+    let mut out: Vec<u8> = chars.iter().filter(|c| c.is_ascii()).map(|&c| c as u8).collect();
+    let basic = out.len();
+    let mut handled = basic;
+    if basic > 0 && handled < chars.len() {
+        out.push(b'-');
+    }
+    let mut n: u32 = 128;
+    let mut delta: u32 = 0;
+    let mut bias: u32 = 72;
+    while handled < chars.len() {
+        let m = chars.iter().map(|&c| c as u32).filter(|&cp| cp >= n).min()?;
+        delta = delta.checked_add((m - n).checked_mul(handled as u32 + 1)?)?;
+        n = m;
+        for &c in &chars {
+            let cp = c as u32;
+            if cp < n {
+                delta = delta.checked_add(1)?;
+            } else if cp == n {
+                let mut q = delta;
+                let mut k = BASE;
+                loop {
+                    let t = if k <= bias {
+                        TMIN
+                    } else if k >= bias + TMAX {
+                        TMAX
+                    } else {
+                        k - bias
+                    };
+                    if q < t {
+                        break;
+                    }
+                    out.push(digit(t + (q - t) % (BASE - t)));
+                    q = (q - t) / (BASE - t);
+                    k += BASE;
+                }
+                out.push(digit(q));
+                bias = adapt(delta, handled as u32 + 1, handled == basic);
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta = delta.checked_add(1)?;
+        n = n.checked_add(1)?;
+        if out.len() > 59 {
+            return None;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 #[derive(Default, Debug)]
 pub struct CandidatesVerdict<'a> {
     pub blocked: bool,
@@ -416,6 +589,8 @@ pub struct CandidatesVerdict<'a> {
 pub enum ChainKind {
     Cname,
     Svcb,
+    /// r189: ech= public_name, block-only (已知公开名永不拦)。
+    Ech,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -461,7 +636,7 @@ impl Engine {
         v.judged_svcb = qtypes
             .iter()
             .any(|t| *t == DNS_TYPE_SVCB || *t == DNS_TYPE_HTTPS)
-            || targets.iter().any(|t| t.kind == ChainKind::Svcb);
+            || targets.iter().any(|t| matches!(t.kind, ChainKind::Svcb | ChainKind::Ech));
         if targets.is_empty() {
             return v;
         }
@@ -478,7 +653,17 @@ impl Engine {
                 return v;
             }
         }
+        // r212: 业务 QNAME 本身未被拦时, CNAME/SVCB 目标在
+        // 黑名单不连坐整响应 (bytelink -> gtm.byte008 实锤)。
+        if !v.q_blocked && qnames.first().is_some_and(|q| is_business_name(q)) {
+            return v;
+        }
         for t in targets {
+            // r189/r191: ECH 公开名与 SNI 外层同口径, 已知
+            // 公开名及其子域永不拦, 免误杀整片 ECH 站。
+            if t.kind == ChainKind::Ech && is_ech_public_name(t.name) {
+                continue;
+            }
             if app_allow.covers(t.name) {
                 continue;
             }

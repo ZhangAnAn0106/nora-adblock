@@ -16,13 +16,233 @@ pub const QTYPE_AAAA: u16 = 28;
 const QCLASS_IN: u16 = 1;
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const HEDGE_DELAY: Duration = Duration::from_millis(250);
-const ANSWER_GRACE: Duration = Duration::from_millis(200);
-const RETRANSMIT_FIRST: Duration = Duration::from_millis(400);
+const ANSWER_GRACE: Duration = Duration::from_millis(500); // r124 AAAA 慢于 200ms 被丢
+const RETRANSMIT_FIRST: Duration = Duration::from_millis(650); // r154: 400 太早，上游忙时回复未到就重发，流量翻倍加剧限流
 const RETRANSMIT_MAX: u32 = 2;
 
-/// SO_MARK value mirroring the daemon SelfMark (fix54r45): our own
-/// queries RETURN before the daemon DNS capture queue.
-const SELF_MARK: i32 = 0x4E52_0020;
+/// SO_MARK magic mirroring the daemon SelfMark (fix54r45): our own
+/// queries RETURN before the daemon DNS capture queue. r87: low 20
+/// bits stay clear (Android netd fwmark fields: netId/explicit/
+/// protected/permission); the socket mark adds the default
+/// network's explicit netId mark discovered from `ip rule`, else
+/// root sockets on vivo-style policy routing die ENETUNREACH
+/// (main table has no default route).
+const SELF_MARK: u32 = 0x4E50_0000;
+
+/// r171: 出口 mark 改为可轮换通道。诊断 1600: 守护 plain
+/// SELF_MARK 探针 ok, ipblock 刷新 309 全败 1 秒结束——旧版
+/// OnceLock 选定一个 mark 后整轮不换, 探针域名 (example/baidu,
+/// 哪条拦截面都放行) 活不代表批量域名活。候选顺序改与守护
+/// fetch 一致: plain SELF_MARK 先行 (探针实测通过才选), explicit
+/// netId marks 随后; 批量大面积失败时 main 调 rotate_egress_mark
+/// 换下一候选重试, 不再一棵树吊死。
+static EGRESS_MARK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static EGRESS_CANDIDATES: OnceLock<Vec<u32>> = OnceLock::new();
+
+fn egress_candidates_cached() -> &'static Vec<u32> {
+    EGRESS_CANDIDATES.get_or_init(|| {
+        let mut rules = String::new();
+        for args in [["rule", "show"].as_slice(), ["-6", "rule", "show"].as_slice()] {
+            for bin in ["ip", "/system/bin/ip"] {
+                if let Ok(out) = std::process::Command::new(bin).args(args).output() {
+                    if !out.stdout.is_empty() {
+                        rules.push_str(&String::from_utf8_lossy(&out.stdout));
+                        break;
+                    }
+                }
+            }
+        }
+        egress_candidates(&rules)
+    })
+}
+
+fn egress_mark() -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cur = EGRESS_MARK.load(Relaxed);
+    if cur != 0 {
+        return cur;
+    }
+    // 首选需探针实测: 串行化避免 64 worker 同时探针洪泛。
+    static INIT: Mutex<()> = Mutex::new(());
+    let _g = INIT.lock().unwrap();
+    let cur = EGRESS_MARK.load(Relaxed);
+    if cur != 0 {
+        return cur;
+    }
+    // r168: 每个候选 mark 真发 DNS 查询, 有干净应答才选。
+    for &mark in egress_candidates_cached() {
+        if dns_probe_mark(mark) {
+            EGRESS_MARK.store(mark, Relaxed);
+            return mark;
+        }
+    }
+    EGRESS_MARK.store(SELF_MARK, Relaxed);
+    SELF_MARK
+}
+
+/// r171: 批量失败后换下一出口候选 (plain -> explicit netId... ->
+/// 回绕 plain)。不做探针: 重试轮的真实批量任务就是探针, 探针
+/// 域名干净活不代表批量活 (诊断 1600)。
+pub fn rotate_egress_mark() -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cands = egress_candidates_cached();
+    let cur = EGRESS_MARK.load(Relaxed);
+    let idx = cands.iter().position(|&m| m == cur).unwrap_or(usize::MAX);
+    let next = cands[(idx.wrapping_add(1)) % cands.len()];
+    EGRESS_MARK.store(next, Relaxed);
+    next
+}
+
+/// 当前出口 mark (未探针时 SELF_MARK), 供 state 诊断字段。
+pub fn current_egress_mark() -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cur = EGRESS_MARK.load(Relaxed);
+    if cur == 0 { SELF_MARK } else { cur }
+}
+
+/// r171: TCP53-only 通道开关。UDP 面被劫持/限流快速
+/// SERVFAIL/REFUSED 时, 重试轮切 TCP 绕 UDP 劫持面。
+static TCP_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_tcp_only(on: bool) {
+    TCP_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn tcp_only() -> bool {
+    TCP_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// r171: exchange 错误分类计数, 进 state 供诊断定性
+// (REFUSED/SERVFAIL 快速 = 拦截面应答; timeout = 出口真死;
+// other 含 ENETUNREACH/ECONNREFUSED 本地快速失败)。
+static ERR_CNT_SERVFAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ERR_CNT_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ERR_CNT_TIMEOUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ERR_CNT_OTHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn reset_error_stats() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for c in [&ERR_CNT_SERVFAIL, &ERR_CNT_REFUSED, &ERR_CNT_TIMEOUT, &ERR_CNT_OTHER] {
+        c.store(0, Relaxed);
+    }
+}
+
+/// (servfail, refused, timeout, other)
+pub fn error_stats() -> (u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        ERR_CNT_SERVFAIL.load(Relaxed),
+        ERR_CNT_REFUSED.load(Relaxed),
+        ERR_CNT_TIMEOUT.load(Relaxed),
+        ERR_CNT_OTHER.load(Relaxed),
+    )
+}
+
+fn note_exchange_result(r: &Result<DnsResponse, String>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match r {
+        Ok(resp) if resp.rcode == 2 => {
+            ERR_CNT_SERVFAIL.fetch_add(1, Relaxed);
+        }
+        Ok(resp) if resp.rcode == 5 => {
+            ERR_CNT_REFUSED.fetch_add(1, Relaxed);
+        }
+        Ok(_) => {}
+        Err(e) if e == ERR_TIMEOUT => {
+            ERR_CNT_TIMEOUT.fetch_add(1, Relaxed);
+        }
+        Err(_) => {
+            ERR_CNT_OTHER.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// r169/r171: 从 `ip rule` 文本提 netd explicit marks (explicit
+/// 位置位、mask 覆盖低 17 位), 每个 netId 试 permission 3/0。
+/// r171 顺序改 plain SELF_MARK 先行 (与守护 fetch/探针一致,
+/// 诊断 1600 plain 探针 ok 而 explicit 通道批量全败), explicit
+/// 随后供 rotate 换通道。无 explicit 候选 = [SELF_MARK]。
+fn egress_candidates(rules: &str) -> Vec<u32> {
+    let mut candidates: Vec<u32> = vec![SELF_MARK];
+    let mut seen: Vec<u32> = Vec::new();
+    for line in rules.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        for w in toks.windows(2) {
+            if w[0] != "fwmark" {
+                continue;
+            }
+            let Some((v, m)) = w[1].split_once('/') else { continue };
+            let parse = |x: &str| {
+                x.strip_prefix("0x")
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| x.parse().ok())
+            };
+            let (Some(value), Some(mask)) = (parse(v), parse(m)) else { continue };
+            if mask & 0x1_ffff != 0x1_ffff || value & (1 << 16) == 0 {
+                continue;
+            }
+            let net_id = value & 0xffff;
+            if net_id == 0 || seen.contains(&net_id) {
+                continue;
+            }
+            seen.push(net_id);
+            for permission in [3u32, 0] {
+                candidates.push(
+                    SELF_MARK | net_id | (1 << 16) | (1 << 17) | (permission << 18),
+                );
+            }
+        }
+    }
+    candidates
+}
+
+/// r169: 探针应答须 rcode=0、有答案、且答案全非 bogus
+/// (198.18.0.0/15 fake-ip/私有/保留, 见 store::is_bogus_ip)——
+/// 被代理 fake-ip 面或拦截面应答不算出口活。
+fn probe_answer_ok(resp: &DnsResponse) -> bool {
+    resp.rcode == 0
+        && !resp.answers.is_empty()
+        && resp.answers.iter().all(|a| !crate::store::is_bogus_ip(a.ip))
+}
+
+/// r168/r169: 带 mark 真发 DNS 查询探出口。example.com 与
+/// www.baidu.com 两发都应答且答案干净才算 ok (一发被拦截面
+/// 放行不算活); 首发失败短路, 死候选只花一个超时。
+fn dns_probe_mark(mark: u32) -> bool {
+    dns_probe_one(mark, "example.com") && dns_probe_one(mark, "www.baidu.com")
+}
+
+fn dns_probe_one(mark: u32, domain: &str) -> bool {
+    // r171: 两上游任一应答算活 (单上游被限流/劫持不误杀通道)。
+    dns_probe_upstream(mark, domain, "223.5.5.5:53")
+        || dns_probe_upstream(mark, domain, "119.29.29.29:53")
+}
+
+fn dns_probe_upstream(mark: u32, domain: &str, upstream: &str) -> bool {
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        if !set_mark(sock.as_raw_fd(), mark) {
+            return false;
+        }
+    }
+    if sock.connect(upstream).is_err() {
+        return false;
+    }
+    let id = new_query_id();
+    if sock.send(&build_query(id, domain, QTYPE_A)).is_err() {
+        return false;
+    }
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(800)));
+    let mut buf = [0u8; 2048];
+    match sock.recv(&mut buf) {
+        Ok(n) => parse_answers(&buf[..n], id, domain, QTYPE_A)
+            .map(|r| probe_answer_ok(&r))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
 
 pub const ERR_NXDOMAIN: &str = "nxdomain";
 pub const ERR_NODATA: &str = "nodata";
@@ -150,12 +370,19 @@ pub struct DnsAnswer {
     pub shared_cdn: bool,
 }
 
-pub const SHARED_CDN_SUFFIXES: [&str; 18] = [
+// r207: 与 engine domain::SHARED_CDN_SUFFIXES 同表 (字节系共享域)。
+pub const SHARED_CDN_SUFFIXES: [&str; 35] = [
     "cloudfront.net", "akamai.net", "akamaiedge.net", "akamaized.net",
     "edgesuite.net", "edgekey.net", "fastly.net", "azureedge.net",
     "azurefd.net", "cloudflare.net", "cdn77.org", "keycdn.com",
     "b-cdn.net", "llnwd.net", "cdngc.net", "googleusercontent.com",
     "amazonaws.com", "githubusercontent.com",
+    "amemv.com", "snssdk.com", "byteimg.com", "pstatp.com",
+    "zijieapi.com", "douyincdn.com", "douyinstatic.com", "douyinvod.com",
+    "douyinpic.com", "toutiaoapi.com", "bytedanceapi.com", "volces.com",
+    // r210: 与 engine 同步 (ndcpp 等字节内容 CDN, 免 IP 误杀)
+    "ndcpp.com", "ndcimgs.com", "iesdouyin.com",
+    "toutiaoimg.com", "toutiaovod.com",
 ];
 
 pub fn is_shared_cdn_name(name: &str) -> bool {
@@ -349,23 +576,27 @@ pub fn parse_answers(
 // ---------- socket exchange ----------
 
 #[cfg(unix)]
-fn set_self_mark(fd: std::os::unix::io::RawFd) {
-    // SO_MARK=36 on Linux/Android; needs CAP_NET_ADMIN (root on
-    // device). Best-effort: failure must not kill the query.
+fn set_mark(fd: std::os::unix::io::RawFd, mark: u32) -> bool {
+    // SO_MARK=36；失败必须可见：无 mark 查询会被自家守护拦截并
+    // 污染统计/负缓存（r152），宁可本轮 fail 不静默发。
     extern "C" {
-        fn setsockopt(
-            fd: i32,
-            level: i32,
-            optname: i32,
-            optval: *const std::ffi::c_void,
-            optlen: u32,
-        ) -> i32;
+        fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const std::ffi::c_void, optlen: u32) -> i32;
+        fn getsockopt(fd: i32, level: i32, optname: i32, optval: *mut std::ffi::c_void, optlen: *mut u32) -> i32;
     }
-    let v: i32 = SELF_MARK;
-    unsafe {
-        setsockopt(fd, 1 /* SOL_SOCKET */, 36 /* SO_MARK */,
-                   &v as *const i32 as *const std::ffi::c_void, 4);
+    let v: i32 = mark as i32;
+    let rc = unsafe { setsockopt(fd, 1, 36, &v as *const i32 as *const std::ffi::c_void, 4) };
+    if rc != 0 {
+        return false;
     }
+    let mut got: i32 = 0;
+    let mut len: u32 = 4;
+    let rc = unsafe { getsockopt(fd, 1, 36, &mut got as *mut i32 as *mut std::ffi::c_void, &mut len) };
+    rc == 0 && got as u32 == mark
+}
+
+#[cfg(unix)]
+fn set_self_mark(fd: std::os::unix::io::RawFd) -> bool {
+    set_mark(fd, egress_mark())
 }
 
 fn wrap_timeout(e: &std::io::Error, op: &str, upstream: SocketAddr) -> String {
@@ -395,6 +626,22 @@ pub fn exchange(
     qtype: u16,
     deadline: Instant,
 ) -> Result<DnsResponse, String> {
+    // r171: TCP53-only 通道 (重试轮绕 UDP 劫持/限流面)。
+    let r = if tcp_only() {
+        exchange_tcp(upstream, domain, qtype, deadline)
+    } else {
+        exchange_udp(upstream, domain, qtype, deadline)
+    };
+    note_exchange_result(&r);
+    r
+}
+
+fn exchange_udp(
+    upstream: SocketAddr,
+    domain: &str,
+    qtype: u16,
+    deadline: Instant,
+) -> Result<DnsResponse, String> {
     let bind: SocketAddr = if upstream.is_ipv4() {
         "0.0.0.0:0".parse().unwrap()
     } else {
@@ -405,7 +652,14 @@ pub fn exchange(
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        set_self_mark(sock.as_raw_fd());
+        if !set_self_mark(sock.as_raw_fd()) {
+            // 可见降级：守护侧 refresh 豁免兜底不记账/不拦截
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!("nora-ipblock: SO_MARK failed, relying on daemon refresh exemption");
+            }
+        }
     }
     sock.connect(upstream)
         .map_err(|e| format!("dial udp {}: connect: {}", upstream, e.to_string().to_lowercase()))?;
@@ -453,6 +707,20 @@ fn exchange_conn(
                     if r.truncated {
                         return exchange_tcp(upstream, domain, qtype, deadline);
                     }
+                    // r161/r171: UDP 被代理 DNS 劫持时拦截域名回
+                    // SERVFAIL/REFUSED（放行域名正常），改 TCP53
+                    // 再试一次绕 UDP 劫持面。r171 扩到 AAAA (旧版
+                    // 只救 A, AAAA 快速 REFUSED 仍记失败)。
+                    if (r.rcode == 2 || r.rcode == 5)
+                        && deadline.saturating_duration_since(Instant::now())
+                            > Duration::from_millis(300)
+                    {
+                        if let Ok(tcp) = exchange_tcp(upstream, domain, qtype, deadline) {
+                            if tcp.rcode == 0 {
+                                return Ok(tcp);
+                            }
+                        }
+                    }
                     return Ok(r);
                 }
                 Err(e) => {
@@ -465,6 +733,23 @@ fn exchange_conn(
                 }
             },
             Err(e) => {
+                // r171: EINTR 不是失败, 继续等应答 (沙箱实测
+                // recv 被信号打断直接记失败; 真机信号面同理)。
+                if e.kind() == std::io::ErrorKind::Interrupted && Instant::now() < deadline {
+                    continue;
+                }
+                // r171: ICMP port-unreachable 快速 ECONNREFUSED
+                // (拦截面丢弃/拒答) 改 TCP53 再试一次。
+                if e.kind() == std::io::ErrorKind::ConnectionRefused
+                    && deadline.saturating_duration_since(Instant::now())
+                        > Duration::from_millis(300)
+                {
+                    if let Ok(tcp) = exchange_tcp(upstream, domain, qtype, deadline) {
+                        if tcp.rcode == 0 {
+                            return Ok(tcp);
+                        }
+                    }
+                }
                 let wrapped = wrap_timeout(&e, "read", upstream);
                 if wrapped == ERR_TIMEOUT
                     && resends < RETRANSMIT_MAX
@@ -482,6 +767,92 @@ fn exchange_conn(
     }
 }
 
+/// TCP connect with egress mark applied BEFORE connect (r87:
+/// marking after connect cannot change the already-chosen route
+/// under Android policy routing).
+#[cfg(unix)]
+fn connect_tcp_marked(addr: &SocketAddr, deadline: Instant) -> std::io::Result<TcpStream> {
+    use std::os::unix::io::FromRawFd;
+    extern "C" {
+        fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        fn connect(fd: i32, addr: *const u8, len: u32) -> i32;
+        fn close(fd: i32) -> i32;
+        fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    let domain: i32 = if addr.is_ipv6() { 10 } else { 2 };
+    // SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK
+    let fd = unsafe { socket(domain, 1 | 0o2000000 | 0o4000, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    set_self_mark(fd);
+    let (buf, len): ([u8; 28], u32) = match addr {
+        SocketAddr::V4(a) => {
+            let mut b = [0u8; 28];
+            b[0..2].copy_from_slice(&(2u16).to_ne_bytes());
+            b[2..4].copy_from_slice(&a.port().to_be_bytes());
+            b[4..8].copy_from_slice(&a.ip().octets());
+            (b, 16)
+        }
+        SocketAddr::V6(a) => {
+            let mut b = [0u8; 28];
+            b[0..2].copy_from_slice(&(10u16).to_ne_bytes());
+            b[2..4].copy_from_slice(&a.port().to_be_bytes());
+            b[8..24].copy_from_slice(&a.ip().octets());
+            b[24..28].copy_from_slice(&a.scope_id().to_ne_bytes());
+            (b, 28)
+        }
+    };
+    if unsafe { connect(fd, buf.as_ptr(), len) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(115) {
+            // EINPROGRESS
+            unsafe { close(fd) };
+            return Err(e);
+        }
+        let remain = deadline.saturating_duration_since(Instant::now());
+        let mut pfd = PollFd { fd, events: 0x4, revents: 0 };
+        if unsafe { poll(&mut pfd, 1, remain.as_millis().min(i32::MAX as u128) as i32) } <= 0 {
+            unsafe { close(fd) };
+            return Err(std::io::Error::from_raw_os_error(110));
+        }
+        let mut so_err: i32 = 0;
+        let mut olen: u32 = 4;
+        let grc = unsafe {
+            getsockopt(fd, 1, 4, &mut so_err as *mut i32 as *mut u8, &mut olen)
+        };
+        if grc != 0 || so_err != 0 {
+            let e = if so_err != 0 {
+                std::io::Error::from_raw_os_error(so_err)
+            } else {
+                std::io::Error::last_os_error()
+            };
+            unsafe { close(fd) };
+            return Err(e);
+        }
+    }
+    unsafe {
+        let flags = fcntl(fd, 3 /* F_GETFL */);
+        if flags >= 0 {
+            fcntl(fd, 4 /* F_SETFL */, flags & !0o4000);
+        }
+    }
+    Ok(unsafe { TcpStream::from_raw_fd(fd) })
+}
+
+#[cfg(not(unix))]
+fn connect_tcp_marked(addr: &SocketAddr, deadline: Instant) -> std::io::Result<TcpStream> {
+    TcpStream::connect_timeout(addr, deadline.saturating_duration_since(Instant::now()))
+}
+
 /// TC fallback: TCP re-query with 2-byte length framing.
 fn exchange_tcp(
     upstream: SocketAddr,
@@ -493,20 +864,13 @@ fn exchange_tcp(
     if deadline <= now {
         return Err(ERR_TIMEOUT.to_string());
     }
-    let mut conn = TcpStream::connect_timeout(&upstream, deadline - now).map_err(|e| {
+    let mut conn = connect_tcp_marked(&upstream, deadline).map_err(|e| {
         if e.kind() == std::io::ErrorKind::TimedOut {
             ERR_TIMEOUT.to_string()
         } else {
             format!("dial tcp {}: connect: {}", upstream, e.to_string().to_lowercase())
         }
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        // Mark after connect: the SYN carries no DNS payload, the
-        // query frame that follows is what the capture queue sees.
-        set_self_mark(conn.as_raw_fd());
-    }
     let remaining = deadline.saturating_duration_since(Instant::now());
     let _ = conn.set_read_timeout(Some(remaining));
     let _ = conn.set_write_timeout(Some(remaining));
@@ -571,7 +935,7 @@ pub fn hedge_for(up: &str) -> Duration {
     match upstream_ewma(up) {
         None => HEDGE_DELAY,
         Some(ewma) if ewma >= Duration::from_millis(750) => Duration::from_millis(50),
-        Some(ewma) => clamp_dur(ewma * 3, Duration::from_millis(75), HEDGE_DELAY),
+        Some(ewma) => clamp_dur(ewma * 3, Duration::from_millis(150), HEDGE_DELAY),
     }
 }
 
@@ -580,7 +944,7 @@ pub fn grace_for(up: &str) -> Duration {
     match upstream_ewma(up) {
         None => ANSWER_GRACE,
         Some(ewma) => {
-            let g = clamp_dur(ewma * 3, Duration::from_millis(80), ANSWER_GRACE);
+            let g = clamp_dur(ewma * 3, Duration::from_millis(200), ANSWER_GRACE);
             g.min(ANSWER_GRACE)
         }
     }
@@ -621,10 +985,24 @@ impl DomainResult {
     }
 }
 
+/// r171: spawn 失败 (并发 64 时线程数可达 ~256, 撞线程上限)
+/// 改内联执行。旧版静默丢弃闭包: query_domain 的上游任务没了
+/// 直接记 nodata 失败, 线程面一紧就是批量快速全败且无证据。
 fn spawn_small<F: FnOnce() + Send + 'static>(f: F) {
-    let _ = std::thread::Builder::new()
+    let slot = Arc::new(Mutex::new(Some(f)));
+    let slot2 = Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
         .stack_size(256 * 1024)
-        .spawn(f);
+        .spawn(move || {
+            if let Some(f) = slot2.lock().unwrap().take() {
+                f();
+            }
+        });
+    if spawned.is_err() {
+        if let Some(f) = slot.lock().unwrap().take() {
+            f();
+        }
+    }
 }
 
 /// One upstream attempt (A+AAAA parallel). conclusive = IPs or
@@ -675,14 +1053,18 @@ fn query_upstream_inner(
     let deadline = (now0 + adaptive_timeout(up)).min(budget_deadline);
     let grace_dur = grace_for(up);
     let (tx, rx) = std::sync::mpsc::channel::<Result<DnsResponse, String>>();
-    for qtype in [QTYPE_A, QTYPE_AAAA] {
+    // r154: AAAA 线程并行，A 在本线程内联查（旧版双 spawn，
+    // 32 worker 时线程 churn 翻倍）。结果仍经 channel 汇合，
+    // grace/判定逻辑不变。
+    {
         let tx = tx.clone();
         let exch = Arc::clone(exch);
         let domain = domain.to_string();
         spawn_small(move || {
-            let _ = tx.send(exch(addr, &domain, qtype, deadline));
+            let _ = tx.send(exch(addr, &domain, QTYPE_AAAA, deadline));
         });
     }
+    let _ = tx.send(exch(addr, domain, QTYPE_A, deadline));
     drop(tx);
 
     let mut answers: Vec<DnsAnswer> = Vec::new();
@@ -730,6 +1112,15 @@ fn query_upstream_inner(
                 } else if resp.answers.is_empty() {
                     definitive += 1;
                     up_err = Some(ERR_NODATA.to_string());
+                    // r154: NODATA 也起 grace 计时。旧版只有 NXDOMAIN/
+                    // 有答案才起，另一族丢包时干等满 adaptive timeout
+                    // (≥600ms)，是单域名慢的主因之一。
+                    if first_conclusive == Duration::ZERO {
+                        first_conclusive = t0.elapsed();
+                    }
+                    if grace_deadline.is_none() && received < 2 {
+                        grace_deadline = Some(Instant::now() + grace_dur);
+                    }
                 } else {
                     answers.extend(resp.answers);
                     if first_conclusive == Duration::ZERO {
@@ -929,6 +1320,11 @@ pub fn check_upstream(
     Ok(ips)
 }
 
+/// r171: tcp_only 是进程全局通道开关, 真 socket 测试与
+/// main 换通道重试测试串行化, 防并行互相污染。
+#[cfg(test)]
+pub(crate) static EXCHANGE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -943,6 +1339,135 @@ mod tests {
                 shared_cdn: false,
             }],
         }
+    }
+
+    #[test]
+    fn shared_cdn_bytedance_suffixes_r207() {
+        assert_eq!(SHARED_CDN_SUFFIXES.len(), 35);
+        for d in [
+            "api.amemv.com", "aweme.snssdk.com", "p3.byteimg.com",
+            "s3.pstatp.com", "log.zijieapi.com", "v.douyincdn.com",
+            "lf.douyinstatic.com", "v.douyinvod.com", "p.douyinpic.com",
+            "api.toutiaoapi.com", "x.bytedanceapi.com", "mssdk.volces.com",
+            "lf3-vccdn.ndcpp.com", "vc-gate.ndcpp.com", "www.iesdouyin.com",
+        ] {
+            assert!(is_shared_cdn_name(d), "{d}");
+        }
+        assert!(!is_shared_cdn_name("notamemv.com"));
+        assert!(!is_shared_cdn_name("douyin.com"));
+    }
+
+    #[test]
+    fn egress_candidates_plain_before_explicit() {
+        // r171: plain SELF_MARK 先行 (与守护探针/fetch 一致,
+        // 诊断 1600 plain 探针 ok、explicit 通道批量全败);
+        // explicit 随后供 rotate 换通道。
+        let rules = "\
+0:\tfrom all lookup local\n\
+10000:\tfrom all fwmark 0xc0000/0xd0000 lookup legacy_system\n\
+31000:\tfrom all fwmark 0x0/0x1ffff iif lo lookup wlan0\n\
+32000:\tfrom all fwmark 0x10067/0x1ffff lookup wlan0\n\
+32000:\tfrom all fwmark 0x10068/0x1ffff lookup rmnet_data0\n\
+32000:\tfrom all fwmark 0x10067/0x1ffff lookup wlan0\n";
+        let c = egress_candidates(rules);
+        assert_eq!(c.len(), 5, "{c:x?}"); // plain + 2 netId x 2 permission
+        assert_eq!(c[0], SELF_MARK);
+        assert!(c[1..].iter().all(|m| m & (1 << 16) != 0), "{c:x?}");
+        // 每个候选都带 SELF 位: 守护 mangle 豁免 mark&SELF==SELF
+        // 恒命中, 换通道不丢豁免。
+        assert!(c.iter().all(|m| m & SELF_MARK == SELF_MARK), "{c:x?}");
+        assert_eq!(c[1] & 0xffff, 0x67);
+        assert_eq!(c[3] & 0xffff, 0x68);
+        // 无 explicit 候选时保持 SELF_MARK。
+        assert_eq!(egress_candidates("0:\tfrom all lookup local\n"), vec![SELF_MARK]);
+        assert_eq!(egress_candidates(""), vec![SELF_MARK]);
+    }
+
+    #[test]
+    fn rotate_egress_keeps_self_exemption_and_error_stats_classify() {
+        // rotate 后仍带 SELF 位 (守护豁免不丢), current 与之一致。
+        let m = rotate_egress_mark();
+        assert_eq!(m & SELF_MARK, SELF_MARK, "{m:x}");
+        assert_eq!(current_egress_mark(), m);
+        // 错误分类: REFUSED/SERVFAIL 快速应答与 timeout 分开记,
+        // 诊断靠这个区分拦截面应答 vs 出口真死。
+        reset_error_stats();
+        note_exchange_result(&Ok(DnsResponse { rcode: 5, truncated: false, answers: vec![] }));
+        note_exchange_result(&Ok(DnsResponse { rcode: 2, truncated: false, answers: vec![] }));
+        note_exchange_result(&Err(ERR_TIMEOUT.to_string()));
+        note_exchange_result(&Err("read udp: network unreachable".to_string()));
+        note_exchange_result(&Ok(resp_with("93.184.216.34", 300)));
+        assert_eq!(error_stats(), (1, 1, 1, 1));
+        reset_error_stats();
+        assert_eq!(error_stats(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn exchange_tcp_real_server() {
+        // TCP53 通道实查: 本地 TCP DNS 服务器回一发 A 答案。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut len_buf = [0u8; 2];
+            conn.read_exact(&mut len_buf).unwrap();
+            let n = u16::from_be_bytes(len_buf) as usize;
+            let mut q = vec![0u8; n];
+            conn.read_exact(&mut q).unwrap();
+            let mut msg = Vec::new();
+            msg.extend_from_slice(&q[0..2]);
+            msg.extend_from_slice(&0x8180u16.to_be_bytes());
+            msg.extend_from_slice(&1u16.to_be_bytes());
+            msg.extend_from_slice(&1u16.to_be_bytes());
+            msg.extend_from_slice(&[0, 0, 0, 0]);
+            let mut off = 12;
+            while q[off] != 0 {
+                off += 1 + q[off] as usize;
+            }
+            off += 1 + 4;
+            msg.extend_from_slice(&q[12..off]);
+            msg.extend_from_slice(&[0xC0, 0x0C]);
+            msg.extend_from_slice(&QTYPE_A.to_be_bytes());
+            msg.extend_from_slice(&QCLASS_IN.to_be_bytes());
+            msg.extend_from_slice(&60u32.to_be_bytes());
+            msg.extend_from_slice(&4u16.to_be_bytes());
+            msg.extend_from_slice(&[93, 184, 216, 34]);
+            let mut frame = (msg.len() as u16).to_be_bytes().to_vec();
+            frame.extend_from_slice(&msg);
+            conn.write_all(&frame).unwrap();
+        });
+        let resp = exchange_tcp(
+            addr,
+            "example.com",
+            QTYPE_A,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(resp.rcode, 0);
+        assert_eq!(format_ip(resp.answers[0].ip), "93.184.216.34");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn probe_answer_rejects_fakeip_private_and_errors() {
+        assert!(probe_answer_ok(&resp_with("93.184.216.34", 300)));
+        // fake-ip / 私有 / 保留答案 = 被拦截面应答, 不算出口活。
+        for ip in ["198.18.0.9", "198.19.255.1", "10.0.0.9", "192.168.1.1", "127.0.0.1"] {
+            assert!(!probe_answer_ok(&resp_with(ip, 300)), "{ip}");
+        }
+        // 混入一个 fake-ip 也不算。
+        let mut mixed = resp_with("93.184.216.34", 300);
+        mixed.answers.push(DnsAnswer {
+            ip: parse_addr_go("198.18.0.9").unwrap(),
+            ttl: 300,
+            shared_cdn: false,
+        });
+        assert!(!probe_answer_ok(&mixed));
+        // 无答案 / 错误 rcode 不算。
+        assert!(!probe_answer_ok(&DnsResponse::default()));
+        let mut servfail = resp_with("93.184.216.34", 300);
+        servfail.rcode = 2;
+        assert!(!probe_answer_ok(&servfail));
     }
 
     #[test]
@@ -1050,8 +1575,8 @@ mod tests {
         assert_eq!(grace_for(up), ANSWER_GRACE);
         note_upstream_rtt(up, Duration::from_millis(30));
         assert_eq!(adaptive_timeout(up), Duration::from_millis(600));
-        assert_eq!(hedge_for(up), Duration::from_millis(90));
-        assert_eq!(grace_for(up), Duration::from_millis(90));
+        assert_eq!(hedge_for(up), Duration::from_millis(150)); // r154 floor
+        assert_eq!(grace_for(up), Duration::from_millis(200));
     }
 
     #[test]
@@ -1094,6 +1619,8 @@ mod tests {
 
     #[test]
     fn real_udp_exchange_and_retransmit() {
+        let _g = EXCHANGE_TEST_LOCK.lock().unwrap();
+        set_tcp_only(false);
         // Local fake DNS server: drop the first packet, answer the
         // retransmit. Exercises exchange_conn end to end.
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();

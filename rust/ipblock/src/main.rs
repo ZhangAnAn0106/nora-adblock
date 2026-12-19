@@ -26,12 +26,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use config::{load_config, Config};
 use dns::{
-    check_upstream, exchange, is_shared_cdn_name, query_domain, DomainResult, ExchangeFn,
-    QueryStatus,
+    check_upstream, current_egress_mark, error_stats, exchange, is_shared_cdn_name,
+    query_domain, reset_error_stats, rotate_egress_mark, set_tcp_only, DomainResult,
+    ExchangeFn, QueryStatus,
 };
 use store::{
-    build_list, format_ip, load_cache, load_domains, parse_addr_go, render_cache, render_list,
-    sorted_keys, write_file_atomic, BuiltList, Cache, CacheEntry, DomainSets, State,
+    build_list, format_ip, load_cache, load_domains, merge_retained_ips, parse_addr_go,
+    parse_list_ips, render_cache, render_list, sorted_keys, write_file_atomic, BuiltList,
+    Cache, CacheEntry, DomainSets, State,
 };
 
 const VERSION: &str = "0.1.0-beta23-r16"; // same as Go builder; scripts don't parse it
@@ -53,6 +55,8 @@ struct Cli {
     restore: bool,
     status: bool,
     version: bool,
+    gather: String,
+    max: i64,
 }
 
 fn usage_text() -> String {
@@ -138,6 +142,21 @@ fn parse_cli(args: &[String]) -> ParseResult {
             }
             continue;
         }
+        if name == "gather" || name == "max" {
+            let v = match inline_val {
+                Some(v) => v,
+                None => {
+                    if i >= args.len() {
+                        return ParseResult::Error(format!("flag needs an argument: -{}", name));
+                    }
+                    let v = args[i].clone();
+                    i += 1;
+                    v
+                }
+            };
+            if name == "gather" { cli.gather = v; } else { cli.max = v.parse().unwrap_or(0); }
+            continue;
+        }
         if name == "data" {
             match inline_val {
                 Some(v) => cli.data = v,
@@ -157,6 +176,16 @@ fn parse_cli(args: &[String]) -> ParseResult {
         return ParseResult::Error(format!("flag provided but not defined: -{}", name));
     }
     ParseResult::Ok(cli)
+}
+
+fn run_gather(data_dir: &PathBuf, fam: &str, max: i64, stdout: &mut dyn Write) -> i32 {
+    let fam6 = match fam { "6" => true, "4" => false, _ => return 2 };
+    let max = if max <= 0 { 8192usize } else { max as usize };
+    let text = std::fs::read_to_string(data_dir.join("run/ipblock.list")).unwrap_or_default();
+    for c in store::gather_cidrs(&text, fam6, max) {
+        let _ = writeln!(stdout, "{}", c);
+    }
+    0
 }
 
 fn run(
@@ -190,6 +219,8 @@ fn run(
         run_build(&data_dir, "restore", stdout, exch)
     } else if cli.refresh {
         run_build(&data_dir, "refresh", stdout, exch)
+    } else if !cli.gather.is_empty() {
+        run_gather(&data_dir, &cli.gather, cli.max, stdout)
     } else if cli.check {
         run_check(&data_dir, stdout, exch)
     } else {
@@ -199,7 +230,7 @@ fn run(
 }
 
 fn run_status(data_dir: &Path, stdout: &mut dyn Write) -> i32 {
-    match std::fs::read(data_dir.join("ipblock.state")) {
+    match std::fs::read(data_dir.join("run/ipblock.state")) {
         Err(_) => {
             let _ = writeln!(stdout, "ok=0 error=no_state");
             0
@@ -276,6 +307,46 @@ fn run_build(
     stdout: &mut dyn Write,
     exch: &Arc<ExchangeFn>,
 ) -> i32 {
+    // restore/refresh 共用构建锁：并发写 list/cache/state 三文件
+    // 会互相覆写（r152 restore 撞 refresh，state 被刷成 queried=0）。
+    // restore 撞锁直接延后（refresh 本就会按新名单重建），refresh 等。
+    let lock_dir = data_dir.join("run/.ipbuild.lock");
+    if data_dir.is_dir() { let _ = std::fs::create_dir_all(data_dir.join("run")); }
+    let mut waited = 0;
+    loop {
+        match std::fs::create_dir(&lock_dir) {
+            Ok(()) => {
+                let _ = std::fs::write(lock_dir.join("owner"), format!("{} {}", std::process::id(), kind));
+                break;
+            }
+            Err(_) => {
+                let owner = std::fs::read_to_string(lock_dir.join("owner")).unwrap_or_default();
+                let pid: i32 = owner.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let alive = pid > 0 && Path::new(&format!("/proc/{pid}")).exists();
+                if !alive {
+                    if std::fs::remove_dir_all(&lock_dir).is_err() && !lock_dir.exists() {
+                        break; // data 目录不存在等：无锁继续，走原写失败路径
+                    }
+                    continue;
+                }
+                if kind != "refresh" {
+                    let _ = writeln!(stdout, "ok=1 kind={kind} ips4=0 ips6=0 vetoed=0 queried=0 fail=0 note=deferred_build_active");
+                    return 0;
+                }
+                if waited >= 300 {
+                    let _ = writeln!(stdout, "ok=0 error=build_lock_timeout owner={owner}");
+                    return 1;
+                }
+                waited += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    struct LockGuard(PathBuf);
+    impl Drop for LockGuard {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let _lock = LockGuard(lock_dir);
     let start = Instant::now();
     let start_epoch = now_epoch();
     let cfg = load_config(data_dir);
@@ -301,12 +372,22 @@ fn run_build(
         ..Default::default()
     };
 
+    // r169: 先继承旧 state 的 last_refresh_*; refresh 完成后
+    // 用本轮覆盖, restore/其他 kind 保留旧值不覆盖——refresh
+    // 全败证据不被同秒 restore 的 queried=0 note=ok 刷掉。
+    if let Ok(old_text) = std::fs::read_to_string(data_dir.join("run/ipblock.state")) {
+        st.inherit_last_refresh(&State::parse_last_refresh(&old_text));
+    }
+
     // r49: IP-literal list entries seed straight into the cache
     // (also on restore: not a query).
     seed_literal_entries(&cfg, &ds, &mut c, start_epoch);
 
     if kind == "refresh" {
-        refresh_query(&cfg, &ds, &mut c, start, start_epoch, &mut st, exch);
+        refresh_query(data_dir, &cfg, &ds, &mut c, start, start_epoch, &mut st, exch);
+        // shrink guard 可能把 note 改成 kept_old_*; last_refresh
+        // 在此先记刷新定性 (如 dns_egress_dead_abort)。
+        st.record_refresh(start_epoch);
     } else if !c.exists || c.entries.is_empty() {
         st.note = "no_cache".to_string();
     } else if ds.block.len() + ds.allow.len() == 0 {
@@ -324,7 +405,7 @@ fn run_build(
         }
     });
 
-    let bl = build_list(&c.entries, &ds);
+    let mut bl = build_list(&c.entries, &ds);
     st.ips4 = bl.ips4.len() as i64;
     st.ips6 = bl.ips6.len() as i64;
     st.ips_vetoed = bl.vetoed;
@@ -334,16 +415,59 @@ fn run_build(
     st.cache_allowed = allowed;
     st.stale_kept = c.entries.iter().filter(|e| c.is_stale_entry(e)).count() as i64;
     st.elapsed_ms = start.elapsed().as_millis() as i64;
+    // r171 诊断字段: 出口 mark + exchange 错误分类。
+    st.egress_mark = format!("0x{:08x}", current_egress_mark());
+    let (sf, rf, to, ot) = error_stats();
+    st.dns_err_counts = format!("servfail={sf},refused={rf},timeout={to},other={ot}");
 
-    // fix54r16 shrink guard + r37 progressive + r61 timeout:
-    // fail rate >50% with a smaller list, or new list <70% of old
-    // (old >=100): keep the old ipblock.list, but still write the
-    // cache so coverage climbs. Shrink guard (not fail guard)
-    // accepts after 12h of continuous tripping.
+    // fix54r16 shrink guard + r37 progressive + r61 timeout +
+    // r171 合并保留: 旧版 guard 只"不写新清单", 但清单仍可
+    // 逐轮 70% 棘轮塌陷, 且 12h 到期一放行就塌到当轮小清单
+    // (诊断 1600: 万级 -> 1009)。r171: 刷新不健康 (熔断
+    // note 或真失败率 >30%) 时新旧清单并集写回, 不设过期
+    // 放行; 健康 shrink/restore 仍走 70% guard + 12h 放行,
+    // 但 guard 触发时也写并集 (新 IP 不丢、旧 IP 不塌)。
     let (old4, old6) = count_existing_list(data_dir);
-    if old4 + old6 >= 100 {
-        let old_total = old4 + old6;
-        let new_total = st.ips4 + st.ips6;
+    let old_total = old4 + old6;
+    let new_total = st.ips4 + st.ips6;
+    let abort_note = matches!(
+        st.note.as_str(),
+        "dns_egress_dead_abort" | "dns_block_hijack_abort" | "dns_mass_fail_abort"
+    );
+    let unhealthy_refresh = kind == "refresh"
+        && (abort_note || (st.queried >= 20 && st.query_fail * 10 > st.queried * 3));
+    if old_total > 0 && new_total < old_total && unhealthy_refresh {
+        let old_ips = parse_list_ips(
+            &std::fs::read_to_string(data_dir.join("run/ipblock.list")).unwrap_or_default(),
+        );
+        st.retained_old_ips = merge_retained_ips(&mut bl, &old_ips, &c.entries, &ds);
+        st.ips4 = bl.ips4.len() as i64;
+        st.ips6 = bl.ips6.len() as i64;
+        if !abort_note {
+            st.note = "kept_old_refresh_fail".to_string();
+        }
+        clear_shrink_mark(data_dir);
+        st.elapsed_ms = start.elapsed().as_millis() as i64;
+        if write_file_atomic(data_dir, "ipblock.list", &render_list(&bl)).is_err() {
+            let _ = writeln!(stdout, "ok=0 error=write_list_failed");
+            return 1;
+        }
+        if write_file_atomic(data_dir, "ipcache.tsv", &render_cache(&c.entries)).is_err() {
+            let _ = writeln!(stdout, "ok=0 error=write_cache_failed");
+            return 1;
+        }
+        if write_file_atomic(data_dir, "ipblock.state", &st.render()).is_err() {
+            let _ = writeln!(stdout, "ok=0 error=write_state_failed");
+            return 1;
+        }
+        let _ = writeln!(
+            stdout,
+            "ok=1 kind={} ips4={} ips6={} vetoed={} queried={} fail={} note={}",
+            kind, st.ips4, st.ips6, st.ips_vetoed, st.queried, st.fail_domains, st.note
+        );
+        return 0;
+    }
+    if old_total >= 100 {
         let fail_guard = kind == "refresh"
             && st.queried >= 20
             && st.fail_domains * 2 > st.queried
@@ -359,8 +483,18 @@ fn run_build(
             } else {
                 "kept_old_shrink".to_string()
             };
-            st.ips4 = old4;
-            st.ips6 = old6;
+            // r171: 写并集而非原样保留旧清单。
+            let old_ips = parse_list_ips(
+                &std::fs::read_to_string(data_dir.join("run/ipblock.list")).unwrap_or_default(),
+            );
+            st.retained_old_ips = merge_retained_ips(&mut bl, &old_ips, &c.entries, &ds);
+            st.ips4 = bl.ips4.len() as i64;
+            st.ips6 = bl.ips6.len() as i64;
+            st.elapsed_ms = start.elapsed().as_millis() as i64;
+            if write_file_atomic(data_dir, "ipblock.list", &render_list(&bl)).is_err() {
+                let _ = writeln!(stdout, "ok=0 error=write_list_failed");
+                return 1;
+            }
             if write_file_atomic(data_dir, "ipcache.tsv", &render_cache(&c.entries)).is_err() {
                 let _ = writeln!(stdout, "ok=0 error=write_cache_failed");
                 return 1;
@@ -413,6 +547,7 @@ struct TaskOutcome {
 }
 
 fn refresh_query(
+    data_dir: &Path,
     cfg: &Config,
     ds: &DomainSets,
     c: &mut Cache,
@@ -459,13 +594,129 @@ fn refresh_query(
         }
         block_tasks.push(QueryTask { kind: b'b', domain: d });
     }
+    // r164: 今日实际拦到的热域名优先查。预算内查不完 15 万，
+    // 按字母/轮转查到的多是没人访问的，IP 层形同虚设；
+    // blocked_stats 计数降序（稳定排序保留 tier 顺序）。
+    if let Ok(text) = std::fs::read_to_string(data_dir.join("run/blocked_stats")) {
+        let mut hot: HashMap<String, i64> = HashMap::new();
+        for line in text.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() >= 2 {
+                if let Ok(n) = f[1].parse::<i64>() {
+                    if n > 0 {
+                        hot.insert(f[0].to_string(), n);
+                    }
+                }
+            }
+        }
+        if !hot.is_empty() {
+            block_tasks.sort_by_key(|t| std::cmp::Reverse(hot.get(&t.domain).copied().unwrap_or(0)));
+        }
+    }
     let tasks = interleave_tasks(allow_tasks, block_tasks);
     if tasks.is_empty() {
         return;
     }
 
-    let budget_deadline = start + Duration::from_secs(cfg.budget_s.max(0) as u64);
-    let outcomes = run_tasks(cfg, tasks, budget_deadline, exch);
+    // r171: 换通道重试轮。诊断 1600: 首轮 309 全败 1 秒熔断
+    // 后直接结束, 等 2h 下一周期; 且探针活/批量死说明通道
+    // (mark/上游/UDP 面/并发) 有一面是坏的, 不换通道重试
+    // 下一周期大概率同死。大面积失败时短间隔后换通道重试
+    // 失败+跳过任务: 轮2 = 换 mark + TCP53 + 并发/4;
+    // 轮3 = 再换 mark + 回 UDP + 扩上游 + 并发再/4。
+    // budget 下限 120s (config 60 时也给重试留窗口)。
+    let budget_s = cfg.budget_s.max(120) as u64;
+    let hard_deadline = start + Duration::from_secs(budget_s + 180);
+    let mut deadline = start + Duration::from_secs(budget_s);
+    reset_error_stats();
+    set_tcp_only(false);
+    let index: HashMap<(u8, String), usize> = tasks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| ((t.kind, t.domain.clone()), i))
+        .collect();
+    let mut results: Vec<Option<DomainResult>> = (0..tasks.len()).map(|_| None).collect();
+    let mut pending: Vec<usize> = (0..tasks.len()).collect();
+    let mut concurrency = cfg.concurrency;
+    let mut upstreams = cfg.upstreams.clone();
+    let mut abort_note: Option<&'static str>;
+    let mut mass_fail;
+    let mut round = 0i64;
+    loop {
+        round += 1;
+        st.refresh_rounds = round;
+        let round_tasks: Vec<QueryTask> = pending.iter().map(|&i| tasks[i].clone()).collect();
+        let (outcomes, note) =
+            run_tasks_channel(concurrency, &upstreams, round_tasks, deadline, exch);
+        abort_note = note;
+        for o in outcomes {
+            if let Some(r) = o.result {
+                if let Some(&i) = index.get(&(o.task.kind, o.task.domain.clone())) {
+                    results[i] = Some(r);
+                }
+            }
+        }
+        let attempted = results.iter().filter(|r| r.is_some()).count();
+        let conclusive = results
+            .iter()
+            .flatten()
+            .filter(|r| r.status != QueryStatus::Fail)
+            .count();
+        let failed = attempted - conclusive;
+        mass_fail = abort_note.is_some()
+            || (attempted >= 64 && conclusive == 0)
+            || (attempted >= 64 && failed * 10 > attempted * 8);
+        if !mass_fail || round > cfg.retry_rounds {
+            break;
+        }
+        pending = results
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| match r {
+                None => true,
+                Some(r) => r.status == QueryStatus::Fail,
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if pending.is_empty() {
+            break;
+        }
+        // 换通道: mark 轮换 (plain/explicit netId), TCP/UDP 面,
+        // 上游扩容, 并发降档 (限流面)。
+        rotate_egress_mark();
+        if round == 1 {
+            set_tcp_only(true);
+        } else {
+            set_tcp_only(false);
+            for extra in ["114.114.114.114", "1.1.1.1"] {
+                if !upstreams.iter().any(|u| u == extra) {
+                    upstreams.push(extra.to_string());
+                }
+            }
+        }
+        concurrency = (concurrency / 4).max(8);
+        let sleep_s = (cfg.retry_sleep_s.max(0) as u64) * (round as u64);
+        if sleep_s > 0 {
+            std::thread::sleep(Duration::from_secs(sleep_s));
+        }
+        deadline = (Instant::now() + Duration::from_secs((budget_s / 2).max(60)))
+            .min(hard_deadline);
+        if Instant::now() >= hard_deadline {
+            break;
+        }
+    }
+    set_tcp_only(false);
+    // 重试后仍大面积失败才保留熔断定性; 恢复了不冒充出口死。
+    let abort_note = if mass_fail {
+        Some(abort_note.unwrap_or("dns_mass_fail_abort"))
+    } else {
+        None
+    };
+    let outcomes: Vec<TaskOutcome> = tasks
+        .into_iter()
+        .zip(results)
+        .map(|(task, result)| TaskOutcome { task, result })
+        .collect();
 
     let mut fail_examples: Vec<String> = Vec::new();
     let mut budget_exhausted = false;
@@ -503,6 +754,15 @@ fn refresh_query(
                         domain: o.task.domain.clone(),
                     });
                 }
+                // r124: Ok 但无 v6 答案落 :: 负缓存,分族 hit 才不反复补查
+                if !result.answers.iter().any(|a| a.ip.is_ipv6()) {
+                    c.entries.push(CacheEntry {
+                        kind: o.task.kind,
+                        ip: std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                        expire: start_epoch + neg_ttl(o.task.kind, &o.task.domain),
+                        domain: o.task.domain.clone(),
+                    });
+                }
                 if kept == 0 {
                     // r49: resolved but all shared-CDN: short
                     // negative entry defers the recheck.
@@ -528,7 +788,12 @@ fn refresh_query(
     fail_examples.sort();
     fail_examples.truncate(5);
     st.fail_examples = fail_examples.join(",");
-    if budget_exhausted {
+    if let Some(note) = abort_note {
+        // r161/r168/r169 熔断定性 (见 classify_abort):
+        // dns_egress_dead_abort / dns_block_hijack_abort /
+        // dns_mass_fail_abort, 提前停保留旧缓存别烧满预算。
+        st.note = note.to_string();
+    } else if budget_exhausted {
         st.note = "budget_exhausted".to_string();
     }
 }
@@ -674,12 +939,19 @@ fn spread_by_parent(keys: Vec<String>) -> Vec<String> {
 
 fn seed_literal_entries(cfg: &Config, ds: &DomainSets, c: &mut Cache, start_epoch: i64) {
     let hits = c.hit_set();
+    // 字面 IP 已在缓存时不重复注入（hit_set 对孤 v4 正条目不算
+    // hit，旧版每次 restore 翻倍 cache_total，r152 1009->2018）
+    let existing: HashSet<(u8, std::net::IpAddr, String)> =
+        c.entries.iter().map(|e| (e.kind, e.ip, e.domain.clone())).collect();
     for (kind, set) in [(b'b', &ds.block), (b'a', &ds.allow)] {
         for d in set {
             if hits.contains(&(kind, d.clone())) {
                 continue;
             }
             if let Some(ip) = parse_addr_go(d) {
+                if existing.contains(&(kind, ip, d.clone())) {
+                    continue;
+                }
                 c.entries.push(CacheEntry {
                     kind,
                     ip,
@@ -694,8 +966,10 @@ fn seed_literal_entries(cfg: &Config, ds: &DomainSets, c: &mut Cache, start_epoc
 /// r49 negative TTL: allow flat 30min; block 30min + FNV jitter
 /// up to 90min so mass expiry doesn't re-flood one round.
 fn neg_ttl(kind: u8, domain: &str) -> i64 {
+    // r154: 负缓存 2h 起（旧 30min 起），覆盖刷新间隔防每轮重查
+    // 同批 NXDOMAIN 域名；抖动摊开到期时刻。
     if kind == b'a' {
-        return 1800;
+        return 7200;
     }
     // FNV-1a 32
     let mut h: u32 = 2166136261;
@@ -703,7 +977,7 @@ fn neg_ttl(kind: u8, domain: &str) -> i64 {
         h ^= b as u32;
         h = h.wrapping_mul(16777619);
     }
-    1800 + (h % 5400) as i64
+    7200 + (h % 7200) as i64
 }
 
 fn negative_entry(kind: u8, domain: &str, start_epoch: i64) -> CacheEntry {
@@ -719,18 +993,77 @@ fn negative_entry(kind: u8, domain: &str, start_epoch: i64) -> CacheEntry {
 /// not an artificial QueryFail.
 const MIN_QUERY_WINDOW: Duration = Duration::from_millis(50);
 
+/// r169 熔断定性样本门槛: egress_dead 须 allow 与 block 各查过
+/// >=64 且全败 (无一 conclusive)。allow 样本不足时先不定性:
+/// block 任务跳过保预算, allow 继续查凑样本; allow 凑不满
+/// (名单小/耗尽) 仍全败只报 dns_mass_fail_abort, 不冒充出口死。
+const EGRESS_MIN_SAMPLE: usize = 64;
+/// block 查满此数无一 conclusive 即跳过剩余 block (r161 阈值)。
+const BLOCK_MASS_FAIL: usize = 192;
+
+/// 熔断分类 (conclusive = Ok 或 NoData, 即上游有确定应答;
+/// NXDOMAIN/NODATA 说明出口活, 不算全败)。
+/// block_mass_skipped = 曾因 block 大面积失败跳过剩余 block。
+fn classify_abort(
+    block_done: usize,
+    block_conclusive: usize,
+    allow_done: usize,
+    allow_conclusive: usize,
+    block_mass_skipped: bool,
+) -> Option<&'static str> {
+    if block_done >= EGRESS_MIN_SAMPLE
+        && allow_done >= EGRESS_MIN_SAMPLE
+        && block_conclusive == 0
+        && allow_conclusive == 0
+    {
+        // 两类各 >=64 全败 = DNS 出口死了 (诊断 1457/1511)。
+        Some("dns_egress_dead_abort")
+    } else if block_mass_skipped && allow_conclusive > 0 {
+        // r161: 拦截全败、放行能成 = DNS 被劫持/自拦面。
+        Some("dns_block_hijack_abort")
+    } else if block_mass_skipped {
+        // allow 样本不足以定 egress (或 allow 也全败但 <64):
+        // 只报大面积失败, 不定性出口死。
+        Some("dns_mass_fail_abort")
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct AbortCounters {
+    block_done: std::sync::atomic::AtomicUsize,
+    block_conclusive: std::sync::atomic::AtomicUsize,
+    allow_done: std::sync::atomic::AtomicUsize,
+    allow_conclusive: std::sync::atomic::AtomicUsize,
+    block_mass_skipped: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
 fn run_tasks(
     cfg: &Config,
     tasks: Vec<QueryTask>,
     budget_deadline: Instant,
     exch: &Arc<ExchangeFn>,
-) -> Vec<TaskOutcome> {
+) -> (Vec<TaskOutcome>, Option<&'static str>) {
+    run_tasks_channel(cfg.concurrency, &cfg.upstreams, tasks, budget_deadline, exch)
+}
+
+/// r171: 并发/上游参数化, 换通道重试轮降并发、扩上游用。
+fn run_tasks_channel(
+    concurrency: i64,
+    upstreams_cfg: &[String],
+    tasks: Vec<QueryTask>,
+    budget_deadline: Instant,
+    exch: &Arc<ExchangeFn>,
+) -> (Vec<TaskOutcome>, Option<&'static str>) {
     let n = tasks.len();
-    let workers = (cfg.concurrency.max(1) as usize).min(n.max(1));
+    let workers = (concurrency.max(1) as usize).min(n.max(1));
     let (job_tx, job_rx) = std::sync::mpsc::channel::<QueryTask>();
     let job_rx = Arc::new(std::sync::Mutex::new(job_rx));
     let (out_tx, out_rx) = std::sync::mpsc::channel::<TaskOutcome>();
-    let upstreams: Arc<Vec<String>> = Arc::new(cfg.upstreams.clone());
+    let upstreams: Arc<Vec<String>> = Arc::new(upstreams_cfg.to_vec());
+    let counters = Arc::new(AbortCounters::default());
 
     let mut handles = Vec::new();
     for _ in 0..workers {
@@ -738,6 +1071,7 @@ fn run_tasks(
         let out_tx = out_tx.clone();
         let exch = Arc::clone(exch);
         let upstreams = Arc::clone(&upstreams);
+        let counters = Arc::clone(&counters);
         let handle = std::thread::Builder::new()
             .stack_size(512 * 1024)
             .spawn(move || loop {
@@ -753,7 +1087,48 @@ fn run_tasks(
                     let _ = out_tx.send(TaskOutcome { task, result: None });
                     continue;
                 }
+                use std::sync::atomic::Ordering::Relaxed;
+                let block_done = counters.block_done.load(Relaxed);
+                let block_conclusive = counters.block_conclusive.load(Relaxed);
+                let allow_done = counters.allow_done.load(Relaxed);
+                let allow_conclusive = counters.allow_conclusive.load(Relaxed);
+                // r169 egress 熔断: allow/block 各查过 >=64 且全败
+                // 才定出口死, 剩余任务全跳过别烧预算/洪泛上游。
+                // (旧 r168 合计 >=384 全败就定性, allow 样本可能
+                // 极少, 会把劫持面误报成出口死。)
+                if block_done >= EGRESS_MIN_SAMPLE
+                    && allow_done >= EGRESS_MIN_SAMPLE
+                    && block_conclusive == 0
+                    && allow_conclusive == 0
+                {
+                    let _ = out_tx.send(TaskOutcome { task, result: None });
+                    continue;
+                }
+                // block 大面积失败: 跳过剩余 block 保预算, 但
+                // allow 继续查——allow 能成是劫持面, allow 凑满
+                // 64 全败才升级 egress, 凑不满只报 mass_fail。
+                if task.kind == b'b'
+                    && block_done >= BLOCK_MASS_FAIL
+                    && block_conclusive == 0
+                {
+                    counters.block_mass_skipped.store(true, Relaxed);
+                    let _ = out_tx.send(TaskOutcome { task, result: None });
+                    continue;
+                }
                 let result = query_domain(&upstreams, &task.domain, budget_deadline, &exch);
+                // conclusive = 有确定应答 (Ok/NoData), 出口活。
+                let conclusive = result.status != QueryStatus::Fail;
+                if task.kind == b'b' {
+                    counters.block_done.fetch_add(1, Relaxed);
+                    if conclusive {
+                        counters.block_conclusive.fetch_add(1, Relaxed);
+                    }
+                } else {
+                    counters.allow_done.fetch_add(1, Relaxed);
+                    if conclusive {
+                        counters.allow_conclusive.fetch_add(1, Relaxed);
+                    }
+                }
                 let _ = out_tx.send(TaskOutcome { task, result: Some(result) });
             });
         if let Ok(h) = handle {
@@ -772,11 +1147,19 @@ fn run_tasks(
     for h in handles {
         let _ = h.join();
     }
-    out
+    use std::sync::atomic::Ordering::Relaxed;
+    let abort_note = classify_abort(
+        counters.block_done.load(Relaxed),
+        counters.block_conclusive.load(Relaxed),
+        counters.allow_done.load(Relaxed),
+        counters.allow_conclusive.load(Relaxed),
+        counters.block_mass_skipped.load(Relaxed),
+    );
+    (out, abort_note)
 }
 
 fn count_existing_list(data_dir: &Path) -> (i64, i64) {
-    let raw = match std::fs::read(data_dir.join("ipblock.list")) {
+    let raw = match std::fs::read(data_dir.join("run/ipblock.list")) {
         Ok(r) => r,
         Err(_) => return (0, 0),
     };
@@ -795,7 +1178,7 @@ fn count_existing_list(data_dir: &Path) -> (i64, i64) {
 
 /// r61: shrink guard accepts after 12h of continuous tripping.
 const SHRINK_ACCEPT_AFTER_S: i64 = 12 * 3600;
-const SHRINK_MARK_FILE: &str = "ipblock.shrink";
+const SHRINK_MARK_FILE: &str = "run/ipblock.shrink";
 
 fn shrink_guard_expired(data_dir: &Path, now_epoch: i64) -> bool {
     let path = data_dir.join(SHRINK_MARK_FILE);
@@ -849,7 +1232,19 @@ mod tests {
     }
 
     fn write(dir: &Path, name: &str, content: &str) {
-        std::fs::write(dir.join(name), content).unwrap();
+        // r222: fixture 按新布局落位
+        let rel = if name.contains('/') || matches!(name, "config" | "ipcache.tsv") {
+            name.to_string()
+        } else if name.ends_with(".txt") {
+            format!("lists/{name}")
+        } else {
+            format!("run/{name}")
+        };
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, content).unwrap();
     }
 
     fn fake_exch() -> Arc<ExchangeFn> {
@@ -942,10 +1337,10 @@ mod tests {
         let (code, out, _) = run_cli(&["-data", &ds, "-flush"], &exch);
         assert_eq!((code, out.as_str()), (0, "ok=1 flushed=1\n"));
         assert!(!d.join("ipcache.tsv").exists());
-        let list = std::fs::read_to_string(d.join("ipblock.list")).unwrap();
+        let list = std::fs::read_to_string(d.join("run/ipblock.list")).unwrap();
         assert_eq!(list, format!("{}\n", store::LIST_HEADER));
         // state preserved by flush
-        assert!(d.join("ipblock.state").exists());
+        assert!(d.join("run/ipblock.state").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -973,12 +1368,12 @@ mod tests {
         let (code, out, _) = run_cli(&["-data", &ds, "-restore"], &exch);
         assert_eq!(code, 0);
         assert_eq!(out, "ok=1 kind=restore ips4=1 ips6=1 vetoed=1 queried=0 fail=0 note=ok\n");
-        let list = std::fs::read_to_string(d.join("ipblock.list")).unwrap();
+        let list = std::fs::read_to_string(d.join("run/ipblock.list")).unwrap();
         assert_eq!(
             list,
             format!("{}\n4\t1.2.3.4\n6\t2606:4700:4700::1111\n", store::LIST_HEADER)
         );
-        let state = std::fs::read_to_string(d.join("ipblock.state")).unwrap();
+        let state = std::fs::read_to_string(d.join("run/ipblock.state")).unwrap();
         for want in [
             "kind=restore", "ok=1", "note=ok", "upstream=223.5.5.5",
             "domains_block=2", "domains_allow=1", "ips4=1", "ips6=1",
@@ -987,9 +1382,15 @@ mod tests {
         ] {
             assert!(state.contains(want), "state missing {want}:\n{state}");
         }
-        // Field order: last_run first, skipped_shared last.
+        // Field order: last_run first, last_refresh_* appended last (r169).
         assert!(state.starts_with("last_run="));
-        assert!(state.trim_end().ends_with("skipped_shared=0"));
+        assert!(state.contains("skipped_shared=0\nlast_refresh_queried=0\n"), "{state}");
+        assert!(state.contains("last_refresh_epoch=0\n"), "{state}");
+        // r171 诊断字段追加在末尾。
+        assert!(state.contains("refresh_rounds=0\n"), "{state}");
+        assert!(state.contains("retained_old_ips=0\n"), "{state}");
+        assert!(state.contains("egress_mark=0x"), "{state}");
+        assert!(state.trim_end().ends_with("other=0"), "{state}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1013,14 +1414,14 @@ mod tests {
         // Negative entry for gone, marker only.
         assert!(cache.contains("b\t0.0.0.0\t"), "{cache}");
         assert!(cache.contains("gone.example.com"), "{cache}");
-        // TTL clamp: ads v4 ttl 60 -> expire ~ before+900.
+        // TTL clamp: ads v4 ttl 60 -> expire ~ before+7200 (r154).
         for line in cache.lines() {
             if line.starts_with("b\t1.2.3.4\t") {
                 let expire: i64 = line.split('\t').nth(2).unwrap().parse().unwrap();
-                assert!((before + 900..=before + 905).contains(&expire), "{expire}");
+                assert!((before + 7200..=before + 7205).contains(&expire), "{expire}");
             }
         }
-        let state = std::fs::read_to_string(d.join("ipblock.state")).unwrap();
+        let state = std::fs::read_to_string(d.join("run/ipblock.state")).unwrap();
         for want in ["skipped_wildcard=1", "queried=3", "query_ok=2",
                      "fail_nodata=1", "fail_examples=gone.example.com"] {
             assert!(state.contains(want), "state missing {want}:\n{state}");
@@ -1033,6 +1434,124 @@ mod tests {
             "ok=1 kind=refresh ips4=0 ips6=1 vetoed=1 queried=0 fail=0 note=ok\n"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn restore_preserves_last_refresh_evidence() {
+        // r169 诊断 1511: refresh 全败证据被同秒 restore 刷掉。
+        let exch = fake_exch();
+        let d = temp_dir("last-refresh");
+        let ds = d.to_string_lossy().to_string();
+        write(&d, "config", "IPBLOCK_UPSTREAM=223.5.5.5\nIPBLOCK_UPSTREAM2=\n");
+        write(&d, "blocklist.txt", "ads.example.com\ngone.example.com\n");
+        write(&d, "whitelist.txt", "good.example.com\n");
+        let (code, out, _) = run_cli(&["-data", &ds, "-refresh"], &exch);
+        assert_eq!(code, 0, "{out}");
+        let state = std::fs::read_to_string(d.join("run/ipblock.state")).unwrap();
+        for want in [
+            "last_refresh_queried=3",
+            "last_refresh_query_ok=2",
+            "last_refresh_query_fail=0",
+            "last_refresh_note=ok",
+        ] {
+            assert!(state.contains(want), "state missing {want}:\n{state}");
+        }
+        let epoch_line = state
+            .lines()
+            .find(|l| l.starts_with("last_refresh_epoch="))
+            .unwrap()
+            .to_string();
+        assert_ne!(epoch_line, "last_refresh_epoch=0", "{state}");
+        // restore: queried 刷成 0, last_refresh_* 原样保留。
+        let (code, out, _) = run_cli(&["-data", &ds, "-restore"], &exch);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("queried=0"), "{out}");
+        let state = std::fs::read_to_string(d.join("run/ipblock.state")).unwrap();
+        assert!(state.contains("\nqueried=0\n"), "{state}");
+        for want in [
+            "last_refresh_queried=3",
+            "last_refresh_query_ok=2",
+            "last_refresh_note=ok",
+            epoch_line.as_str(),
+        ] {
+            assert!(state.contains(want), "restore lost {want}:\n{state}");
+        }
+        // 旧格式 state (无 last_refresh_*) 后 restore 不报错、补默认。
+        write(&d, "ipblock.state", "kind=refresh\nqueried=447\nnote=dns_egress_dead_abort\n");
+        let (code, _, _) = run_cli(&["-data", &ds, "-restore"], &exch);
+        assert_eq!(code, 0);
+        let state = std::fs::read_to_string(d.join("run/ipblock.state")).unwrap();
+        assert!(state.contains("last_refresh_queried=0"), "{state}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn classify_abort_requires_both_samples_for_egress() {
+        // 两类各 >=64 全败才定 egress。
+        assert_eq!(classify_abort(64, 0, 64, 0, false), Some("dns_egress_dead_abort"));
+        assert_eq!(classify_abort(336, 0, 111, 0, true), Some("dns_egress_dead_abort"));
+        // allow 样本不足: 不定 egress, 只报 mass_fail。
+        assert_eq!(classify_abort(384, 0, 10, 0, true), Some("dns_mass_fail_abort"));
+        assert_eq!(classify_abort(192, 0, 63, 0, true), Some("dns_mass_fail_abort"));
+        // block 样本不足同理。
+        assert_eq!(classify_abort(63, 0, 500, 0, false), None);
+        // allow 能成 = 劫持面; 任一类有 conclusive 都不是 egress。
+        assert_eq!(classify_abort(192, 0, 64, 1, true), Some("dns_block_hijack_abort"));
+        assert_eq!(classify_abort(192, 1, 64, 0, false), None);
+        assert_eq!(classify_abort(10, 0, 10, 0, false), None);
+    }
+
+    #[test]
+    fn run_tasks_mass_fail_allow_sample_insufficient() {
+        // block 300 全败、allow 只有 10 个也全败: allow 继续查完
+        // 凑样本, block 剩余跳过保预算, 定性 mass_fail 非 egress。
+        let exch: Arc<ExchangeFn> =
+            Arc::new(|_a, _d, _q, _dl| Err(dns::ERR_TIMEOUT.to_string()));
+        let cfg = Config { concurrency: 8, ..Default::default() };
+        let allow: Vec<QueryTask> = (0..10)
+            .map(|i| QueryTask { kind: b'a', domain: format!("a{i}.example.com") })
+            .collect();
+        let block: Vec<QueryTask> = (0..300)
+            .map(|i| QueryTask { kind: b'b', domain: format!("b{i}.example.com") })
+            .collect();
+        let tasks = interleave_tasks(allow, block);
+        let (outcomes, note) =
+            run_tasks(&cfg, tasks, Instant::now() + Duration::from_secs(30), &exch);
+        assert_eq!(note, Some("dns_mass_fail_abort"));
+        let queried_allow = outcomes
+            .iter()
+            .filter(|o| o.task.kind == b'a' && o.result.is_some())
+            .count();
+        assert_eq!(queried_allow, 10); // allow 全查, 没被熔断跳过
+        let queried_block = outcomes
+            .iter()
+            .filter(|o| o.task.kind == b'b' && o.result.is_some())
+            .count();
+        assert!(
+            queried_block < 300,
+            "block 应被熔断跳过保预算, 实查 {queried_block}"
+        );
+    }
+
+    #[test]
+    fn run_tasks_egress_dead_both_samples_full() {
+        // allow/block 各 >=64 全败: 定 egress, 剩余任务跳过。
+        let exch: Arc<ExchangeFn> =
+            Arc::new(|_a, _d, _q, _dl| Err(dns::ERR_TIMEOUT.to_string()));
+        let cfg = Config { concurrency: 8, ..Default::default() };
+        let allow: Vec<QueryTask> = (0..200)
+            .map(|i| QueryTask { kind: b'a', domain: format!("a{i}.example.com") })
+            .collect();
+        let block: Vec<QueryTask> = (0..600)
+            .map(|i| QueryTask { kind: b'b', domain: format!("b{i}.example.com") })
+            .collect();
+        let tasks = interleave_tasks(allow, block);
+        let (outcomes, note) =
+            run_tasks(&cfg, tasks, Instant::now() + Duration::from_secs(30), &exch);
+        assert_eq!(note, Some("dns_egress_dead_abort"));
+        let queried = outcomes.iter().filter(|o| o.result.is_some()).count();
+        assert!(queried < 800, "应提前熔断, 实查 {queried}");
+        assert!(queried >= 128, "两类样本应凑满, 实查 {queried}");
     }
 
     #[test]
@@ -1050,13 +1569,13 @@ mod tests {
         assert_eq!(code, 0, "{out}");
         // Literal public IP in list even on restore; bogus literal
         // seeded but filtered; cloudfront name not queried.
-        let list = std::fs::read_to_string(d.join("ipblock.list")).unwrap();
+        let list = std::fs::read_to_string(d.join("run/ipblock.list")).unwrap();
         assert!(list.contains("4\t45.33.32.5\n"), "{list}");
         assert!(!list.contains("198.18"), "{list}");
         let (code, out, _) = run_cli(&["-data", &ds, "-refresh"], &exch);
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("queried=0"), "{out}");
-        let state = std::fs::read_to_string(d.join("ipblock.state")).unwrap();
+        let state = std::fs::read_to_string(d.join("run/ipblock.state")).unwrap();
         assert!(state.contains("skipped_shared=1"), "{state}");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1078,15 +1597,102 @@ mod tests {
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("ips4=150"), "{out}");
         assert!(out.contains("note=kept_old_shrink"), "{out}");
-        assert_eq!(std::fs::read_to_string(d.join("ipblock.list")).unwrap(), old);
+        assert_eq!(std::fs::read_to_string(d.join("run/ipblock.list")).unwrap(), old);
         assert!(d.join("ipcache.tsv").exists()); // cache still written
-        assert!(d.join("ipblock.shrink").exists()); // first sighting stamped
+        assert!(d.join("run/ipblock.shrink").exists()); // first sighting stamped
         // Stamp older than 12h: shrink accepted, mark cleared.
         write(&d, "ipblock.shrink", &format!("{}\n", now_epoch() - 13 * 3600));
         let (code, out, _) = run_cli(&["-data", &ds, "-restore"], &exch);
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("note=shrink_accepted_after_timeout"), "{out}");
-        assert!(!d.join("ipblock.shrink").exists());
+        assert!(!d.join("run/ipblock.shrink").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn refresh_retry_switches_channel_and_recovers() {
+        // r171 诊断 1600 回归: 首轮批量全 REFUSED 快速失败,
+        // 不等 2h 周期, 换通道重试 (轮3 扩上游到 114 才活)。
+        let _g = dns::EXCHANGE_TEST_LOCK.lock().unwrap();
+        let exch: Arc<ExchangeFn> = Arc::new(|addr, domain, qtype, _dl| {
+            if addr.ip().to_string() == "114.114.114.114" {
+                if qtype == QTYPE_A {
+                    // allow/block 不同 IP, 免 allow 否决 block 答案。
+                    let ip = if domain.starts_with('b') { "45.33.32.5" } else { "45.33.32.6" };
+                    Ok(DnsResponse {
+                        rcode: 0,
+                        truncated: false,
+                        answers: vec![DnsAnswer {
+                            ip: parse_addr_go(ip).unwrap(),
+                            ttl: 300,
+                            shared_cdn: false,
+                        }],
+                    })
+                } else {
+                    Ok(DnsResponse { rcode: 0, truncated: false, answers: vec![] })
+                }
+            } else {
+                // 拦截面快速 REFUSED (非超时)。
+                Ok(DnsResponse { rcode: 5, truncated: false, answers: vec![] })
+            }
+        });
+        let d = temp_dir("retry-recover");
+        let ds = d.to_string_lossy().to_string();
+        write(
+            &d,
+            "config",
+            "IPBLOCK_UPSTREAM=223.5.5.5\nIPBLOCK_UPSTREAM2=119.29.29.29\n\
+             IPBLOCK_RETRY_SLEEP_S=0\nIPBLOCK_CONCURRENCY=16\n",
+        );
+        let block: String = (0..300).map(|i| format!("b{i}.example.com\n")).collect();
+        let allow: String = (0..100).map(|i| format!("a{i}.example.com\n")).collect();
+        write(&d, "blocklist.txt", &block);
+        write(&d, "whitelist.txt", &allow);
+        let (code, out, _) = run_cli(&["-data", &ds, "-refresh"], &exch);
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("dns_egress_dead_abort"), "{out}");
+        assert!(out.contains("queried=400"), "{out}");
+        let state = std::fs::read_to_string(d.join("run/ipblock.state")).unwrap();
+        assert!(state.contains("refresh_rounds=3\n"), "{state}");
+        assert!(state.contains("query_ok=400\n"), "{state}");
+        let list = std::fs::read_to_string(d.join("run/ipblock.list")).unwrap();
+        assert!(list.contains("4\t45.33.32.5\n"), "{list}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn refresh_mass_fail_merges_old_list_no_collapse() {
+        // r171: 全败且重试关掉时, 旧清单 150 条合并保留,
+        // 不塌到本轮小清单; 熔断定性保留在 note。
+        let exch: Arc<ExchangeFn> = Arc::new(|_a, _d, _q, _dl| {
+            Ok(DnsResponse { rcode: 5, truncated: false, answers: vec![] })
+        });
+        let d = temp_dir("merge-nocollapse");
+        let ds = d.to_string_lossy().to_string();
+        write(
+            &d,
+            "config",
+            "IPBLOCK_UPSTREAM=223.5.5.5\nIPBLOCK_UPSTREAM2=\n\
+             IPBLOCK_RETRY_ROUNDS=0\nIPBLOCK_CONCURRENCY=16\n",
+        );
+        let block: String = (0..300).map(|i| format!("b{i}.example.com\n")).collect();
+        let allow: String = (0..100).map(|i| format!("a{i}.example.com\n")).collect();
+        write(&d, "blocklist.txt", &block);
+        write(&d, "whitelist.txt", &allow);
+        let mut old = format!("{}\n", store::LIST_HEADER);
+        for i in 0..150 {
+            old.push_str(&format!("4\t45.33.0.{}\n", i + 1));
+        }
+        write(&d, "ipblock.list", &old);
+        let (code, out, _) = run_cli(&["-data", &ds, "-refresh"], &exch);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("ips4=150"), "{out}");
+        assert!(out.contains("note=dns_egress_dead_abort"), "{out}");
+        let list = std::fs::read_to_string(d.join("run/ipblock.list")).unwrap();
+        assert_eq!(list.lines().filter(|l| l.starts_with("4\t")).count(), 150);
+        let state = std::fs::read_to_string(d.join("run/ipblock.state")).unwrap();
+        assert!(state.contains("retained_old_ips=150\n"), "{state}");
+        assert!(state.contains("refresh_rounds=1\n"), "{state}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1145,9 +1751,9 @@ mod tests {
             .count();
         assert!(cluster_in_prefix <= 2, "{spread:?}");
         // neg TTL
-        assert_eq!(neg_ttl(b'a', "anything.example.com"), 1800);
+        assert_eq!(neg_ttl(b'a', "anything.example.com"), 7200);
         let t = neg_ttl(b'b', "gone.example.com");
-        assert!((1800..7200).contains(&t));
+        assert!((7200..14400).contains(&t));
         assert_eq!(t, neg_ttl(b'b', "gone.example.com")); // deterministic
     }
 

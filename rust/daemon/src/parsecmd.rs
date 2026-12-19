@@ -10,6 +10,9 @@ pub fn mirror_rule_line_full(line: &str) -> Option<(String, bool, bool)> {
     if s.is_empty() || s.starts_with('!') || s.starts_with('#') {
         return None;
     }
+    // 补漏: 例外行 (@@) 带 domain= 是作用域放行, 解析成裸域
+    // 进放行侧即变全局放行, 整行丢弃 (与 engine lists 同口径)。
+    let exception = s.starts_with("@@");
     if let Some(rest) = s.strip_prefix("@@||") {
         s = rest;
     } else if let Some(rest) = s.strip_prefix("||") {
@@ -20,7 +23,11 @@ pub fn mirror_rule_line_full(line: &str) -> Option<(String, bool, bool)> {
     let mut important = false;
     if let Some(i) = s.find('$') {
         for opt in s[i + 1..].split(',') {
-            match opt.trim().to_ascii_lowercase().as_str() {
+            let opt = opt.trim().to_ascii_lowercase();
+            if exception && opt.len() > 7 && opt.starts_with("domain=") {
+                return None;
+            }
+            match opt.as_str() {
                 "badfilter" => return None,
                 "important" => important = true,
                 _ => {}

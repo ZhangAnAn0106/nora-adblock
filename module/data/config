@@ -1,144 +1,62 @@
-# 广告拦截模块配置 (WebUI 开关会改这里)
-# fix54r2: 本文件是包内默认表, 共 52 个键; 运行时副本在 /data/adb/nora_adblock/config
-# (模块目录只放代码与 data/ 种子, 升级替换模块目录不丢运行时配置)。
+# nora-adblockd 配置（Rust 生成，面板开关改这里）
 ENABLED=1
 DNS_FILTER=1
-# DNS_CAPTURE_ROOT=1（fix54r27 默认开）：udp/tcp 53 在 uid 豁免之前进队列，
-# 但在 BoxProxy fwmark 豁免之后——netd/root 代发的应用 DNS 全量判定
-# （WiFi AGH 级覆盖），带代理标记的 Box 核心 DNS 豁免不回环，回环最先放行。
-# 否则 Android 上应用 DNS 由 netd 代发，DNS 队列永远 0 包、拦截率低。
-# 老用户升级时 customize 一次性迁移为 1（之后面板可关，不再强改）。
 DNS_CAPTURE_ROOT=1
 SNI_FILTER=1
-# fix54r2: QUIC_FILTER 是旧键(派生/兼容读), 不是事实来源; 默认 1 与档位
-# IPBLK_MODE=1(拒绝)对齐。档位只认 IPBLK_MODE, 见下方档位映射表;
-# 后端 set 档位时同步派生键, 手改本键不会改档位。
 QUIC_FILTER=1
-# 运行日志开关: 1=写 daemon.log 与 blocked.log 明细; 拦截计数(blocked_stats)不受此开关影响
 LOGGING=1
-# 云端规则更新（v1.0.6）：1=允许 update-rules 拉取 rule_sources.txt 里的 https 源
-# 并写入 blocklist.txt / whitelist.txt；0=不再拉取新规则，已下载的规则继续生效
 CLOUD_RULES=1
-# 自动更新：1=开机后及每隔 CLOUD_INTERVAL_HOURS 小时自动跑一次 update-rules
 CLOUD_AUTO=1
-CLOUD_INTERVAL_HOURS=24
-# CLOUD_SOURCE=auto 自动测速选最快；写线路名（primary/cloudflare/raw/quantil/fastly/relay）锁定手动源，面板下载源选择落这里。
+CLOUD_INTERVAL_HOURS=12
 CLOUD_SOURCE=auto
-# BoxProxy 豁免: 核心以 root 运行(uid 0); 应用 uid 由包名运行时解析
 PROXY_UIDS=0
 PROXY_PACKAGES=com.boxproxy.box
-# 代理核心的流量标记（BoxProxy 共存豁免用）: 16777216, 33554432, 50331648
 PROXY_MARKS=16777216,33554432,50331648
-# 主题（v1.0.10，面板自带，只影响 WebUI 外观）: THEME_MODE=auto 跟随管理器 /
-# light 强制浅色 / dark 强制深色；MONET=1 用管理器动态取色，0=固定小米蓝；
-# LIQUID_GLASS=1 全面板液态玻璃开（卡片/浮层/底栏）；BLUR=1 模糊开
-# PANEL_BG 面板背景：aurora极光/sunset晚霞/ocean深海/forest森系/graphite石墨/none无/custom自定义图（图存面板本地）
-# PANEL_BG_OPACITY 背景不透明度 0-100（0=全透只剩底色，100=最浓，面板滑杆调节）
 THEME_MODE=auto
-MONET=1
 LIQUID_GLASS=1
 BLUR=1
 PANEL_BG=aurora
 PANEL_BG_OPACITY=100
-# —— 1.3.2 新增（DoT / DoH / QUIC / SNI 重组）——
-# fix54r27: DOT_FILTER/DOH_FILTER 新装默认开（提高拦截率，堵加密 DNS 旁路）。
-#   老用户不静默开启：customize/cfg_merge 对缺失键只补 0、已有值不动，
-#   安装时提示去面板手动开（DoT 开前过 dot-precheck，防私人 DNS
-#   fail-closed 时"连着但没网"）。
-# DOT_FILTER=1 把 TCP 853 也送进队列，按解析器域名判定。
-# DOH_FILTER=1 拦 doh_hosts.txt（域名）与 doh_nets.txt（IP 兜底，条目须过
-#   doh-check：v4 ≥ /24、v6 ≥ /64）；safety/用户白名单优先，不误杀快手等。
-# DOH_WATCH=1 只记录端点命中（doh_watch.log），不拦（面板观察榜已删, 仍可留日志）。
-# SNI_REASM=1 分段 ClientHello 重装（seq 感知，乱序立即放弃=放行）。
-# fix54r2 档位映射表(单一来源 IPBLK_MODE, 其余都是派生只读, 后端 set 时同步):
-#   IPBLK_MODE=0 关:            QUIC_MODE=0, IPBLOCK_ENABLE=0, UDP/443 不处理
-#   IPBLK_MODE=1 拒绝(默认):    QUIC_MODE=1, IPBLOCK_ENABLE=0, filter 表 REJECT
-#                               UDP/443 迫使 App 回落 TCP 再按域名拦截
-#   IPBLK_MODE=2 解析+IP拦截:   QUIC_MODE=2, IPBLOCK_ENABLE=1, 解析 QUIC Initial
-#                               按 SNI 判定(解析失败放行) + 广告 IP 直丢
-# QUIC_MODE 是派生只读键: 默认 1 与 IPBLK_MODE=1 对齐, 手改它不改档位,
-#   改档位请用面板下拉或 adblock.sh set IPBLK_MODE <0|1|2>。
-# QUIC_EXEMPT_PACKAGES 逗号分隔包名：这些 App 的 UDP/443 完全豁免。
+PANEL_BG_BLUR=0
 DOT_FILTER=1
 DOH_FILTER=1
 DOH_WATCH=1
 SNI_REASM=1
 QUIC_MODE=1
 QUIC_EXEMPT_PACKAGES=
-# —— 1.3.4 新增（拦截观测 / 临时放行 / 连接日志）——
-# BLOCK_OBSERVE=1 把每次拦截按“域名+小时+uid”聚合写 block_observe.tsv
-#   （5 分钟落盘，保留 BLOCK_OBSERVE_KEEP 天，默认 7；BLOCK_OBSERVE_UID=0
-#   时不记 uid）。TEMP_ALLOW_MIN=10 临时放行默认时长（分钟，0=关闭）。
-# APPEAL_ENABLE=1 允许面板写本地申诉（appeals.log，只写本地不上传）。
-# CONN_LOG=0 连接日志默认关；开后记 $DATA/conn.log，环形 CONN_LOG_MAX 条
-#   （默认 200）、保留 CONN_LOG_KEEP 秒（默认 3600），只记已解析的 SNI。
 BLOCK_OBSERVE=1
 BLOCK_OBSERVE_KEEP=7
 BLOCK_OBSERVE_UID=1
 TEMP_ALLOW_MIN=10
-APPEAL_ENABLE=1
 CONN_LOG=0
 CONN_LOG_KEEP=3600
 CONN_LOG_MAX=200
-
-# —— 1.4.1-rulesync 新增（云端规则数量陡降护栏）——
-# 12-05 出现过云端 block 从 125725 骤降到 13886 并持续约 24 小时，模块
-# 没有任何提示。RULE_DROP_GUARD=1 时，本次拉取比当前磁盘少超过
-# RULE_DROP_GUARD_PCT % 且差额大于 RULE_DROP_GUARD_MIN 条就整次拒绝，
-# 旧名单保留，status 里 guard_blocked=1 / guard_reason 有原因；
-# 确认要接受这次减量时执行 adblock.sh update-rules --force 放行一次。
 RULE_DROP_GUARD=1
 RULE_DROP_GUARD_PCT=30
 RULE_DROP_GUARD_MIN=1000
-# 1.4.1-rulesync: 1=每次更新都以云端集合为准整体重建 blocklist，
-# 本地多出来的条目自动删除（想长期保留的手工域名请写
-# user_blocklist.txt，那份不参与裁剪）；0=只整份替换、不做裁剪对账。
 REQUIRE_EXACT_SYNC=1
-
-# IP 拦截层（1.4.2-fix26 并入）：nora-ipblock 建表器 + iptables 逐条链
-# fix54r2: 每个键标注读者。shell=adblock.sh/ipblk.sh 读; builder=nora-ipblock
-# 二进制读(其 config.go 认这些键, shell 不读也要保留, 删了 builder 用内置默认)。
-# IPBLK_MODE 档位单一来源(shell 读): 0=关 / 1=拒绝(默认) / 2=解析 Initial+IP 拦截。
-#   原默认表写 0 且与 QUIC_MODE=2、IPBLOCK_ENABLE=1 三值打架, 现统一为档位 1。
 IPBLK_MODE=1
-# IPBLK_MAX(shell 读): IP 链条数上限, 0=不截断。
-IPBLK_MAX=8192
-# IPBLK_NET_BYPASS(shell 读): 1=解析走物理网络旁路, 绕开代理 fake-ip 劫持。
+IPBLK_MAX=0
 IPBLK_NET_BYPASS=1
-# IPBLK_CHAIN4/6(shell 读): iptables 逐条链名。与下面 IPBLOCK_SET4/6 是同一
-#   名字的两份: shell 按 CHAIN 建/清链, builder 按 SET 写集合; 改名必须四键
-#   同步改成同一个值, 否则 builder 建的集合与 shell 的链对不上。
 IPBLK_CHAIN4=NORA_AD_IP
 IPBLK_CHAIN6=NORA_AD_IP6
-# IPBLOCK_ENABLE 派生只读(无直接读者): =1 当且仅当 IPBLK_MODE=2, 后端 set
-#   档位时同步; 默认档位 1 所以这里是 0。手改本键不启停 IP 层。
 IPBLOCK_ENABLE=0
-# IPBLOCK_UPSTREAM/2(shell+builder 读): 解析拦截域名用的上游 DNS。
 IPBLOCK_UPSTREAM=223.5.5.5
 IPBLOCK_UPSTREAM2=119.29.29.29
-# IPBLOCK_TTL_MIN/MAX(builder 读, shell 不读): 解析结果缓存 TTL 上下限(秒)。
-# fix55-taskB: TTL_MIN 3600->900, 过期 CDN IP 不再留一小时。
 IPBLOCK_TTL_MIN=900
 IPBLOCK_TTL_MAX=86400
-# IPBLOCK_BUDGET_S(shell 读并 export 给 builder, builder 也读): 单轮解析预算
-#   秒数; shell 后台刷新时有下限抬升, 这里的 60 不会把整轮截断在 60 秒。
 IPBLOCK_BUDGET_S=60
-# IPBLOCK_CONCURRENCY(shell 读并 export 给 builder, builder 也读): 解析并发数。
 IPBLOCK_CONCURRENCY=64
-# IPBLOCK_ALLOW_MAX(builder 读, shell 不读): 放行侧单轮新查域名上限(veto 基数)。
-# fix55-taskB: 3000->6000, 任务序轮转后 cap 不再恒截字母尾部。
 IPBLOCK_ALLOW_MAX=6000
-# IPBLOCK_SET4/6(builder 读, shell 不读): builder 写的集合名, 必须与上面
-#   IPBLK_CHAIN4/6 同值(见链名注释)。
 IPBLOCK_SET4=NORA_AD_IP
 IPBLOCK_SET6=NORA_AD_IP6
-# IPBLOCK_INTERVAL_H(shell+builder 读): IP 层周期刷新间隔(小时)。
-# fix55-taskB: 6->2; 名单文件比上轮刷新新时不等间隔、立即到期。
-# 已有运行时 config 不覆盖(只补缺键), 存量机靠名单变更触发+负缓存提速。
 IPBLOCK_INTERVAL_H=2
-# IPBLOCK_NEG_SEED(无读者, 已失效): 负缓存种子旧开关; 现在负缓存默认开,
-#   要关在运行时 config 里写 IPBLOCK_NEG_FORCE=0(shell 读, 不在默认表里)。
 IPBLOCK_NEG_SEED=0
-# IPBLOCK_DOH(shell 读): 1=允许 ipblk.sh 在刷新时拉起 dohfill.sh 补 DoH 端点;
-#   包内不带 dohfill.sh, 文件不存在时这一键不起作用。
 IPBLOCK_DOH=1
+NIGHT_IP_OFF=0
+NIGHT_START=23:00
+NIGHT_END=07:00
+NIGHT_SAVED_MODE=
+PRIVATE_DNS_AUTO=1
+WIFI_CAPTIVE_FIX=1
+LEARN_AI=1

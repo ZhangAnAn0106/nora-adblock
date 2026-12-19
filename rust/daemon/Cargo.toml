@@ -24,3 +24,9 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# r201: 热路径小 crate 用 opt3 (守护主体仍 z 保体积)。
+[profile.release.package.nora-packet]
+opt-level = 3
+[profile.release.package.nora-adblock-engine]
+opt-level = 3

@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub const APP_RULES_FILE: &str = "app_rules.tsv";
-const APP_ALLOW_DOMAINS_FILE: &str = "app_allow_domains.txt";
-const APP_ALLOW_SYNC_FILE: &str = "app_allow_sync.tsv";
-const APP_DOMAINS_FILE: &str = "app_domains.tsv";
+const APP_ALLOW_DOMAINS_FILE: &str = "lists/app_allow_domains.txt";
+const APP_ALLOW_SYNC_FILE: &str = "run/app_allow_sync.tsv";
+const APP_DOMAINS_FILE: &str = "run/app_domains.tsv";
 const APP_DOMAIN_PER_UID_MAX: usize = 300;
 const APP_DOMAIN_TOTAL_MAX: usize = 5000;
 const APP_DOMAIN_TTL: i64 = 30 * 24 * 3600;
@@ -72,6 +72,9 @@ const APP_ALLOW_SEED: &[(&str, &[&str])] = &[
     ("com.autonavi.minimap", &["api.amap.com", "restapi.amap.com", "m5.amap.com"]),
     ("com.UCMobile", &["api.uc.cn", "image.uc.cn"]),
     ("com.quark.browser", &["api.quark.cn", "image.quark.cn"]),
+    // r208: 酷安自身业务域 (按应用放行时种子; 默认检测放行走
+    // ecom-guard COOLAPK_ALLOW, 广告投放域不在种子内)。
+    ("com.coolapk.market", &["api.coolapk.com", "api2.coolapk.com", "account.coolapk.com", "dl.coolapk.com", "image.coolapk.com", "static.coolapk.com"]),
 ];
 
 fn add_sync_name(set: &mut HashSet<String>, name: &str) {
@@ -196,11 +199,13 @@ impl AppState {
     }
 
     pub fn union_snapshot(&self) -> Arc<AppAllowSync> {
+        // r200: 空集静态 OnceLock, 不每包新建 Arc<AppAllowSync>。
+        static EMPTY: std::sync::OnceLock<Arc<AppAllowSync>> = std::sync::OnceLock::new();
         self.union
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-            .unwrap_or_else(|| Arc::new(AppAllowSync::new()))
+            .unwrap_or_else(|| EMPTY.get_or_init(|| Arc::new(AppAllowSync::new())).clone())
     }
 
     pub fn app_allow_domain(&self, name: &str) -> bool {
@@ -220,7 +225,7 @@ impl AppState {
             .collect()
     }
 
-    pub fn learn_dns_resp_targets(self: &Arc<Self>, dir: &Path, qnames: &[String], target_names: &[String]) {
+    pub fn learn_dns_resp_targets(self: &Arc<Self>, dir: &Path, qnames: &[String], target_names: &[&str]) {
         if target_names.is_empty() || qnames.is_empty() {
             return;
         }
@@ -627,7 +632,7 @@ impl AppState {
         if !allow.is_empty() {
             let mut seen: HashSet<String> = HashSet::new();
             for f in ["blocked_stats", "block_observe.tsv"] {
-                if let Ok(data) = std::fs::read(dir.join(f)) {
+                if let Ok(data) = std::fs::read(crate::paths::data_path(dir, f)) {
                     for line in String::from_utf8_lossy(&data).lines() {
                         for fld in line.split(|c: char| c == '\t' || c.is_whitespace()) {
                             if fld.is_empty() {

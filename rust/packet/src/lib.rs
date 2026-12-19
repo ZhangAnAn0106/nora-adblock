@@ -42,7 +42,8 @@ pub mod reassembly;
 pub mod tls;
 
 pub use dns::{
-    build_nxdomain_response, dns_question_len, parse_dns_query_name, parse_dns_query_names,
+    build_nxdomain_response, dns_question_len, ech_public_names, parse_dns_query_name,
+    parse_dns_query_names,
     parse_dns_query_names_each, parse_dns_response, read_dns_name, split_tcp_frames,
     strip_tcp_frame, ChainKind, ChainTarget, DnsResponse, DNS_TYPE_A, DNS_TYPE_AAAA,
     DNS_TYPE_CNAME, DNS_TYPE_DNAME, DNS_TYPE_HTTPS, DNS_TYPE_SVCB,
@@ -53,14 +54,15 @@ pub use fresh::{
     PROBE_MAX_BYTES, SNI_PORTS,
 };
 pub use http::{
-    looks_http_prefix, parse_http_host, parse_http_host_state, parse_http_hosts_state,
-    HttpHostState,
+    is_h2c_preface, looks_http_prefix, parse_http_host, parse_http_host_state,
+    parse_http_hosts_state, HttpHostState, H2C_PREFACE, H2C_PREFACE_MARKER,
 };
 pub use ip::{parse_packet, PktInfo, PROTO_TCP, PROTO_UDP};
 pub use name::{valid_parsed_name, Candidates};
 pub use quic::{
     assemble_crypto, client_hello_complete, crypto_max_end, merge_crypto_segs,
     parse_initial_crypto_all, parse_initial_sni, quic_datagram_kinds, quic_is_initial,
+    quic_unknown_version_long_header,
     read_varint, sni_candidates_from_client_hello, sni_candidates_from_client_hello_ech,
     CryptoSegs, QuicError, QuicParse, QUIC_V2_VERSION,
 };
@@ -68,5 +70,5 @@ pub use reassembly::{DnsTcpBuffer, QuicProbeBuffer, TcpProbeBuffer};
 pub use tls::{
     parse_client_hello_sni, parse_client_hello_snis, parse_server_name_list,
     parse_server_name_list_all, parse_tls_server_name, parse_tls_server_name_state,
-    parse_tls_server_names_state, SniState, ECH_EXTENSION_TYPE,
+    parse_tls_server_names_state, SniState, ECH_EXTENSION_TYPE, ECH_LEGACY_EXTENSION_TYPE,
 };

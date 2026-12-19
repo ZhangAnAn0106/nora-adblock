@@ -1,0 +1,13 @@
+# 云端规则订阅源（只留三条快稳线路）
+#   primary  https://cdn.jsdelivr.net/gh/...        jsDelivr 官方 CDN
+#   quantil  https://quantil.jsdelivr.net/gh/...     jsDelivr 网宿国内节点
+#   relay    https://rules.1006.ccwu.cc/rules/...  自建中转（权威源，实时，增量 diff）
+# cloudflare/fastly/gcore/api/raw 已取消，旧文件残留行会被过滤。
+# 只认 https；更新失败保留旧名单，不清空。
+# block = 拦截名单，allow = 放行名单；面板「下载源」一行一条线路。
+block https://cdn.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-AnAn@main/blacklist.txt
+allow https://cdn.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-AnAn@main/whitelist.txt
+mirror block https://quantil.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-AnAn@main/blacklist.txt quantil
+mirror allow https://quantil.jsdelivr.net/gh/ZhangAnAn0106/ad-dns-AnAn@main/whitelist.txt quantil
+mirror block https://rules.1006.ccwu.cc/rules/blacklist.txt relay
+mirror allow https://rules.1006.ccwu.cc/rules/whitelist.txt relay

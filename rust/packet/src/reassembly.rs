@@ -6,6 +6,27 @@
 //! any locking. Bounds and eviction mirror Go exactly.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// r220: 流键改 Vec<u8>+Fx 哈希 (旧 String 键每包 from_utf8_lossy
+/// 分配+ SipHash; 键为自家四元组字节, 无 DoS 面)。
+#[derive(Default)]
+pub struct FxHasher { hash: u64 }
+impl FxHasher {
+    #[inline] fn add(&mut self, w: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ w).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+impl Hasher for FxHasher {
+    #[inline] fn finish(&self) -> u64 { self.hash }
+    #[inline] fn write(&mut self, mut b: &[u8]) {
+        while b.len() >= 8 { self.add(u64::from_le_bytes(b[..8].try_into().unwrap())); b = &b[8..]; }
+        if b.len() >= 4 { self.add(u32::from_le_bytes(b[..4].try_into().unwrap()) as u64); b = &b[4..]; }
+        for &x in b { self.add(x as u64); }
+    }
+}
+pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+fn fx_map<K, V>() -> FxMap<K, V> { HashMap::with_hasher(BuildHasherDefault::default()) }
 
 use crate::quic::{assemble_crypto, crypto_max_end, merge_crypto_segs, CryptoSegs};
 
@@ -37,13 +58,13 @@ struct DnsTcpEntry {
 
 #[derive(Default)]
 pub struct DnsTcpBuffer {
-    m: HashMap<String, DnsTcpEntry>,
+    m: FxMap<Vec<u8>, DnsTcpEntry>,
 }
 
 impl DnsTcpBuffer {
     pub fn new() -> Self {
         DnsTcpBuffer {
-            m: HashMap::new(),
+            m: fx_map(),
         }
     }
 
@@ -61,7 +82,7 @@ impl DnsTcpBuffer {
     /// entry — fail-open, as before.
     pub fn append(
         &mut self,
-        key: &str,
+        key: &[u8],
         seq: u32,
         payload0: &[u8],
         now: u64,
@@ -72,7 +93,7 @@ impl DnsTcpBuffer {
                 self.evict(now);
             }
             self.m.insert(
-                key.to_string(),
+                key.to_vec(),
                 DnsTcpEntry {
                     seq,
                     buf: Vec::new(),
@@ -163,7 +184,7 @@ impl DnsTcpBuffer {
     /// Forget a flow (r49): after a blocked frame's segment is
     /// RST/dropped, a retransmit of that segment must be
     /// re-judged, not waved through as already-consumed.
-    pub fn drop_flow(&mut self, key: &str) {
+    pub fn drop_flow(&mut self, key: &[u8]) {
         self.m.remove(key);
     }
 
@@ -196,13 +217,13 @@ struct QuicProbeEntry {
 
 #[derive(Default)]
 pub struct QuicProbeBuffer {
-    m: HashMap<String, QuicProbeEntry>,
+    m: FxMap<Vec<u8>, QuicProbeEntry>,
 }
 
 impl QuicProbeBuffer {
     pub fn new() -> Self {
         QuicProbeBuffer {
-            m: HashMap::new(),
+            m: fx_map(),
         }
     }
 
@@ -215,14 +236,14 @@ impl QuicProbeBuffer {
 
     /// Merge `segs` into the flow's buffer; returns the assembled
     /// contiguous ClientHello prefix.
-    pub fn add(&mut self, key: &str, segs: &CryptoSegs, now: u64) -> Vec<u8> {
+    pub fn add(&mut self, key: &[u8], segs: &CryptoSegs, now: u64) -> Vec<u8> {
         let expired = self.m.get(key).map(|e| now > e.exp).unwrap_or(false);
         if !self.m.contains_key(key) || expired {
             if self.m.len() >= QUIC_PROBE_MAX_FLOWS {
                 self.evict(now);
             }
             self.m.insert(
-                key.to_string(),
+                key.to_vec(),
                 QuicProbeEntry {
                     segs: CryptoSegs::new(),
                     exp: now + QUIC_PROBE_TTL_SECS,
@@ -244,11 +265,11 @@ impl QuicProbeBuffer {
         assemble_crypto(&e.segs, crypto_max_end(&e.segs))
     }
 
-    pub fn has(&self, key: &str, now: u64) -> bool {
+    pub fn has(&self, key: &[u8], now: u64) -> bool {
         self.m.get(key).map(|e| now < e.exp).unwrap_or(false)
     }
 
-    pub fn drop_flow(&mut self, key: &str) {
+    pub fn drop_flow(&mut self, key: &[u8]) {
         self.m.remove(key);
     }
 
@@ -296,13 +317,13 @@ struct ProbeEntry {
 
 #[derive(Default)]
 pub struct TcpProbeBuffer {
-    m: HashMap<String, ProbeEntry>,
+    m: FxMap<Vec<u8>, ProbeEntry>,
 }
 
 impl TcpProbeBuffer {
     pub fn new() -> Self {
         TcpProbeBuffer {
-            m: HashMap::new(),
+            m: fx_map(),
         }
     }
 
@@ -324,7 +345,7 @@ impl TcpProbeBuffer {
     /// sequence ignored).
     pub fn append_flow(
         &mut self,
-        key: &str,
+        key: &[u8],
         seq: u32,
         payload0: &[u8],
         reasm: bool,
@@ -335,7 +356,7 @@ impl TcpProbeBuffer {
                 self.evict(now);
             }
             self.m.insert(
-                key.to_string(),
+                key.to_vec(),
                 ProbeEntry {
                     seq,
                     data: Vec::new(),
@@ -412,11 +433,11 @@ impl TcpProbeBuffer {
     /// flow with a probe in flight must keep feeding the probe
     /// instead of serving the cached verdict to the completing
     /// segment).
-    pub fn has(&self, key: &str, now: u64) -> bool {
+    pub fn has(&self, key: &[u8], now: u64) -> bool {
         self.m.get(key).map(|e| now < e.exp).unwrap_or(false)
     }
 
-    pub fn drop_flow(&mut self, key: &str) {
+    pub fn drop_flow(&mut self, key: &[u8]) {
         self.m.remove(key);
     }
 

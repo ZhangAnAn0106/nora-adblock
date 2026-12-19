@@ -1,0 +1,229 @@
+# 安全白名单（本地保险丝，不是规则集）
+# 只有支付 / 系统服务 / 时间同步 / 和平精英登录对局这几个关键域。
+# 它不从云端拉取，断网、更新失败时也照常放行，防止云端规则误杀。
+# 优先级：我的放行 > 安全白名单 > 我的拦截 > 临时放行 > 云端 $important 放行 > 云端 $important 拦截 > 云端放行 > 云端拦截（fix54r46）。
+# 平时不用改它；误杀请加到 user_whitelist.txt。
+# 注意：这里只写具体服务主机，不写整域。写 example.com 等于放行其全部子域，
+# 广告域常与系统服务同主域，整域放行会漏拦（1.3.0 收窄）。
+# 微信 / QQ 通信与支付
+wechat.com
+weixin.qq.com
+tenpay.com
+qpay.qq.com
+# 支付宝
+alipay.com
+alipayobjects.com
+# 一加 / OPPO 系统服务（只放 OTA 与账号，别放整域）
+ota.oneplus.com
+account.oneplus.com
+ota.coloros.com
+# 时间同步
+time.android.com
+time.google.com
+time1.google.com
+# 和平精英登录与对局（仅这几个主机，不含 game.qq.com 整域）
+tmgp.qq.com
+pubgmhd.com
+igamecj.com
+# 云端规则下载域名（六条镜像，勿删：删了更新会被自家规则拦，越更越下不到）
+cdn.jsdelivr.net
+quantil.jsdelivr.net
+fastly.jsdelivr.net
+gcore.jsdelivr.net
+api.github.com
+0106.us.ci
+raw.githubusercontent.com
+rules.1006.ccwu.cc
+nora-adblock-update.wazjy041006.workers.dev
+# 快手核心（fix54r7，2026-12-12）：云端黑名单曾有裸整域
+# ||gifshow.com^ / ||ksapisrv.com^ / ||kwaizt.com^ / ||kuaishouzt.com^，
+# 把快手 API/推送/直播/小店一起杀了（blocked.log 实证）。这里只放行
+# 具体核心主机与窄通配，绝不整域放行 gifshow/ksapisrv 等主域——
+# 同主域的广告/日志子域仍靠云端规则拦。ulog / ulogjs /
+# traffic-monitor 等日志追踪主机不在此列，继续拦。
+# 通配语义与守护 WildcardSet 一致：* 匹配任意串（如 *-plat 命中
+# p4-plat / v23-plat，az* 命中 az4 等机房前缀）。
+api.kuaishouzt.com
+api.kwaizt.com
+api.kwaishop.com
+api1.kwaishop.com
+app.kuaixiaodian.com
+api2.kwaixiaodian.com
+hdns.k-dyn.com
+push.ksapisrv.com
+pushjs.gifshow.com
+gdfpsec.gifshow.com
+gdfpsec.ksapisrv.com
+*-plat.wsukwai.com
+p*-plat.wsukwai.com
+v*-plat.wsukwai.com
+az*-api-js.gifshow.com
+az*-api-js.ksapisrv.com
+az*-live-idc.ksapisrv.com
+az*-api-idc.ksapisrv.com
+az*-startup-gateway.gifshow.com
+az*-startup-gateway.ksapisrv.com
+api-startup-gateway.gifshow.com
+api-startup-gateway.ksapisrv.com
+apijs.gifshow.com
+apijs1.gifshow.com
+apijsv6.gifshow.com
+apijs.ksapisrv.com
+apijs1.ksapisrv.com
+apijsv6.ksapisrv.com
+livejs.gifshow.com
+livejs.ksapisrv.com
+miniapi.gifshow.com
+miniapi.ksapisrv.com
+# 快手视频 CDN（fix54r10）：档位2 部分视频刷不出来、blocked.log 无
+# 快手域名——视频走 yximgs CDN，ali-ky.video / ali-origin.pull 等
+# 具体主机在云端黑名单里，SNI/QUIC 判定与 IP 层建表都误伤。
+# 只放 pull/video/static/pcdn 形态，ad.a.yximgs.com 等广告主机
+# 不在此列、继续拦。
+*.pull.yximgs.com
+*.video.yximgs.com
+*.static.yximgs.com
+*.pcdn.yximgs.com
+www.kuaishou.com
+live.kuaishou.com
+# 快手视频 CDN kwaicdn（fix54r11）：v23-3.kwaicdn.com 等轮换主机在
+# 云端黑名单里，刷几个视频后卡（blocked.log 2026-12-12 17:42 实证）。
+# kwaicdn 是纯 CDN 族，整族子域放行；traffic-monitor/adlog/ulog
+# 在 gifshow/yximgs 族，不受影响、继续拦。
+*.kwaicdn.com
+# 抖音商城搜索（fix54r36，2026-12-13）：商城搜索不出来，最近拦截实证
+# ecom5-normal-lq/xh.ecombdapi.com、stark-gate/verify-hj.zijieapi.com、
+# scc/pitaya.bytedance.com、frontier.snssdk.com 被拦。云端黑名单有
+# *ecombdapi* 子串通配整族误杀。只放商城 normal/core 形态与搜索必需
+# 网关/验证/长连接主机，不整域放行 ecombdapi/zijieapi/bytedance/snssdk；
+# ads*-normal-*.zijieapi.com、ad.* 等广告主机不在此列、继续拦。
+ecom*-normal-*.ecombdapi.com
+ecom*-normal.ecombdapi.com
+ec*-core-*.ecombdapi.com
+growth*-normal-*.ecombdapi.com
+stark-gate.zijieapi.com
+verify-*.zijieapi.com
+scc.bytedance.com
+pitaya.bytedance.com
+*-pitaya.bytetos.com
+frontier.snssdk.com
+# 连通性检测（fix54r42）：WiFi 显示「无法访问互联网」但实际有网，
+# captive portal / generate_204 探测域被云端规则或 DoH 表误拦。
+# 只放具体探测主机，不整域放行 google/apple/microsoft。
+connectivitycheck.gstatic.com
+connectivitycheck.android.com
+clients3.google.com
+play.googleapis.com
+mtalk.google.com
+captive.apple.com
+www.msftconnecttest.com
+dns.msftncsi.com
+www.msftncsi.com
+detectportal.firefox.com
+connectivitycheck.platform.hicloud.com
+conn1.oppomobile.com
+conn2.oppomobile.com
+connectivitycheck.coloros.com
+# 支付 / 自家 DNS / 时间 / GitHub（fix54r46 准确率审计）：
+# paydns 是微信支付 DNS 发现域，被拦支付时好时坏（面板实证拦 20 次）；
+# *.dns.nextdns.io 是 NextDNS 私人 DNS 配置域形态（<配置ID>.dns.nextdns.io，
+# DoT 853 判定与 DNS 查询都不能被自家规则拦）；dns.1006.ccwu.cc 是自建
+# AGH 的 DoT/DDNS 域；pool.ntp.org（后缀含 0.pool 等）与 time.windows.com
+# 是系统时间同步，时间错位会连带证书全挂；GitHub 只放主域具体主机与
+# 下载域，不放 githubusercontent 整族（raw 已在下载域一段）。
+paydns.wechatpay.cn
+*.dns.nextdns.io
+dns.1006.ccwu.cc
+pool.ntp.org
+time.windows.com
+github.com
+api.github.com
+codeload.github.com
+objects.githubusercontent.com
+# 红果/番茄视频（fix54r51）：视频加载慢。云端黑名单含正片视频 CDN
+# v26-reading/v3-reading.qznovelvod.com、v5-hl-*-reading-video.fqnovelvod.com、
+# *video.fqnovelvod.com、*reading*fqnovel*.com、api5-normal-lf.fqnovel.com
+# （列表接口）等，SNI/QUIC 判定与 IP 层建表都误伤正片（白名单只有
+# fqnovel.com/pic/static 整域，视频 vod 域不在内）。只放正片形态：
+# v*-reading（不含 *-reading-ad 广告形态，继续拦）、*-reading-video*、
+# *-readingvideo、api*-normal* 内容接口、封面/静态 reading 主机与
+# reading/api/i/is.snssdk.com 内容接口。不整域放行 qznovelvod/fqnovelvod/
+# fqnovel/snssdk/byteimg；*-reading-ad、applog/log/mon 埋点继续拦。
+# IP 层：ipblock 建表器剔除 safety（含通配）覆盖域，红果视频 IP 不入表。
+v*-reading.qznovelvod.com
+*-reading-video*.qznovelvod.com
+*-reading-video*.fqnovelvod.com
+*-readingvideo.qznovelvod.com
+*-readingvideo.fqnovelvod.com
+v*-fq-tts.fqnovelvod.com
+api*-normal*.fqnovel.com
+lf*-reading.fqnovelpic.com
+lf*-reading.fqnovelstatic.com
+p*-reading.byteimg.com
+p*-novel.byteimg.com
+reading.snssdk.com
+api.snssdk.com
+i.snssdk.com
+is.snssdk.com
+
+# 动漫共和国（fix54r52）：加载慢。官方域 oneghg.com/dmghg.com/.net/.cn/.app
+# （公测镜像为随机子域 obel9.dmghg.app）与前身 omofun.tv 不在云端黑名单，
+# 但接口/视频 CDN 子域易被通配规则与 IP 层建表误伤。只放 www 与
+# api/app/cdn/video/vod/img/static 前缀形态 + *.dmghg.app 随机镜像，
+# 不整域放行各主域；ads/log 等子域继续拦。customize 升级合并 safety。
+# IP 层：ipblock 建表器剔除 safety（含通配）覆盖域，视频 IP 不入表。
+www.oneghg.com
+api*.oneghg.com
+app*.oneghg.com
+cdn*.oneghg.com
+video*.oneghg.com
+vod*.oneghg.com
+img*.oneghg.com
+static*.oneghg.com
+www.dmghg.com
+api*.dmghg.com
+app*.dmghg.com
+cdn*.dmghg.com
+video*.dmghg.com
+vod*.dmghg.com
+img*.dmghg.com
+static*.dmghg.com
+www.dmghg.net
+api*.dmghg.net
+app*.dmghg.net
+cdn*.dmghg.net
+video*.dmghg.net
+vod*.dmghg.net
+img*.dmghg.net
+static*.dmghg.net
+www.dmghg.cn
+api*.dmghg.cn
+app*.dmghg.cn
+cdn*.dmghg.cn
+video*.dmghg.cn
+vod*.dmghg.cn
+img*.dmghg.cn
+static*.dmghg.cn
+www.dmghg.app
+api*.dmghg.app
+app*.dmghg.app
+cdn*.dmghg.app
+video*.dmghg.app
+vod*.dmghg.app
+img*.dmghg.app
+static*.dmghg.app
+www.omofun.tv
+api*.omofun.tv
+app*.omofun.tv
+cdn*.omofun.tv
+video*.omofun.tv
+vod*.omofun.tv
+img*.omofun.tv
+static*.omofun.tv
+*.dmghg.app
+# 酷安 (r208): 自身业务 + 发帖风控验证, 只放检测域, 广告投放域照拦
+coolapk.com
+coolapkmarket.com
+dun.163.com
+cstaticdun.126.net
+shuzilm.cn

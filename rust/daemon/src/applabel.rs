@@ -376,6 +376,7 @@ fn resolve_apk_path(path: &str) -> PathBuf {
 }
 
 /// Minimal zip reader: central directory, stored + deflate entries.
+#[allow(dead_code)]
 fn zip_read_entries(data: &[u8], want: &[&str]) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     if data.len() < 22 {
@@ -467,13 +468,90 @@ fn plain_xml_label(s: &str) -> String {
     String::new()
 }
 
+/// r121: 只读 zip 尾部目录 + 目标条目，不整包读入。旧版整包
+/// read，几百个应用（含几百 MB 大包）8 并行全量读 IO/内存，
+/// warm 超时被杀、名字缓存大面积空，面板只剩包名。
+fn zip_read_entries_file(path: &Path, want: &[&str]) -> Vec<(String, Vec<u8>)> {
+    use std::io::{Read as _, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return Vec::new() };
+    if len < 22 {
+        return Vec::new();
+    }
+    let tail_len = len.min(22 + 65536);
+    let mut tail = vec![0u8; tail_len as usize];
+    if f.seek(SeekFrom::Start(len - tail_len)).is_err() || f.read_exact(&mut tail).is_err() {
+        return Vec::new();
+    }
+    let mut eocd = None;
+    for i in (0..=tail.len() - 22).rev() {
+        if tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            eocd = Some(i);
+            break;
+        }
+    }
+    let Some(eocd) = eocd else { return Vec::new() };
+    let cd_size = u32at(&tail, eocd + 12).unwrap_or(0) as u64;
+    let cd_off = u32at(&tail, eocd + 16).unwrap_or(0) as u64;
+    if cd_off + cd_size > len || cd_size > 64 << 20 {
+        return Vec::new();
+    }
+    let mut cd = vec![0u8; cd_size as usize];
+    if f.seek(SeekFrom::Start(cd_off)).is_err() || f.read_exact(&mut cd).is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 46 <= cd.len() {
+        if cd[off..off + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            break;
+        }
+        let method = u16at(&cd, off + 10).unwrap_or(0);
+        let comp_size = u32at(&cd, off + 20).unwrap_or(0) as usize;
+        let uncomp_size = u32at(&cd, off + 24).unwrap_or(0) as usize;
+        let name_len = u16at(&cd, off + 28).unwrap_or(0) as usize;
+        let extra_len = u16at(&cd, off + 30).unwrap_or(0) as usize;
+        let comment_len = u16at(&cd, off + 32).unwrap_or(0) as usize;
+        let local_off = u32at(&cd, off + 42).unwrap_or(0) as u64;
+        let name = String::from_utf8_lossy(cd.get(off + 46..off + 46 + name_len).unwrap_or(&[])).to_string();
+        off += 46 + name_len + extra_len + comment_len;
+        if !want.contains(&name.as_str()) || uncomp_size > 64 << 20 || comp_size > 64 << 20 {
+            continue;
+        }
+        let mut lh = [0u8; 30];
+        if f.seek(SeekFrom::Start(local_off)).is_err() || f.read_exact(&mut lh).is_err() {
+            continue;
+        }
+        if lh[0..4] != [0x50, 0x4b, 0x03, 0x04] {
+            continue;
+        }
+        let lname = u16at(&lh, 26).unwrap_or(0) as u64;
+        let lextra = u16at(&lh, 28).unwrap_or(0) as u64;
+        let mut comp = vec![0u8; comp_size];
+        if f.seek(SeekFrom::Start(local_off + 30 + lname + lextra)).is_err()
+            || f.read_exact(&mut comp).is_err()
+        {
+            continue;
+        }
+        let content = match method {
+            0 => comp,
+            8 => match miniz_oxide::inflate::decompress_to_vec_with_limit(&comp, 64 << 20) {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            _ => continue,
+        };
+        out.push((name, content));
+    }
+    out
+}
+
 pub fn apk_label(path: &str) -> String {
     let path = resolve_apk_path(path);
     if path.as_os_str().is_empty() {
         return String::new();
     }
-    let Ok(data) = std::fs::read(&path) else { return String::new() };
-    let entries = zip_read_entries(&data, &["AndroidManifest.xml", "resources.arsc"]);
+    let entries = zip_read_entries_file(&path, &["AndroidManifest.xml", "resources.arsc"]);
     let mut manifest: Option<Vec<u8>> = None;
     let mut arsc: Option<Vec<u8>> = None;
     for (name, content) in entries {
@@ -560,4 +638,171 @@ pub fn app_labels_batch_cmd() -> i32 {
         let _ = h.join();
     }
     0
+}
+
+/// r121: 应用名全量预热改 Rust（旧 shell warm + 整包读 APK
+/// 超时被杀，缓存大面积空）。读 packages.xml 增量解析，
+/// 合并进 app_labels.tsv（新空不冲旧好名），原子落盘。
+pub fn app_labels_warm_cmd() -> i32 {
+    let data = std::env::var("NORA_DATA_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/data/adb/modules/nora_adblock/data"));
+    let _ = std::fs::create_dir_all(&data);
+    let lock = data.join("run/.app_labels.lockdir");
+    if std::fs::create_dir(&lock).is_err() {
+        let stale = std::fs::metadata(&lock)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs() >= 600)
+            .unwrap_or(false);
+        if !stale {
+            return 0;
+        }
+        let _ = std::fs::remove_dir(&lock);
+        if std::fs::create_dir(&lock).is_err() {
+            return 0;
+        }
+    }
+    let rc = app_labels_warm_inner(&data);
+    let _ = std::fs::remove_dir(&lock);
+    rc
+}
+
+fn attr_of(line: &str, key: &str) -> String {
+    let pat = format!("{key}=\"");
+    let Some(i) = line.find(&pat) else { return String::new() };
+    let rest = &line[i + pat.len()..];
+    match rest.find('"') {
+        Some(e) => rest[..e].to_string(),
+        None => String::new(),
+    }
+}
+
+fn app_labels_warm_inner(data: &Path) -> i32 {
+    let px = std::env::var("NORA_PACKAGES_XML")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/data/system/packages.xml".into());
+    let xml = std::fs::read(&px).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let mut apk_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for line in xml.lines() {
+        if !line.contains("<package ") {
+            continue;
+        }
+        let name = attr_of(line, "name");
+        let mut path = attr_of(line, "codePath");
+        if name.is_empty() || path.is_empty() {
+            continue;
+        }
+        if !path.ends_with(".apk") {
+            path.push_str("/base.apk");
+        }
+        apk_of.insert(name, path);
+    }
+    if apk_of.is_empty() {
+        // r146: packages.xml ABX 二进制文本解析为空，回退 cmd 枚举路径
+        for args in [
+            vec!["cmd", "package", "list", "packages", "-f"],
+            vec!["pm", "list", "packages", "-f"],
+        ] {
+            if let Ok(out) = std::process::Command::new(args[0]).args(&args[1..]).output() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let Some(rest) = line.strip_prefix("package:") else { continue };
+                    let Some(i) = rest.rfind('=') else { continue };
+                    let (path, pkg) = (&rest[..i], rest[i + 1..].trim());
+                    if !pkg.is_empty() && !pkg.contains('=') && !path.is_empty() {
+                        apk_of.insert(pkg.to_string(), path.to_string());
+                    }
+                }
+            }
+            if !apk_of.is_empty() {
+                break;
+            }
+        }
+    }
+    if apk_of.is_empty() {
+        return 0;
+    }
+    let cache_path = data.join("run/app_labels.tsv");
+    let mut cache: std::collections::HashMap<String, (String, i64, String)> =
+        std::collections::HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(&cache_path) {
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() >= 3 {
+                cache.insert(
+                    f[0].to_string(),
+                    (f[1].to_string(), f[2].parse().unwrap_or(0), f.get(3).unwrap_or(&"").to_string()),
+                );
+            }
+        }
+    }
+    let now = crate::sys::now_unix();
+    let todo: Vec<(String, String)> = apk_of
+        .iter()
+        .filter(|(pkg, apk)| match cache.get(*pkg) {
+            None => true,
+            Some((capk, epoch, lab)) => {
+                capk != *apk || (lab.is_empty() && now - epoch >= 600) || (!lab.is_empty() && now - epoch >= 604800)
+            }
+        })
+        .map(|(p, a)| (p.clone(), a.clone()))
+        .collect();
+    if todo.is_empty() {
+        return 0;
+    }
+    let jobs = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(todo)));
+    let (tx, rx) = std::sync::mpsc::channel::<(String, String, String)>();
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let tx = tx.clone();
+        let jobs = jobs.clone();
+        handles.push(std::thread::spawn(move || loop {
+            let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            match job {
+                Some((pkg, apk)) => {
+                    let label = apk_label(&apk);
+                    if tx.send((pkg, apk, label)).is_err() {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }));
+    }
+    drop(tx);
+    let mut done = 0usize;
+    for (pkg, apk, label) in rx {
+        done += 1;
+        let keep_old = label.is_empty()
+            && cache.get(&pkg).map(|t| !t.2.is_empty()).unwrap_or(false);
+        if !keep_old {
+            cache.insert(pkg, (apk, now, label));
+        }
+        // 分批落盘：中途被杀也不全丢
+        if done % 50 == 0 {
+            write_labels_cache(&cache_path, &cache);
+        }
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    write_labels_cache(&cache_path, &cache);
+    0
+}
+
+fn write_labels_cache(
+    path: &Path,
+    cache: &std::collections::HashMap<String, (String, i64, String)>,
+) {
+    let mut rows: Vec<String> = cache
+        .iter()
+        .map(|(p, (a, e, l))| format!("{p}\t{a}\t{e}\t{l}"))
+        .collect();
+    rows.sort();
+    let body = rows.join("\n") + "\n";
+    let _ = crate::util::write_file_atomic(path, body.as_bytes());
 }

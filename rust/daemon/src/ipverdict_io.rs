@@ -19,14 +19,20 @@ struct Inner {
 
 pub struct IpVerdictStore {
     inner: RwLock<Inner>,
+    /// r220 IP 查表快: lookup memo (含负结果), 30s TTL。
+    /// 学习/重载/清理即失效对应条目, 不产生陈旧判定:
+    /// learn/learn_many 删该 IP, reload/cleanup 清全表。
+    memo: RwLock<nora_adblock_engine::hash::FxMap<IpAddr, (Option<std::sync::Arc<str>>, i64)>>,
 }
 
 pub fn parse_ipcache_verdicts(
     text: &str,
     now: i64,
-) -> (HashMap<IpAddr, (Box<str>, i64)>, HashMap<IpAddr, i64>) {
-    let mut block: HashMap<IpAddr, (Box<str>, i64)> = HashMap::new();
-    let mut allow: HashMap<IpAddr, i64> = HashMap::new();
+) -> (nora_adblock_engine::hash::FxMap<IpAddr, (Box<str>, i64)>, nora_adblock_engine::hash::FxMap<IpAddr, i64>) {
+    // r220: FxMap+逐字段迭代 (旧版 SipHash+每行 Vec 收集,
+    // 20 万行重载时维护线程被拖)。
+    let mut block = nora_adblock_engine::hash::fx_map();
+    let mut allow = nora_adblock_engine::hash::fx_map();
     for line in text.lines() {
         if block.len() + allow.len() >= MAX_ENTRIES {
             break;
@@ -35,21 +41,26 @@ pub fn parse_ipcache_verdicts(
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() < 4 || (f[0] != "a" && f[0] != "b") {
+        let mut it = line.split('\t');
+        let (Some(kind), Some(ip_s), Some(exp_s), Some(dom_s)) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        if kind != "a" && kind != "b" {
             continue;
         }
-        let Ok(ip) = f[1].trim().parse::<IpAddr>() else { continue };
+        let Ok(ip) = ip_s.trim().parse::<IpAddr>() else { continue };
         let Some(ip) = ip_usable(ip) else { continue };
-        let Ok(expire) = f[2].trim().parse::<i64>() else { continue };
+        let Ok(expire) = exp_s.trim().parse::<i64>() else { continue };
         if expire <= now {
             continue;
         }
-        let domain = nora_adblock_engine::domain::normalize_domain(f[3]).into_owned();
-        if domain.is_empty() || (domain == "-" && f[0] != "a") {
+        let domain = nora_adblock_engine::domain::normalize_domain(dom_s).into_owned();
+        if domain.is_empty() || (domain == "-" && kind != "a") {
             continue;
         }
-        if f[0] == "a" {
+        if kind == "a" {
             let e = allow.entry(ip).or_insert(expire);
             if expire > *e {
                 *e = expire;
@@ -69,6 +80,7 @@ pub fn parse_ipcache_verdicts(
 impl IpVerdictStore {
     pub fn new() -> Self {
         IpVerdictStore {
+            memo: RwLock::new(nora_adblock_engine::hash::fx_map()),
             inner: RwLock::new(Inner {
                 cache: IpVerdictCache::new(),
                 sig: FileSig::default(),
@@ -80,14 +92,80 @@ impl IpVerdictStore {
     }
 
     pub fn lookup(&self, ip: IpAddr, now: i64) -> Option<String> {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        g.cache.lookup(ip, now).map(|s| s.to_string())
+        // r220: memo 命中一次 Fx 查表 (旧版四表查+String 克隆);
+        // 未命中走原四表并回填。Arc<str> 克隆零分配。
+        if let Some(ip) = ip_usable(ip) {
+            let g = self.memo.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((v, exp)) = g.get(&ip) {
+                if now < *exp {
+                    return v.as_ref().map(|s| s.to_string());
+                }
+            }
+        }
+        let out = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            g.cache.lookup(ip, now).map(|s| std::sync::Arc::<str>::from(s))
+        };
+        if let Some(ip) = ip_usable(ip) {
+            let mut g = self.memo.write().unwrap_or_else(|e| e.into_inner());
+            if g.len() >= 8192 && !g.contains_key(&ip) {
+                g.retain(|_, (_, exp)| now < *exp);
+                if g.len() >= 8192 {
+                    let keys: Vec<IpAddr> = g.keys().take(1024).copied().collect();
+                    for k in keys { g.remove(&k); }
+                }
+            }
+            g.insert(ip, (out.clone(), now + 30));
+        }
+        out.map(|s| s.to_string())
+    }
+
+    fn memo_invalidate(&self, ips: &[IpAddr]) {
+        let mut g = self.memo.write().unwrap_or_else(|e| e.into_inner());
+        for ip in ips {
+            if let Some(ip) = ip_usable(*ip) {
+                g.remove(&ip);
+            }
+        }
     }
 
     pub fn learn(&self, ip: IpAddr, domain: &str, blocked: bool, explicit_allow: bool, now: i64) {
+        // r166: 同条目重复学习先读锁判 noop, 跳过写锁+落盘版本 bump
+        {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if g.cache.learn_noop(ip, domain, blocked, explicit_allow, now) {
+                return;
+            }
+        }
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        g.cache.learn(ip, domain, blocked, explicit_allow, now);
-        g.cache.bump_version();
+        if g.cache.learn(ip, domain, blocked, explicit_allow, now) {
+            g.cache.bump_version();
+        }
+        drop(g);
+        self.memo_invalidate(&[ip]);
+    }
+
+    /// DNS 响应多地址同域学习: 一把写锁、一次 bump。
+    pub fn learn_many(&self, ips: &[IpAddr], domain: &str, blocked: bool, explicit_allow: bool, now: i64) {
+        if ips.is_empty() {
+            return;
+        }
+        {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if ips.iter().all(|ip| g.cache.learn_noop(*ip, domain, blocked, explicit_allow, now)) {
+                return;
+            }
+        }
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for ip in ips {
+            changed |= g.cache.learn(*ip, domain, blocked, explicit_allow, now);
+        }
+        if changed {
+            g.cache.bump_version();
+        }
+        drop(g);
+        self.memo_invalidate(ips);
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -95,6 +173,7 @@ impl IpVerdictStore {
     }
 
     pub fn cleanup(&self, now: i64) {
+        self.memo.write().unwrap_or_else(|e| e.into_inner()).clear();
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let before = g.cache.counts();
         g.cache.cleanup(now);
@@ -126,6 +205,7 @@ impl IpVerdictStore {
                 break;
             }
         }
+        self.memo.write().unwrap_or_else(|e| e.into_inner()).clear();
         g.cache.set_file_entries(
             block.into_iter().map(|(ip, (d, exp))| (ip, d, exp)),
             allow.into_iter(),

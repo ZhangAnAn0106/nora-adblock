@@ -24,6 +24,10 @@ pub enum SniState {
 
 /// TLS encrypted_client_hello extension type (RFC 9849).
 pub const ECH_EXTENSION_TYPE: u16 = 0xfe0d;
+/// r191: 旧草案 encrypted_server_name / 早期 ECH 扩展码
+/// 0xffce。老客户端/中间盒仍可能发, 外层名同样只是公开名,
+/// 按 ECH 处理 (block-only), 不得当真名放行/学习。
+pub const ECH_LEGACY_EXTENSION_TYPE: u16 = 0xffce;
 
 fn be16(b: &[u8]) -> u16 {
     u16::from_be_bytes([b[0], b[1]])
@@ -212,7 +216,7 @@ pub fn parse_client_hello_snis(b: &[u8]) -> (Candidates, SniState) {
             break; // r48: malformed tail must not discard a name already read
         }
         match etype {
-            ECH_EXTENSION_TYPE => {
+            ECH_EXTENSION_TYPE | ECH_LEGACY_EXTENSION_TYPE => {
                 ech = true; // r48: keep scanning; outer name returned for block-only judging
             }
             0 => {

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use crate::crypto::{aes128_gcm_open, hkdf_expand_label, hkdf_extract, Aes128};
 use crate::name::Candidates;
-use crate::tls::{parse_server_name_list_all, ECH_EXTENSION_TYPE};
+use crate::tls::{parse_server_name_list_all, ECH_EXTENSION_TYPE, ECH_LEGACY_EXTENSION_TYPE};
 
 /// RFC 9001 §5.2 v1 salt.
 const QUIC_V1_SALT: [u8; 20] = [
@@ -223,6 +223,25 @@ pub fn quic_datagram_kinds(pkt: &[u8]) -> (bool, bool) {
     (initial, zero_rtt)
 }
 
+/// r201: 未知版本 QUIC 长头 (draft/gQUIC/未来版) 形态识别。
+/// 只认强形态: 长头固定位 + 版本非 0/1/v2 + DCID 8..20 +
+/// SCID <=20 + 包长 >=512 (Initial 填充形态), 防随机 UDP 误伤。
+pub fn quic_unknown_version_long_header(pkt: &[u8]) -> bool {
+    if pkt.len() < 512 || pkt[0] & 0xc0 != 0xc0 {
+        return false;
+    }
+    let ver = u32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
+    if ver == 0 || ver == 1 || ver == QUIC_V2_VERSION {
+        return false;
+    }
+    let dcid_len = pkt[5] as usize;
+    if !(8..=20).contains(&dcid_len) || pkt.len() < 6 + dcid_len + 1 {
+        return false;
+    }
+    let scid_len = pkt[6 + dcid_len] as usize;
+    scid_len <= 20
+}
+
 pub fn crypto_max_end(segs: &CryptoSegs) -> u64 {
     segs.iter()
         .map(|(off, seg)| off + seg.len() as u64)
@@ -352,19 +371,21 @@ fn parse_one_initial_all(pkt: &[u8]) -> (QuicParse, usize) {
     }
 
     // Derive client Initial keys (RFC 9001 §5.2).
-    let (salt, label): (&[u8; 20], &str) = if is_v2 {
-        (&QUIC_V2_SALT, "quicv2")
-    } else {
-        (&QUIC_V1_SALT, "quic")
-    };
+    let salt: &[u8; 20] = if is_v2 { &QUIC_V2_SALT } else { &QUIC_V1_SALT };
     // fix54r33 root cause: RFC 9001 §5.2 is two steps — the
     // "client in" intermediate secret must not be skipped, or
     // real Initials never decrypt.
     let initial_secret = hkdf_extract(salt, dcid);
     let client_secret = hkdf_expand_label(&initial_secret, "client in", 32);
-    let key_full = hkdf_expand_label(&client_secret, &format!("{label} key"), 16);
-    let iv_full = hkdf_expand_label(&client_secret, &format!("{label} iv"), 12);
-    let hp_full = hkdf_expand_label(&client_secret, &format!("{label} hp"), 16);
+    // r201: 静态标签去 format! 分配。
+    let (kl, il, hl) = if is_v2 {
+        ("quicv2 key", "quicv2 iv", "quicv2 hp")
+    } else {
+        ("quic key", "quic iv", "quic hp")
+    };
+    let key_full = hkdf_expand_label(&client_secret, kl, 16);
+    let iv_full = hkdf_expand_label(&client_secret, il, 12);
+    let hp_full = hkdf_expand_label(&client_secret, hl, 16);
     let mut key = [0u8; 16];
     let mut iv = [0u8; 12];
     let mut hp = [0u8; 16];
@@ -661,7 +682,7 @@ pub fn sni_candidates_from_client_hello_ech(
             break; // r49: malformed tail must not discard a name already read
         }
         match et {
-            ECH_EXTENSION_TYPE => ech = true, // r48: keep outer name for block-only judging
+            ECH_EXTENSION_TYPE | ECH_LEGACY_EXTENSION_TYPE => ech = true, // r48/r191: keep outer name for block-only judging
             0 => {
                 let found = parse_server_name_list_all(&b[p..p + el]);
                 cands.add_all(&found);

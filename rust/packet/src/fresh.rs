@@ -138,8 +138,10 @@ pub fn fresh_parse(pi: &PktInfo) -> FreshParse {
             kind: FreshKind::Got,
             incomplete: false,
         },
+        // r191: 候选随 NeedMore 带回 (含 h2c 标记), 守护层
+        // 可据标记不钉 allow; 探针路径照旧重解析整缓冲。
         HttpHostState::NeedMore => FreshParse {
-            candidates: Candidates::new(),
+            candidates: cands,
             kind: FreshKind::NeedMore,
             incomplete: true,
         },

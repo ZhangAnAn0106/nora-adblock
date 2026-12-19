@@ -494,6 +494,43 @@ fn dns_response_svcb_https() {
 }
 
 #[test]
+fn dns_response_https_ech_public_name_and_hints_r189() {
+    // ECHConfig: config_id=1 kem=0x0020 pk=[0xaa;4]
+    // suites=[0x0001,0x0001] max_name=0 public=ech.tracker.net
+    let mut cfg = vec![1u8, 0x00, 0x20, 0, 4, 0xaa, 0xaa, 0xaa, 0xaa];
+    cfg.extend_from_slice(&[0, 4, 0, 1, 0, 1, 0]);
+    cfg.push(15);
+    cfg.extend_from_slice(b"ech.tracker.net");
+    cfg.extend_from_slice(&[0, 0]);
+    let mut ech_list = ((4 + cfg.len()) as u16).to_be_bytes().to_vec();
+    ech_list.extend_from_slice(&0xfe0du16.to_be_bytes());
+    ech_list.extend_from_slice(&(cfg.len() as u16).to_be_bytes());
+    ech_list.extend_from_slice(&cfg);
+    let mut rdata = 1u16.to_be_bytes().to_vec();
+    rdata.push(0); // TargetName "."
+    // ipv4hint=9.9.9.9 (key4), ech (key5), ipv6hint (key6)
+    rdata.extend_from_slice(&[0, 4, 0, 4, 9, 9, 9, 9]);
+    rdata.extend_from_slice(&5u16.to_be_bytes());
+    rdata.extend_from_slice(&(ech_list.len() as u16).to_be_bytes());
+    rdata.extend_from_slice(&ech_list);
+    rdata.extend_from_slice(&[0, 6, 0, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    let mut b = RespBuilder::new("www.example.com", DNS_TYPE_HTTPS);
+    b.rr(0, PTR_QNAME, DNS_TYPE_HTTPS, &rdata);
+    let r = parse_dns_response(&b.build()).unwrap();
+    assert!(r.targets.iter().any(|t| t.kind == ChainKind::Ech && t.name == "ech.tracker.net"), "{:?}", r.targets);
+    assert!(r.addrs.contains(&"9.9.9.9".parse::<IpAddr>().unwrap()));
+    assert!(r.addrs.contains(&"2001:db8::2".parse::<IpAddr>().unwrap()));
+    // 坏 ech 参数不拖垮整响应
+    let mut rdata = 1u16.to_be_bytes().to_vec();
+    rdata.push(0);
+    rdata.extend_from_slice(&[0, 5, 0, 3, 0xff, 0xff, 0xff]);
+    let mut b = RespBuilder::new("www.example.com", DNS_TYPE_HTTPS);
+    b.rr(0, PTR_QNAME, DNS_TYPE_HTTPS, &rdata);
+    let r = parse_dns_response(&b.build()).unwrap();
+    assert!(!r.targets.iter().any(|t| t.kind == ChainKind::Ech));
+}
+
+#[test]
 fn dns_response_reachability_r61() {
     // Parked records under unrelated owner: neither target nor
     // addr counts.
@@ -745,8 +782,11 @@ fn http_host_basic() {
     );
     assert!(looks_http_prefix(b"GE"));
     assert!(looks_http_prefix(b"get /x"));
-    assert!(!looks_http_prefix(b"XYZ"));
+    // r191 通用 token: XYZ 是合法方法形态 (可能分段到达)
+    assert!(looks_http_prefix(b"XYZ"));
     assert!(!looks_http_prefix(b""));
+    assert!(!looks_http_prefix(b"SSH-2.0-OpenSSH_9.6\r\n"));
+    assert!(!looks_http_prefix(b"\x00\x01\x02"));
 }
 
 #[test]
@@ -974,16 +1014,16 @@ fn dns_tcp_reassembly() {
     framed.extend_from_slice(&raw);
     let mut buf = DnsTcpBuffer::new();
     // split across segments, 1-byte first write
-    let (frames, give_up) = buf.append("f", 100, &framed[..1], 0);
+    let (frames, give_up) = buf.append(b"f", 100, &framed[..1], 0);
     assert!(frames.is_empty() && !give_up);
-    let (frames, _) = buf.append("f", 101, &framed[1..10], 0);
+    let (frames, _) = buf.append(b"f", 101, &framed[1..10], 0);
     assert!(frames.is_empty());
-    let (frames, _) = buf.append("f", 110, &framed[10..], 0);
+    let (frames, _) = buf.append(b"f", 110, &framed[10..], 0);
     assert_eq!(frames.len(), 1);
     assert_eq!(parse_dns_query_name(&frames[0]).unwrap(), "ads.example.com");
     // pure retransmit ignored
     let seq = 100 + framed.len() as u32;
-    let (frames, give_up) = buf.append("f", 100, &framed, 0);
+    let (frames, give_up) = buf.append(b"f", 100, &framed, 0);
     assert!(frames.is_empty() && !give_up);
     // pipelined second frame in one segment
     let raw2 = build_dns_query("tracker.example.net");
@@ -991,26 +1031,26 @@ fn dns_tcp_reassembly() {
     framed2.extend_from_slice(&raw2);
     let mut both = framed2.clone();
     both.extend_from_slice(&framed2);
-    let (frames, _) = buf.append("f", seq, &both, 0);
+    let (frames, _) = buf.append(b"f", seq, &both, 0);
     assert_eq!(frames.len(), 2);
     // zero-length frame smuggling (r61)
     let mut buf = DnsTcpBuffer::new();
     let mut z = vec![0, 0];
     z.extend_from_slice(&framed);
-    let (frames, _) = buf.append("f", 0, &z, 0);
+    let (frames, _) = buf.append(b"f", 0, &z, 0);
     assert_eq!(frames.len(), 1);
     // sequence gap: give up, next segment fresh
     let mut buf = DnsTcpBuffer::new();
-    buf.append("f", 100, &framed[..5], 0);
-    let (frames, give_up) = buf.append("f", 200, &framed[5..], 0);
+    buf.append(b"f", 100, &framed[..5], 0);
+    let (frames, give_up) = buf.append(b"f", 200, &framed[5..], 0);
     assert!(frames.is_empty() && give_up);
-    let (frames, give_up) = buf.append("f", 200, &framed, 0);
+    let (frames, give_up) = buf.append(b"f", 200, &framed, 0);
     assert_eq!(frames.len(), 1);
     assert!(!give_up);
     // expired entry: give up
     let mut buf = DnsTcpBuffer::new();
-    buf.append("f", 0, &framed[..5], 0);
-    let (_, give_up) = buf.append("f", 5, &framed[5..], 100);
+    buf.append(b"f", 0, &framed[..5], 0);
+    let (_, give_up) = buf.append(b"f", 5, &framed[5..], 100);
     assert!(give_up);
     // over-cap frame skipped byte-counted, next frame judged
     let mut buf = DnsTcpBuffer::new();
@@ -1018,19 +1058,19 @@ fn dns_tcp_reassembly() {
     let mut stream = big_len.to_be_bytes().to_vec();
     stream.extend_from_slice(&vec![0u8; big_len as usize]);
     stream.extend_from_slice(&framed);
-    let (frames, _) = buf.append("f", 0, &stream[..100], 0);
+    let (frames, _) = buf.append(b"f", 0, &stream[..100], 0);
     assert!(frames.is_empty());
-    let (frames, _) = buf.append("f", 100, &stream[100..], 0);
+    let (frames, _) = buf.append(b"f", 100, &stream[100..], 0);
     assert_eq!(frames.len(), 1);
     assert_eq!(parse_dns_query_name(&frames[0]).unwrap(), "ads.example.com");
     // overlap retransmit: only new tail consumed
     let mut buf = DnsTcpBuffer::new();
-    buf.append("f", 0, &framed[..10], 0);
-    let (frames, _) = buf.append("f", 5, &framed[5..], 0);
+    buf.append(b"f", 0, &framed[..10], 0);
+    let (frames, _) = buf.append(b"f", 5, &framed[5..], 0);
     assert_eq!(frames.len(), 1);
     // drop_flow: retransmit re-judged
-    buf.drop_flow("f");
-    let (frames, _) = buf.append("f", 0, &framed, 0);
+    buf.drop_flow(b"f");
+    let (frames, _) = buf.append(b"f", 0, &framed, 0);
     assert_eq!(frames.len(), 1);
 }
 
@@ -1040,11 +1080,11 @@ fn quic_probe_reassembly() {
     let half = hs.len() / 2;
     let mut buf = QuicProbeBuffer::new();
     let segs_a: CryptoSegs = BTreeMap::from([(0, hs[..half].to_vec())]);
-    let assembled = buf.add("f", &segs_a, 0);
+    let assembled = buf.add(b"f", &segs_a, 0);
     assert!(!client_hello_complete(&assembled));
-    assert!(buf.has("f", 1));
+    assert!(buf.has(b"f", 1));
     let segs_b: CryptoSegs = BTreeMap::from([(half as u64, hs[half..].to_vec())]);
-    let assembled = buf.add("f", &segs_b, 1);
+    let assembled = buf.add(b"f", &segs_b, 1);
     assert!(client_hello_complete(&assembled));
     assert_eq!(
         sni_candidates_from_client_hello(&assembled).unwrap().first,
@@ -1053,14 +1093,14 @@ fn quic_probe_reassembly() {
     // first-received wins: repaint attempt ignored
     let evil = client_hello(&sn_ext(&["allowed.example.com"]));
     let segs_evil: CryptoSegs = BTreeMap::from([(0, evil)]);
-    let assembled = buf.add("f", &segs_evil, 2);
+    let assembled = buf.add(b"f", &segs_evil, 2);
     assert_eq!(
         sni_candidates_from_client_hello(&assembled).unwrap().first,
         "ads.example.com"
     );
     // expiry resets
-    assert!(!buf.has("f", 100));
-    let assembled = buf.add("f", &segs_b, 100);
+    assert!(!buf.has(b"f", 100));
+    let assembled = buf.add(b"f", &segs_b, 100);
     assert!(assembled.is_empty()); // only second half, prefix missing
     buf.sweep(1000);
     assert!(buf.is_empty());
@@ -1118,10 +1158,10 @@ fn parsers_never_panic_on_garbage() {
         let _ = parse_initial_crypto_all(&buf);
         let _ = quic_datagram_kinds(&buf);
         let _ = sni_candidates_from_client_hello(&buf);
-        let _ = dns_buf.append("g", round as u32, &buf, round as u64 % 50);
+        let _ = dns_buf.append(b"g", round as u32, &buf, round as u64 % 50);
         if let Some(segs) = parse_initial_crypto_all(&buf).segs() {
             let segs = segs.clone();
-            let _ = quic_buf.add("g", &segs, round as u64 % 50);
+            let _ = quic_buf.add(b"g", &segs, round as u64 % 50);
         }
     }
 }
@@ -1130,34 +1170,284 @@ fn parsers_never_panic_on_garbage() {
 fn tcp_probe_reassembly() {
     let hello = build_client_hello_record("split.example.com");
     let mut buf = TcpProbeBuffer::new();
-    let (data, give_up) = buf.append_flow("f", 1000, &hello[..30], true, 0);
+    let (data, give_up) = buf.append_flow(b"f", 1000, &hello[..30], true, 0);
     assert!(!give_up && data.len() == 30);
     assert_eq!(parse_tls_server_name_state(&data).1, SniState::NeedMore);
     // retransmit of first segment ignored
-    let (data, _) = buf.append_flow("f", 1000, &hello[..30], true, 0);
+    let (data, _) = buf.append_flow(b"f", 1000, &hello[..30], true, 0);
     assert_eq!(data.len(), 30);
     // overlapping segment appends only new tail
-    let (data, give_up) = buf.append_flow("f", 1020, &hello[20..], true, 0);
+    let (data, give_up) = buf.append_flow(b"f", 1020, &hello[20..], true, 0);
     assert!(!give_up);
     assert_eq!(parse_tls_server_name(&data).unwrap(), "split.example.com");
-    assert!(buf.has("f", 1));
+    assert!(buf.has(b"f", 1));
     // gap: give up (entry survives, Go semantics)
     let mut buf = TcpProbeBuffer::new();
-    buf.append_flow("f", 1000, &hello[..30], true, 0);
-    let (data, give_up) = buf.append_flow("f", 2000, &hello[30..], true, 0);
+    buf.append_flow(b"f", 1000, &hello[..30], true, 0);
+    let (data, give_up) = buf.append_flow(b"f", 2000, &hello[30..], true, 0);
     assert!(give_up && data.is_empty());
     // expired entry: give up and drop
-    let (_, give_up) = buf.append_flow("f", 1030, &hello[30..], true, 100);
+    let (_, give_up) = buf.append_flow(b"f", 1030, &hello[30..], true, 100);
     assert!(give_up);
-    assert!(!buf.has("f", 100));
+    assert!(!buf.has(b"f", 100));
     // legacy arrival-order mode ignores sequence
     let mut buf = TcpProbeBuffer::new();
-    buf.append_flow("f", 9999, &hello[..30], false, 0);
-    let (data, give_up) = buf.append_flow("f", 1, &hello[30..], false, 0);
+    buf.append_flow(b"f", 9999, &hello[..30], false, 0);
+    let (data, give_up) = buf.append_flow(b"f", 1, &hello[30..], false, 0);
     assert!(!give_up);
     assert_eq!(parse_tls_server_name(&data).unwrap(), "split.example.com");
     // cap at PROBE_MAX_BYTES
     let mut buf = TcpProbeBuffer::new();
-    let (data, _) = buf.append_flow("f", 0, &vec![0x16u8; 20000], true, 0);
+    let (data, _) = buf.append_flow(b"f", 0, &vec![0x16u8; 20000], true, 0);
     assert_eq!(data.len(), PROBE_MAX_BYTES);
+}
+
+// ---------- r191 补漏 ----------
+
+fn ech_config(version: u16, public_name: &str) -> Vec<u8> {
+    let mut cfg = vec![1u8, 0x00, 0x20, 0, 4, 0xaa, 0xaa, 0xaa, 0xaa];
+    cfg.extend_from_slice(&[0, 4, 0, 1, 0, 1, 0]);
+    cfg.push(public_name.len() as u8);
+    cfg.extend_from_slice(public_name.as_bytes());
+    cfg.extend_from_slice(&[0, 0]);
+    let mut entry = version.to_be_bytes().to_vec();
+    entry.extend_from_slice(&(cfg.len() as u16).to_be_bytes());
+    entry.extend_from_slice(&cfg);
+    entry
+}
+
+fn ech_list(entries: &[Vec<u8>]) -> Vec<u8> {
+    let body: Vec<u8> = entries.iter().flatten().copied().collect();
+    let mut out = (body.len() as u16).to_be_bytes().to_vec();
+    out.extend_from_slice(&body);
+    out
+}
+
+#[test]
+fn dns_response_partial_parse_r191() {
+    // CNAME 已收集 + 尾部 rdlen 超界 RR: 保留照判, 不整包丢
+    let mut b = RespBuilder::new("www.example.com", 1);
+    b.rr(0, PTR_QNAME, DNS_TYPE_CNAME, &dns_name_wire("ads.tracker.net"));
+    b.rr(0, &dns_name_wire("ads.tracker.net"), DNS_TYPE_A, &[1, 2, 3, 4]);
+    let mut msg = b.build();
+    msg.truncate(msg.len() - 2); // 末条 A rdlen 超界
+    let r = parse_dns_response(&msg).unwrap();
+    assert_eq!(r.targets.len(), 1);
+    assert_eq!(r.targets[0].name, "ads.tracker.net");
+    // 坏 RR 在中间 (CNAME 目标 root) 跳过, 后面的好 CNAME 照判
+    let mut b = RespBuilder::new("www.example.com", 1);
+    b.rr(0, PTR_QNAME, DNS_TYPE_CNAME, &[0]);
+    b.rr(0, PTR_QNAME, DNS_TYPE_CNAME, &dns_name_wire("ads.tracker.net"));
+    let r = parse_dns_response(&b.build()).unwrap();
+    assert_eq!(r.targets.len(), 1);
+    assert_eq!(r.targets[0].name, "ads.tracker.net");
+    // owner 非法字符 (空格) 的 RR 跳过, 后面的照判
+    let mut b2 = RespBuilder::new("www.example.com", 1);
+    b2.rr(0, &[3, b'b', b' ', b'd', 0], DNS_TYPE_A, &[9, 9, 9, 9]);
+    b2.rr(0, PTR_QNAME, DNS_TYPE_CNAME, &dns_name_wire("ads.tracker.net"));
+    let r = parse_dns_response(&b2.build()).unwrap();
+    assert_eq!(r.targets.len(), 1);
+    assert!(r.addrs.is_empty());
+    // 计数超限 (an=300): 前 256 条照判, CNAME 在首条保留
+    let mut b = RespBuilder::new("www.example.com", 1);
+    b.rr(0, PTR_QNAME, DNS_TYPE_CNAME, &dns_name_wire("ads.tracker.net"));
+    for _ in 0..299 {
+        b.rr(0, &dns_name_wire("ads.tracker.net"), DNS_TYPE_A, &[1, 2, 3, 4]);
+    }
+    let r = parse_dns_response(&b.build()).unwrap();
+    assert_eq!(r.targets.len(), 1);
+    assert_eq!(r.targets[0].name, "ads.tracker.net");
+    assert!(!r.addrs.is_empty());
+    // qd=65: 问题收集钳 64, RR 区仍定位得到
+    let mut msg = vec![0u8; 12];
+    msg[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    msg[4..6].copy_from_slice(&65u16.to_be_bytes());
+    msg[6..8].copy_from_slice(&1u16.to_be_bytes());
+    for i in 0..65 {
+        msg.extend_from_slice(&dns_name_wire(&format!("q{i}.example.com")));
+        msg.extend_from_slice(&[0, 1, 0, 1]);
+    }
+    msg.extend_from_slice(PTR_QNAME);
+    msg.extend_from_slice(&DNS_TYPE_CNAME.to_be_bytes());
+    msg.extend_from_slice(&1u16.to_be_bytes());
+    msg.extend_from_slice(&300u32.to_be_bytes());
+    let target = dns_name_wire("ads.tracker.net");
+    msg.extend_from_slice(&(target.len() as u16).to_be_bytes());
+    msg.extend_from_slice(&target);
+    let r = parse_dns_response(&msg).unwrap();
+    assert_eq!(r.qnames.len(), 64);
+    assert_eq!(r.targets.len(), 1);
+    assert_eq!(r.targets[0].name, "ads.tracker.net");
+    // SVCB ech= 已收集 + 坏尾 RR: ECH 目标保留
+    let mut rdata = 1u16.to_be_bytes().to_vec();
+    rdata.push(0);
+    let list = ech_list(&[ech_config(0xfe0d, "ech.tracker.net")]);
+    rdata.extend_from_slice(&5u16.to_be_bytes());
+    rdata.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    rdata.extend_from_slice(&list);
+    let mut b = RespBuilder::new("www.example.com", DNS_TYPE_HTTPS);
+    b.rr(0, PTR_QNAME, DNS_TYPE_HTTPS, &rdata);
+    b.rr(0, PTR_QNAME, DNS_TYPE_A, &[1, 2, 3, 4]);
+    let mut msg = b.build();
+    msg.truncate(msg.len() - 3);
+    let r = parse_dns_response(&msg).unwrap();
+    assert!(r.targets.iter().any(|t| t.kind == ChainKind::Ech && t.name == "ech.tracker.net"));
+    // SVCB TargetName 非法: ech 参数照提取
+    let mut rdata = 1u16.to_be_bytes().to_vec();
+    rdata.extend_from_slice(&[3, b'b', b' ', b'd', 0]);
+    rdata.extend_from_slice(&5u16.to_be_bytes());
+    rdata.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    rdata.extend_from_slice(&list);
+    let mut b = RespBuilder::new("www.example.com", DNS_TYPE_HTTPS);
+    b.rr(0, PTR_QNAME, DNS_TYPE_HTTPS, &rdata);
+    let r = parse_dns_response(&b.build()).unwrap();
+    assert!(r.targets.iter().any(|t| t.kind == ChainKind::Ech && t.name == "ech.tracker.net"));
+}
+
+#[test]
+fn ech_legacy_ext_and_config_versions_r191() {
+    // TLS 旧草案 ext 0xffce 按 ECH
+    let mut exts = sn_ext(&["public.example.com"]);
+    exts.extend_from_slice(&raw_ext(ECH_LEGACY_EXTENSION_TYPE, &[0, 1, 2, 3]));
+    let (cands, st) = parse_tls_server_names_state(&tls_record(&client_hello(&exts)));
+    assert_eq!(st, SniState::Ech);
+    assert_eq!(cands.first, "public.example.com");
+    // QUIC ClientHello 同口径
+    let (cands, err) = sni_candidates_from_client_hello_ech(&client_hello(&exts));
+    assert_eq!(err, Some(QuicError::Ech));
+    assert_eq!(cands.first, "public.example.com");
+    // ech_public_names 多版本 + 坏条跳过保留已读
+    let bad_name = ech_config(0xfe0d, "bad name!");
+    let list = ech_list(&[
+        ech_config(0xfe0c, "old.tracker.net"),
+        bad_name,
+        ech_config(0xfe0d, "new.tracker.net"),
+        ech_config(0x1234, "unknown.tracker.net"),
+    ]);
+    assert_eq!(
+        ech_public_names(&list),
+        vec!["old.tracker.net", "new.tracker.net"]
+    );
+    // public_name 放宽: 尾点/大写/单标签/下划线/非 ASCII
+    let list = ech_list(&[
+        ech_config(0xfe0d, "ECH.Tracker.NET."),
+        ech_config(0xfe0d, "localhost"),
+        ech_config(0xfe0d, "_ech.tracker.net"),
+        ech_config(0xfe0d, "bücher.example"),
+    ]);
+    assert_eq!(
+        ech_public_names(&list),
+        vec![
+            "ech.tracker.net",
+            "localhost",
+            "_ech.tracker.net",
+            "xn--bcher-kva.example"
+        ]
+    );
+    // 末条 len 超界: public_name 已完整落入则抢救, 前条保留
+    let mut list = ech_list(&[ech_config(0xfe0d, "first.tracker.net")]);
+    let mut tail = ech_config(0xfe0d, "tail.tracker.net");
+    tail.truncate(tail.len() - 2); // 砍掉 ext 尾, len 字段超界
+    // 重写 list_len 含 tail
+    let body_len = (list.len() - 2 + tail.len()) as u16;
+    list[0..2].copy_from_slice(&body_len.to_be_bytes());
+    list.extend_from_slice(&tail);
+    assert_eq!(
+        ech_public_names(&list),
+        vec!["first.tracker.net", "tail.tracker.net"]
+    );
+}
+
+#[test]
+fn http_generic_method_and_h2c_r191() {
+    // 表外 token 方法 + 合法版本照判
+    for req in [
+        &b"FOOBAR /x HTTP/1.1\r\nHost: ads.example.com\r\n\r\n"[..],
+        b"X-CUSTOM_1! /x HTTP/1.0\r\nHost: ads.example.com\r\n\r\n",
+        b"m-SEARCH /x HTTP/1.1\r\nHost: ads.example.com\r\n\r\n",
+        b"FOOBAR http://ads.tracker.net/x HTTP/1.1\r\n\r\n",
+    ] {
+        let (cands, st) = parse_http_hosts_state(req);
+        assert_eq!(st, HttpHostState::Found, "{req:?}");
+        assert!(cands.first.contains("ads."), "{req:?} -> {cands:?}");
+    }
+    // 表外方法无版本 (同形协议) 不认 HTTP
+    assert_eq!(
+        parse_http_host_state(b"EHLO mail.example.com\r\n\r\n").1,
+        HttpHostState::None
+    );
+    assert_eq!(
+        parse_http_host_state(b"FOOBAR /x XYZ/1.1\r\nHost: ads.example.com\r\n\r\n").1,
+        HttpHostState::None
+    );
+    // 非 token 方法不认
+    assert_eq!(
+        parse_http_host_state(b"FOO@BAR /x HTTP/1.1\r\nHost: ads.example.com\r\n\r\n").1,
+        HttpHostState::None
+    );
+    // 版本未到齐: NeedMore 不钉
+    assert_eq!(parse_http_host_state(b"FOOBAR /x HT").1, HttpHostState::NeedMore);
+    assert_eq!(parse_http_host_state(b"FOOBAR /x ").1, HttpHostState::NeedMore);
+    assert_eq!(parse_http_host_state(b"FOOBAR").1, HttpHostState::NeedMore);
+    assert!(looks_http_prefix(b"FOOBAR /x HTTP/1.1"));
+    // h2c 前奏: NeedMore + 标记, 不可钉 allow
+    let mut h2c = H2C_PREFACE.to_vec();
+    h2c.extend_from_slice(&[0, 0, 4, 4, 0, 0, 0, 0, 0]); // SETTINGS 帧头形
+    assert!(is_h2c_preface(&h2c));
+    assert!(looks_http_prefix(&h2c));
+    let (cands, st) = parse_http_hosts_state(&h2c);
+    assert_eq!(st, HttpHostState::NeedMore);
+    assert_eq!(cands.first, H2C_PREFACE_MARKER);
+    // 前奏分段到达
+    assert_eq!(parse_http_hosts_state(&H2C_PREFACE[..10]).1, HttpHostState::NeedMore);
+    assert!(looks_http_prefix(&H2C_PREFACE[..10]));
+    // fresh: NeedMore + incomplete + 标记带回
+    let fp = fresh_parse(&pkt_info(80, &h2c));
+    assert_eq!(fp.kind, FreshKind::NeedMore);
+    assert!(fp.incomplete);
+    assert_eq!(fp.candidates.first, H2C_PREFACE_MARKER);
+    // PRI 普通方法 (非前奏) 带版本照判 Host
+    assert_eq!(
+        parse_http_host(b"PRI /x HTTP/1.1\r\nHost: ads.example.com\r\n\r\n").unwrap(),
+        "ads.example.com"
+    );
+}
+
+#[test]
+fn non_ascii_names_punycode_r191() {
+    // SNI
+    assert_eq!(
+        parse_tls_server_name(&build_client_hello_record("bücher.example")).unwrap(),
+        "xn--bcher-kva.example"
+    );
+    assert_eq!(
+        parse_tls_server_name(&build_client_hello_record("中文.example")).unwrap(),
+        "xn--fiq228c.example"
+    );
+    // Host (含全角点)
+    assert_eq!(
+        parse_http_host("GET /x HTTP/1.1\r\nHost: 广告.example\r\n\r\n".as_bytes()).unwrap(),
+        "xn--4rr70v.example"
+    );
+    assert_eq!(
+        parse_http_host("GET /x HTTP/1.1\r\nHost: ads。example.com\r\n\r\n".as_bytes()).unwrap(),
+        "ads.example.com"
+    );
+    // DNS 查询原始 UTF-8 标签
+    assert_eq!(
+        parse_dns_query_name(&build_dns_query("bücher.example")).unwrap(),
+        "xn--bcher-kva.example"
+    );
+    assert_eq!(
+        parse_dns_query_name(&build_dns_query("*.中文.example")).unwrap(),
+        "*.xn--fiq228c.example"
+    );
+    // DNS 响应 CNAME 目标 UTF-8
+    let mut b = RespBuilder::new("www.example.com", 1);
+    b.rr(0, PTR_QNAME, DNS_TYPE_CNAME, &dns_name_wire("广告.tracker.net"));
+    let r = parse_dns_response(&b.build()).unwrap();
+    assert_eq!(r.targets[0].name, "xn--4rr70v.tracker.net");
+    // 非法非 ASCII (空格混入) 仍拒绝
+    assert!(parse_tls_server_name(&build_client_hello_record("bad name.example")).is_none());
+    assert!(parse_dns_query_name(&build_dns_query("bad name.example")).is_none());
 }

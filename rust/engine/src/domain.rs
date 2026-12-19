@@ -157,3 +157,114 @@ pub const SHARED_SUFFIX_DENYLIST: &[&str] = &[
 pub fn is_shared_suffix_bare(name: &str) -> bool {
     SHARED_SUFFIX_DENYLIST.contains(&&*normalize_domain(name))
 }
+
+/// r201: 共享 CDN 后缀 (与 ipblock 建表侧同表)。被拦域 CNAME
+/// 到共享 CDN 时应答 IP 是整片共用, 不记 block 关联防误杀。
+/// r207: 字节系共享域 (抖音短暂无网: 广告/日志子域与正常
+/// API/图片/视频共 IP, IP 层整片误杀) 同步进表。
+pub const SHARED_CDN_SUFFIXES: &[&str] = &[
+    "cloudfront.net", "akamai.net", "akamaiedge.net", "akamaized.net",
+    "edgesuite.net", "edgekey.net", "fastly.net", "azureedge.net",
+    "azurefd.net", "cloudflare.net", "cdn77.org", "keycdn.com",
+    "b-cdn.net", "llnwd.net", "cdngc.net", "googleusercontent.com",
+    "amazonaws.com", "githubusercontent.com",
+    "amemv.com", "snssdk.com", "byteimg.com", "pstatp.com",
+    "zijieapi.com", "douyincdn.com", "douyinstatic.com", "douyinvod.com",
+    "douyinpic.com", "toutiaoapi.com", "bytedanceapi.com", "volces.com",
+    // r210: 诊断1404 抖音搜索/评论加载失败, lf*-vccdn/vc-gate
+    // .ndcpp.com 被拦且与抖音主流量共边缘 IP, IP 层整片误杀;
+    // ndcimgs/iesdouyin/toutiaoimg/toutiaovod 同为字节内容 CDN。
+    // 只免 IP 层/学习关联, 域名层照常按名单判定。
+    "ndcpp.com", "ndcimgs.com", "iesdouyin.com",
+    "toutiaoimg.com", "toutiaovod.com",
+];
+
+/// r212: 抖音/字节业务后缀 (与 daemon ECOM_BASES 同口径)。
+/// 诊断1513: bytelink100-ws-hl.amemv.com 本身不在黑名单,
+/// 却被 DNS 响应 CNAME 目标 *.gtm.byte008.com 在黑名单连坐
+/// 整响应拦截; vc-brain/vc-mirror/vc-hole.ndcpp.com 视频云
+/// 信令整片被拦。概率无网络 = DNS 轮转到被拦 CNAME/边缘才
+/// 断。业务名 (非 KEEP 广告子域) 不被通配/CNAME 连坐;
+/// 精确黑名单条目与自家补充拦截 (minigame 等) 照常生效。
+pub const BUSINESS_SUFFIXES: &[&str] = &[
+    "douyin.com", "douyinec.com", "ecombdapi.com", "ecombdimg.com",
+    "ecombdstatic.com", "douyinstatic.com", "douyincdn.com",
+    "jinritemai.com", "douyinpay.com", "bytedancepay.com",
+    "bytedance.com", "snssdk.com", "amemv.com", "douyinvod.com",
+    "douyinpic.com", "byteimg.com", "pstatp.com", "zijieapi.com",
+    "ndcpp.com", "ndcimgs.com", "iesdouyin.com", "toutiaoimg.com",
+    "toutiaovod.com", "toutiaoapi.com", "bytedanceapi.com",
+    "volces.com", "byte008.com",
+];
+/// 业务域内的广告/日志子域, 通配/CNAME 保拦不误放。
+pub const BUSINESS_KEEP_BLOCK_SUFFIXES: &[&str] = &[
+    "ad.douyin.com", "ad.ecombdimg.com",
+    "pangolin-sdk-toutiao.com", "pangolin-sdk-toutiao1.com",
+    "pangolin-sdk-toutiao-b.com", "pglstatp-toutiao.com",
+    "gromore.pangolin-sdk-toutiao.com", "log.zijieapi.com",
+    "mssdk.volces.com", "mssdk-bu.bytedance.com", "apmplus.volces.com",
+];
+fn suffix_hit(n: &str, table: &[&str]) -> bool {
+    table.iter().any(|suf| {
+        n == *suf
+            || (n.len() > suf.len()
+                && n.ends_with(suf)
+                && n.as_bytes()[n.len() - suf.len() - 1] == b'.')
+    })
+}
+/// 已归一名是否抖音业务名且非广告保拦子域。
+pub fn is_business_name_norm(n: &str) -> bool {
+    suffix_hit(n, BUSINESS_SUFFIXES)
+        && !suffix_hit(n, BUSINESS_KEEP_BLOCK_SUFFIXES)
+}
+pub fn is_business_name(name: &str) -> bool {
+    is_business_name_norm(&normalize_domain(name))
+}
+
+pub fn is_shared_cdn_name(name: &str) -> bool {
+    let n = normalize_domain(name);
+    SHARED_CDN_SUFFIXES.iter().any(|suf| {
+        &*n == *suf
+            || (n.len() > suf.len()
+                && n.ends_with(suf)
+                && n.as_bytes()[n.len() - suf.len() - 1] == b'.')
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_cdn_bytedance_suffixes_r207() {
+        // r207 字节系共享域: 裸域与子域都命中。
+        for d in [
+            "amemv.com", "api.amemv.com", "aweme.snssdk.com",
+            "p3.byteimg.com", "s3.pstatp.com", "log.zijieapi.com",
+            "v.douyincdn.com", "lf.douyinstatic.com", "v.douyinvod.com",
+            "p.douyinpic.com", "api.toutiaoapi.com", "x.bytedanceapi.com",
+            "mssdk.volces.com", "lf3-vccdn.ndcpp.com",
+            "vc-gate.ndcpp.com", "p3.ndcimgs.com", "www.iesdouyin.com",
+            "p3.toutiaoimg.com", "v3.toutiaovod.com",
+        ] {
+            assert!(is_shared_cdn_name(d), "{d}");
+        }
+        // 后缀边界: 形似域不命中; 非共享域不命中。
+        for d in ["notamemv.com", "amemv.com.evil.com", "ads.example.com", "douyin.com"] {
+            assert!(!is_shared_cdn_name(d), "{d}");
+        }
+        // 旧表仍在。
+        assert!(is_shared_cdn_name("x.cloudfront.net"));
+        // r212 业务名: bytelink/vc 信令命中, 广告子域不命中。
+        for d in ["bytelink100-ws-hl.amemv.com", "vc-brain.ndcpp.com",
+                  "vc-mirror-v6.ndcpp.com", "vcs-hj.zijieapi.com",
+                  "x.gtm.byte008.com"] {
+            assert!(is_business_name(d), "{d}");
+        }
+        for d in ["log.zijieapi.com", "x.log.zijieapi.com",
+                  "mssdk.volces.com", "x.ad.douyin.com",
+                  "notamemv.com", "ads.example.com"] {
+            assert!(!is_business_name(d), "{d}");
+        }
+    }
+}

@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-pub const RELOAD_TRIGGER_FILE: &str = "reload.trigger";
+pub const RELOAD_TRIGGER_FILE: &str = "run/reload.trigger";
 const LIST_FILES: &[&str] = &[
     "blocklist.txt",
     "whitelist.txt",
@@ -28,6 +28,35 @@ const SMALL_LIST_FILES: &[&str] = &[
     "doh_hosts.txt",
 ];
 const CLOUD_SHRINK_ACCEPT_AFTER_SECS: i64 = 2 * 3600;
+/// r172 内置补充拦截: adblock.turtlecute.org 127 个 host 里云端
+/// 黑名单唯一没覆盖的 7 个 (mistat 另含 india/rus 子域共 9 条) (云白名单反而放行 hicloud/mistat
+/// 遥测)。判定阶梯同 user_block (r174 起单独计数, 不进我的名单): user 白/safety 仍可救回,
+/// 云白名单压不过。只写具体遥测主机, 不整域 hicloud/xiaomi,
+/// connectivitycheck.platform.hicloud.com 等探测/系统域不受影响。
+const SUPPLEMENT_BLOCK: &[&str] = &[
+    "data.mistat.xiaomi.com",
+    "data.mistat.india.xiaomi.com",
+    "data.mistat.rus.xiaomi.com",
+    "metrics.data.hicloud.com",
+    "metrics2.data.hicloud.com",
+    "grs.hicloud.com",
+    "logservice.hicloud.com",
+    "logservice1.hicloud.com",
+    "logbak.hicloud.com",
+    // r175 红果小游戏广告 (以前能拦, 链半建/QUIC漏判时漏):
+    // 云黑名单已有, 内置补充压云白名单, 判定口径同 user_block。
+    // 来源 blacklist.merged 红果小游戏节, 不整域 zijieapi。
+    "minigame3-normal-lf.zijieapi.com",
+    "minigame5-normal-lf.zijieapi.com",
+    "minigame3-normal-hl.zijieapi.com",
+    "minigame5-normal-hl.zijieapi.com",
+    "minigame3-normal-lq.zijieapi.com",
+    "minigame5-normal-lq.zijieapi.com",
+    "lf3-mgsdk-sign.dailygn.com",
+    "lf26-mgsdk-sign.dailygn.com",
+    "p9-mgsdk-sign.byteimg.com",
+    "gms-api.bytedance.com",
+];
 
 struct ShrinkMark {
     stamp: FileSig,
@@ -44,6 +73,14 @@ struct State {
     mods: HashMap<String, FileSig>,
     warned: HashSet<String>,
     shrink_since: HashMap<String, ShrinkMark>,
+    /// r200: temp_allow 签名预检 (None=从未成功读过, 首轮必读);
+    /// temp_next_expiry: 最近一条 temp_allow 到期时刻, 到期必
+    /// 重读清缓存 (判定本身查 expiry, 但决策缓存靠 reload 清)。
+    temp_sig: Option<FileSig>,
+    temp_next_expiry: Option<i64>,
+    /// r200: 内置补充首轮标志。补充已进 engine 快照后后续
+    /// clone 自带, 不必每轮重加/因此克隆。
+    supplement_done: bool,
 }
 
 impl ListManager {
@@ -55,6 +92,9 @@ impl ListManager {
                 mods: HashMap::new(),
                 warned: HashSet::new(),
                 shrink_since: HashMap::new(),
+                temp_sig: None,
+                temp_next_expiry: None,
+                supplement_done: false,
             }),
         }
     }
@@ -68,18 +108,18 @@ impl ListManager {
             name,
             "blocklist.txt" | "whitelist.txt" | "block_wildcard.txt" | "allow_wildcard.txt"
         ) {
+            // r222: NORA_LIST_DIR 指向 lists/ 本身; 缺省 data/lists
             let ld = std::env::var("NORA_LIST_DIR").unwrap_or_default();
-            let ld = if ld.is_empty() {
-                "/data/adb/modules/nora_adblock/data".to_string()
+            let p = if ld.is_empty() {
+                self.dir.join("lists").join(name)
             } else {
-                ld
+                Path::new(&ld).join(name)
             };
-            let p = Path::new(&ld).join(name);
             if p.exists() {
                 return p;
             }
         }
-        self.dir.join(name)
+        crate::paths::data_path(&self.dir, name)
     }
 
     pub fn consume_reload_trigger(&self) -> bool {
@@ -99,26 +139,84 @@ impl ListManager {
         self.reload(SMALL_LIST_FILES, &[], force)
     }
 
-    fn reload_temp_allow(&self, next_engine: &mut Engine) -> bool {
+    /// 返回 (是否变化, 可落盘签名, 最近到期)。读失败不落签名,
+    /// 下轮重试 (旧语义: 读失败按空集, 恢复后自动读回)。
+    fn reload_temp_allow(
+        &self,
+        next_engine: &mut Engine,
+    ) -> (bool, Option<FileSig>, Option<i64>) {
         let p = self.path("temp_allow.tsv");
+        let sig = stat_sig(&p);
         let now = crate::sys::now_unix();
-        let next = match std::fs::read(&p) {
-            Ok(body) => parse_temp_allow(&String::from_utf8_lossy(&body), now),
-            Err(_) => Default::default(),
+        let (next, store_sig) = match std::fs::read(&p) {
+            Ok(body) => (
+                parse_temp_allow(&String::from_utf8_lossy(&body), now),
+                Some(sig),
+            ),
+            Err(_) if !sig.exists => (Default::default(), Some(sig)),
+            Err(_) => (Default::default(), None),
         };
+        let next_expiry = next.values().copied().filter(|e| *e > now).min();
         if next.len() == next_engine.temp_allow.len()
             && next.iter().all(|(d, e)| next_engine.temp_allow.get(&**d) == Some(e))
         {
-            return false;
+            return (false, store_sig, next_expiry);
         }
         next_engine.temp_allow = next;
-        true
+        (true, store_sig, next_expiry)
     }
 
     fn reload(&self, names: &[&str], wild_names: &[&str], force: bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // r200 签名预检: 文件全未变直接返回, 不深克隆 Engine
+        // (旧版 fast_tick 每 2s 克隆 15 万条名单, 最大耗电点)。
+        // temp_allow 同预检 (签名变或最近一条到期才重读);
+        // supplement 首轮标志兜底 (未加过必走全程)。
+        // 缺失文件 warn-once 在预检里照常发, 不因早退丢警告。
+        if !force && state.supplement_done {
+            let now = crate::sys::now_unix();
+            let temp_due = match state.temp_sig {
+                None => true,
+                Some(sig) => {
+                    !sig.equal(&stat_sig(&self.path("temp_allow.tsv")))
+                        || state.temp_next_expiry.is_some_and(|e| now >= e)
+                }
+            };
+            let mut any_changed = temp_due;
+            for name in names.iter().chain(wild_names.iter()) {
+                let sig = stat_sig(&self.path(name));
+                if !sig.exists {
+                    if state.mods.contains_key(*name)
+                        && state.warned.insert(format!("{name}:missing"))
+                    {
+                        crate::log::log_msg(format!(
+                            "warning: list file {name} disappeared; keeping previous entries until it returns"
+                        ));
+                    }
+                    continue;
+                }
+                state.warned.remove(&format!("{name}:missing"));
+                match state.mods.get(*name) {
+                    Some(prev) if prev.equal(&sig) => {}
+                    _ => any_changed = true,
+                }
+            }
+            if !any_changed {
+                return false;
+            }
+        }
         // Work on a clone of the current snapshot; swap at the end.
         let mut next: Engine = (*self.engine()).clone();
-        let temp_changed = self.reload_temp_allow(&mut next);
+        let mut supplement_added = false;
+        for d in SUPPLEMENT_BLOCK {
+            supplement_added |= next.supplement_block.add(d);
+        }
+        state.supplement_done = true;
+        let (temp_changed, temp_sig, temp_expiry) = self.reload_temp_allow(&mut next);
+        if temp_sig.is_some() {
+            state.temp_sig = temp_sig;
+        }
+        state.temp_next_expiry = temp_expiry;
 
         struct Pending {
             name: String,
@@ -128,7 +226,6 @@ impl ListManager {
             new_n: usize,
         }
         let mut pend: Vec<Pending> = Vec::new();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut warn_once = |state: &mut State, key: String, msg: String| {
             if state.warned.insert(key) {
                 crate::log::log_msg(msg);
@@ -296,10 +393,10 @@ impl ListManager {
             consider(name, true, &next, &mut state, &mut pend, &mut warn_once);
         }
         if pend.is_empty() {
-            if temp_changed {
+            if temp_changed || supplement_added {
                 *self.engine.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
             }
-            return temp_changed;
+            return temp_changed || supplement_added;
         }
         // Shrink guard.
         let now = crate::sys::now_unix();
@@ -336,16 +433,19 @@ impl ListManager {
             );
         }
         if kept.is_empty() {
-            if temp_changed {
+            if temp_changed || supplement_added {
                 *self.engine.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
             }
-            return temp_changed;
+            return temp_changed || supplement_added;
         }
         for pd in kept {
             (pd.apply)(&mut next);
             state.mods.insert(pd.name.clone(), pd.stamp);
             state.warned.remove(&format!("{}:load", pd.name));
             state.warned.remove(&format!("{}:unstable", pd.name));
+        }
+        for d in SUPPLEMENT_BLOCK {
+            next.supplement_block.add(d);
         }
         drop(state);
         *self.engine.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
@@ -370,18 +470,19 @@ impl ListManager {
     pub fn write_counts(&self, dir: &Path) {
         let c = self.engine().counts();
         let body = format!(
-            "block={}\nallow={}\nuser_block={}\nuser_white={}\nsafety={}\nwild_block={}\nwild_allow={}\ndoh={}\nupdated={}\n",
+            "block={}\nallow={}\nuser_block={}\nuser_white={}\nsupplement={}\nsafety={}\nwild_block={}\nwild_allow={}\ndoh={}\nupdated={}\n",
             c.block,
             c.white,
             c.user_block,
             c.user_white,
+            c.supplement,
             c.safety,
             c.wild_block,
             c.wild_allow,
             c.doh,
             crate::sys::now_unix()
         );
-        let _ = crate::util::write_file_atomic(&dir.join("counts.env"), body.as_bytes());
+        let _ = crate::util::write_file_atomic(&dir.join("run/counts.env"), body.as_bytes());
     }
 }
 

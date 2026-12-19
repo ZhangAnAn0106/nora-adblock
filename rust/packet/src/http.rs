@@ -19,13 +19,84 @@ pub enum HttpHostState {
 }
 
 // r50: +WebDAV / extension methods an ad SDK or HTTPDNS client
-// may use; an unknown method read as not-HTTP and pinned allow.
-// Hot methods stay first for the linear scan.
+// may use. r191: 这张表只决定宽容口径 (已知方法允许无版本
+// HTTP/0.9 形态); 方法识别本身改通用 token (见
+// valid_method_token), 表外方法带合法 HTTP/x.y 版本照判,
+// 不再因白名单漏掉自定义方法整流钉 allow。
 const HTTP_METHODS: &[&str] = &[
     "GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH", "CONNECT", "TRACE",
     "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "REPORT",
     "SEARCH", "QUERY", "NOTIFY", "SUBSCRIBE", "POLL",
 ];
+
+/// RFC 9110 token 字符 (方法名合法字符集)。
+fn is_token_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+/// r191 通用方法: 1..=64 字节 token。表外方法另须带合法
+/// HTTP/x.y 版本 token 才认 HTTP (挡 EHLO/USER 等同形协议)。
+fn valid_method_token(m: &[u8]) -> bool {
+    !m.is_empty() && m.len() <= 64 && m.iter().all(|&c| is_token_char(c))
+}
+
+fn known_method(m: &[u8]) -> bool {
+    match m {
+        b"GET" | b"POST" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH"
+        | b"CONNECT" | b"TRACE" => true,
+        _ => HTTP_METHODS.iter().any(|x| equal_fold_bytes(m, x)),
+    }
+}
+
+/// HTTP/<digit>[.<digit>] 版本 token (表外方法用)。
+fn valid_http_version(v: &[u8]) -> bool {
+    let Some(rest) = v.strip_prefix(b"HTTP/") else {
+        return false;
+    };
+    let mut parts = rest.split(|&c| c == b'.');
+    let major = parts.next().unwrap_or(b"");
+    if major.is_empty() || !major.iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => true,
+        (Some(minor), None) => !minor.is_empty() && minor.iter().all(|c| c.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+/// 版本 token 是否还可能长成合法 HTTP/x.y (分段未到齐)。
+fn http_version_prefix(v: &[u8]) -> bool {
+    if v.len() <= 5 {
+        return b"HTTP/".starts_with(v);
+    }
+    v.starts_with(b"HTTP/")
+        && v[5..]
+            .iter()
+            .all(|&c| c.is_ascii_digit() || c == b'.')
+}
+
+/// h2c (cleartext HTTP/2 prior-knowledge) 连接前奏。
+pub const H2C_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+/// r191: h2c 候选标记。:authority 在 HPACK 帧里, 本解析器
+/// 解不出; parse 返回 NeedMore + 此标记, 明确表示"不可钉
+/// allow"。守护层见到标记 (或 is_h2c_preface) 应继续探针/
+/// 走 IP 兜底, 绝不能当已判放行缓存。标记本身不是域名,
+/// 不会命中名单。
+pub const H2C_PREFACE_MARKER: &str = "h2c-preface.marker.invalid";
+
+pub fn is_h2c_preface(b: &[u8]) -> bool {
+    b.starts_with(H2C_PREFACE)
+}
+
+fn h2c_preface_prefix(b: &[u8]) -> bool {
+    !b.is_empty() && b.len() < H2C_PREFACE.len() && H2C_PREFACE.starts_with(b)
+}
 
 /// Extract the Host header (without port) from an HTTP request
 /// whose headers are contained in `b`.
@@ -74,9 +145,18 @@ pub fn parse_http_hosts_state(b0: &[u8]) -> (Candidates, HttpHostState) {
     let mut b = if truncated { &b0[..MAX_HEAD] } else { b0 };
     let mut cands = Candidates::new();
     for req in 0..4 {
+        // r191 h2c 前奏: 不是 HTTP/1.1 请求 (PRI 方法无 Host,
+        // 旧版读成 None 钉 allow, HPACK 里的 :authority 全漏)。
+        // 返回 NeedMore + 标记候选, 不可钉 allow。
+        if is_h2c_preface(b) || (req == 0 && h2c_preface_prefix(b)) {
+            if is_h2c_preface(b) {
+                cands.add(H2C_PREFACE_MARKER);
+            }
+            return (cands, HttpHostState::NeedMore);
+        }
         // Request line: METHOD SP/HT target [SP/HT HTTP/x.y]
         let mut sp: Option<usize> = None;
-        for i in 0..b.len().min(32) {
+        for i in 0..b.len().min(65) {
             if b[i] == b' ' || b[i] == b'\t' {
                 sp = Some(i);
                 break;
@@ -95,14 +175,10 @@ pub fn parse_http_hosts_state(b0: &[u8]) -> (Candidates, HttpHostState) {
             }
         };
         let method = &b[..sp];
-        let known = match method {
-            b"GET" | b"POST" | b"HEAD" | b"PUT" | b"DELETE" | b"OPTIONS" | b"PATCH"
-            | b"CONNECT" | b"TRACE" => true,
-            _ => HTTP_METHODS.iter().any(|m| equal_fold_bytes(method, m)),
-        };
-        if !known {
+        if !valid_method_token(method) {
             break;
         }
+        let known = known_method(method);
         let mut rest = &b[sp..];
         while !rest.is_empty() && (rest[0] == b' ' || rest[0] == b'\t') {
             rest = &rest[1..];
@@ -119,6 +195,36 @@ pub fn parse_http_hosts_state(b0: &[u8]) -> (Candidates, HttpHostState) {
         }
         let target: &[u8] = match (sep, line_end) {
             (Some(sep), le) if le.is_none() || sep < le.unwrap() => {
+                if !known {
+                    // 表外方法须带合法 HTTP/x.y, 否则不是 HTTP
+                    // (EHLO x / USER x 等同形行)。版本未到齐
+                    // 且还可能长成合法形态时等下一段。
+                    let mut ver = &rest[sep..];
+                    while !ver.is_empty() && (ver[0] == b' ' || ver[0] == b'\t') {
+                        ver = &ver[1..];
+                    }
+                    if let Some(nl) = ver.iter().position(|&c| c == b'\n') {
+                        ver = &ver[..nl];
+                    }
+                    if ver.last() == Some(&b'\r') {
+                        ver = &ver[..ver.len() - 1];
+                    }
+                    let vtok = ver
+                        .split(|&c| c == b' ' || c == b'\t')
+                        .next()
+                        .unwrap_or(b"");
+                    if !valid_http_version(vtok) {
+                        if req == 0
+                            && !truncated
+                            && line_end.is_none()
+                            && http_version_prefix(vtok)
+                        {
+                            return (Candidates::new(), HttpHostState::NeedMore);
+                        }
+                        let st = http_state_of(&cands);
+                        return (cands, st);
+                    }
+                }
                 if req > 0 {
                     // Pipelined: require the version token.
                     let mut ver = &rest[sep..];
@@ -138,14 +244,20 @@ pub fn parse_http_hosts_state(b0: &[u8]) -> (Candidates, HttpHostState) {
                 }
                 &rest[..sep]
             }
-            (_, Some(le)) if req == 0 => {
+            (_, Some(le)) if req == 0 && known => {
                 // r49: HTTP/0.9-style request line (no version).
+                // r191: 表外方法无版本不认 (同形协议太多)。
                 let t = &rest[..le];
                 if t.last() == Some(&b'\r') {
                     &t[..t.len() - 1]
                 } else {
                     t
                 }
+            }
+            (_, Some(_)) if !known => {
+                // 完整请求行但表外方法无版本: 不是 HTTP。
+                let st = http_state_of(&cands);
+                return (cands, st);
             }
             _ => {
                 if req == 0 && !truncated {
@@ -340,25 +452,30 @@ fn atoi_bytes(v: &[u8]) -> i64 {
 }
 
 /// Whether `b` could still grow into an HTTP request line (a
-/// method prefix, or method + partial target with no second
-/// space yet). Anything else is definitively not HTTP.
-/// r49: case-insensitive, matching `parse_http_hosts_state`.
+/// generic token method, complete or still arriving, or the
+/// h2c preface). Anything else is definitively not HTTP.
 pub fn looks_http_prefix(b: &[u8]) -> bool {
     if b.is_empty() || b.len() > 8192 {
         return false;
     }
-    for m in HTTP_METHODS {
-        if b.len() <= m.len() && equal_fold_bytes(b, &m[..b.len()]) {
-            return true;
+    if is_h2c_preface(b) || h2c_preface_prefix(b) {
+        return true;
+    }
+    // r191 通用 token: 首个 SP/HT 前是合法方法 token 即可能
+    // 是 HTTP (表外方法由 parse 的版本校验把关); 还没有
+    // SP/HT 且全是 token 字符 = 方法可能还在分段到达。
+    for (i, &c) in b.iter().enumerate() {
+        if c == b' ' || c == b'\t' {
+            return valid_method_token(&b[..i]);
         }
-        if b.len() > m.len()
-            && (b[m.len()] == b' ' || b[m.len()] == b'\t')
-            && equal_fold_bytes(&b[..m.len()], m)
-        {
-            return true;
+        if !is_token_char(c) {
+            return false;
+        }
+        if i >= 64 {
+            return false;
         }
     }
-    false
+    true
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

@@ -1,0 +1,97 @@
+/* Jetpack Compose LiquidBottomTabs (Kyant0/AndroidLiquidGlass) 复刻，非 Rust。
+   参数对齐上游：bar = vibrancy(saturate 1.5) + blur(8dp) + lens(24dp,24dp) Capsule；
+   indicator = lens(10dp*p,14dp*p,chromaticAberration) + highlight/shadow/innerShadow(8dp*p)，
+   p=按压进度；拖动弹簧 + 速度拉伸由 liquid-tab.js 算。
+   WebView 无 AGSL，折射用 SVG feDisplacementMap(SDF 位移图，JS 生成) 做 backdrop-filter。 */
+.wrap{padding-bottom:calc(112px + env(safe-area-inset-bottom))}
+.navbar{
+  left:50%!important;right:auto!important;
+  transform:translateX(-50%);
+  width:min(532px,calc(100vw - 28px));
+  bottom:calc(12px + env(safe-area-inset-bottom))!important;
+  height:64px;padding:4px!important;
+  border:0!important;border-radius:999px;
+  background:color-mix(in srgb,var(--nav) 34%,transparent)!important;
+  -webkit-backdrop-filter:saturate(150%) blur(8px);
+  backdrop-filter:saturate(150%) blur(8px);
+  box-shadow:
+    0 14px 34px rgba(0,0,0,.20),0 3px 10px rgba(0,0,0,.12),
+    inset 0 1px 0 rgba(255,255,255,.55),inset 0 -1px 0 rgba(255,255,255,.16),
+    inset 1px 0 0 rgba(255,255,255,.28),inset -1px 0 0 rgba(255,255,255,.28);
+  touch-action:none;-webkit-user-select:none;user-select:none;
+  -webkit-tap-highlight-color:transparent;isolation:isolate;overflow:visible;
+}
+.navbar.lq-refract{
+  -webkit-backdrop-filter:url(#nora-lq-bar) saturate(150%) blur(8px);
+  backdrop-filter:url(#nora-lq-bar) saturate(150%) blur(8px);
+}
+/* 顶缘高光弧：Highlight.Default 的角度衰减描边近似 */
+.navbar::before{
+  content:"";position:absolute;inset:0;border-radius:999px;pointer-events:none;z-index:3;
+  background:linear-gradient(180deg,rgba(255,255,255,.50),rgba(255,255,255,.06) 42%,rgba(255,255,255,0) 62%,rgba(255,255,255,.14));
+  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+  -webkit-mask-composite:xor;mask-composite:exclude;padding:1px;
+}
+.app[data-theme-mode="dark"] .navbar,.app[data-theme-mode="oled"] .navbar{
+  background:color-mix(in srgb,var(--nav) 42%,transparent)!important;
+  box-shadow:
+    0 14px 34px rgba(0,0,0,.45),0 3px 10px rgba(0,0,0,.30),
+    inset 0 1px 0 rgba(255,255,255,.28),inset 0 -1px 0 rgba(255,255,255,.08),
+    inset 1px 0 0 rgba(255,255,255,.14),inset -1px 0 0 rgba(255,255,255,.14);
+}
+@media (prefers-color-scheme:dark){
+  .app[data-theme-mode="auto"] .navbar{
+    background:color-mix(in srgb,var(--nav) 42%,transparent)!important;
+    box-shadow:0 14px 34px rgba(0,0,0,.45),0 3px 10px rgba(0,0,0,.30),
+      inset 0 1px 0 rgba(255,255,255,.28),inset 0 -1px 0 rgba(255,255,255,.08),
+      inset 1px 0 0 rgba(255,255,255,.14),inset -1px 0 0 rgba(255,255,255,.14);
+  }
+}
+/* 移动透镜 indicator */
+.nav-lens{
+  position:absolute;top:4px;bottom:4px;left:4px;z-index:1;pointer-events:none;
+  width:calc((100% - 8px)/4);border-radius:999px;
+  background:rgba(255,255,255,.20);
+  -webkit-backdrop-filter:saturate(180%) brightness(1.10) blur(1px);
+  backdrop-filter:saturate(180%) brightness(1.10) blur(1px);
+  box-shadow:
+    0 6px 18px rgba(0,0,0,.16),0 1px 4px rgba(0,0,0,.10),
+    inset 0 1px 0 rgba(255,255,255,.75),inset 0 -1px 0 rgba(255,255,255,.30),
+    inset 1px 0 0 rgba(255,255,255,.45),inset -1px 0 0 rgba(255,255,255,.45),
+    inset 0 0 0 1px rgba(255,255,255,.22);
+  transform-origin:center;will-change:transform;
+}
+.navbar.lq-refract .nav-lens{
+  -webkit-backdrop-filter:url(#nora-lq-lens) saturate(180%) brightness(1.10);
+  backdrop-filter:url(#nora-lq-lens) saturate(180%) brightness(1.10);
+}
+.nav-lens::before{ /* 按压时的内阴影 + 色散边缘，强度随 --lq-p */
+  content:"";position:absolute;inset:0;border-radius:999px;
+  box-shadow:
+    inset 0 calc(8px*var(--lq-p,0)) calc(14px*var(--lq-p,0)) rgba(0,0,0,calc(.14*var(--lq-p,0))),
+    inset calc(2.5px*var(--lq-p,0)) 0 calc(3px*var(--lq-p,0)) rgba(255,60,60,calc(.35*var(--lq-p,0))),
+    inset calc(-2.5px*var(--lq-p,0)) 0 calc(3px*var(--lq-p,0)) rgba(60,120,255,calc(.35*var(--lq-p,0)));
+}
+.nav-lens::after{ /* InteractiveHighlight：按压点光斑 */
+  content:"";position:absolute;inset:0;border-radius:999px;opacity:var(--lq-p,0);
+  background:radial-gradient(circle at var(--lq-hx,50%) 0%,rgba(255,255,255,.65),rgba(255,255,255,0) 62%);
+}
+.app[data-theme-mode="dark"] .nav-lens,.app[data-theme-mode="oled"] .nav-lens{
+  background:rgba(255,255,255,.13);
+  box-shadow:0 6px 18px rgba(0,0,0,.40),0 1px 4px rgba(0,0,0,.25),
+    inset 0 1px 0 rgba(255,255,255,.42),inset 0 -1px 0 rgba(255,255,255,.16),
+    inset 1px 0 0 rgba(255,255,255,.24),inset -1px 0 0 rgba(255,255,255,.24),
+    inset 0 0 0 1px rgba(255,255,255,.14);
+}
+@media (prefers-color-scheme:dark){
+  .app[data-theme-mode="auto"] .nav-lens{background:rgba(255,255,255,.13)}
+}
+.nav-btn{
+  position:relative;z-index:2;border-radius:999px;padding:0!important;
+  justify-content:center;gap:1px;
+  color:color-mix(in srgb,var(--accent) calc(var(--lq-a,0)*100%),var(--faint))!important;
+}
+.nav-btn svg{width:24px;height:24px;transform:scale(calc(1 + .10*var(--lq-a,0)))}
+.nav-btn span{font-size:11px;line-height:1.15;transform:scale(calc(1 + .05*var(--lq-a,0)))}
+.navbar .nav-btn.on{color:var(--accent)}
+.toast{bottom:calc(92px + env(safe-area-inset-bottom))}

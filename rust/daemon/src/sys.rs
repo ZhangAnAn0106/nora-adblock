@@ -31,6 +31,7 @@ pub const SO_ERROR: c_int = 4;
 pub const SO_RCVBUF: c_int = 8;
 pub const SO_SNDBUF: c_int = 7;
 pub const SO_MARK: c_int = 36;
+pub const SO_BINDTODEVICE: c_int = 25;
 pub const SO_RCVTIMEO: c_int = 20;
 pub const SO_SNDTIMEO: c_int = 21;
 
@@ -70,6 +71,7 @@ pub const SIGTERM: c_int = 15;
 pub const SIGCHLD: c_int = 17;
 
 pub const POLLIN: i16 = 0x1;
+pub const POLLOUT: i16 = 0x4;
 pub const POLLERR: i16 = 0x8;
 pub const POLLHUP: i16 = 0x10;
 
@@ -84,8 +86,11 @@ pub const EBADF: i32 = 9;
 pub const EAGAIN: i32 = 11;
 pub const ENOMEM: i32 = 12;
 pub const EACCES: i32 = 13;
+pub const EBUSY: i32 = 16;
 pub const EEXIST: i32 = 17;
+pub const ENODEV: i32 = 19;
 pub const EINVAL: i32 = 22;
+pub const EOPNOTSUPP: i32 = 95;
 pub const ENOBUFS: i32 = 105;
 pub const EISCONN: i32 = 106;
 pub const ENOTCONN: i32 = 107;
@@ -166,6 +171,29 @@ extern "C" {
     pub fn umask(mask: u32) -> u32;
     pub fn prctl(option: c_int, ...) -> c_int;
     pub fn getrandom(buf: *mut u8, len: usize, flags: c_uint) -> isize;
+}
+
+/// r154: 后台重活降优先级（nice 10 + IO idle），子进程继承。
+/// refresh worker 拉起 builder 前调用，防建表扫描抢前台 CPU/IO。
+/// ioprio_set 号按架构：arm64=30 x86_64=251 arm=314；未知架构只 nice。
+pub fn lower_priority() {
+    extern "C" {
+        fn setpriority(which: c_int, who: c_int, prio: c_int) -> c_int;
+    }
+    unsafe {
+        setpriority(0, 0, 10); // PRIO_PROCESS
+        #[cfg(target_arch = "aarch64")]
+        let nr: c_long = 30;
+        #[cfg(target_arch = "x86_64")]
+        let nr: c_long = 251;
+        #[cfg(target_arch = "arm")]
+        let nr: c_long = 314;
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "arm"))]
+        {
+            // IOPRIO_WHO_PROCESS=1, class idle=3 <<13
+            syscall(nr, 1 as c_long, 0 as c_long, (3 << 13) as c_long);
+        }
+    }
 }
 
 pub fn errno() -> i32 {

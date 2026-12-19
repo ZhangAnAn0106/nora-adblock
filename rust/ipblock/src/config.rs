@@ -17,18 +17,24 @@ pub struct Config {
     pub concurrency: i64,
     pub allow_max: i64,
     pub interval_h: i64,
+    /// r171: 批量大面积失败后的换通道重试轮数 (0=不重试)。
+    pub retry_rounds: i64,
+    /// r171: 每轮重试前短间隔秒数 (恢复窗口, 非等 2h 周期)。
+    pub retry_sleep_s: i64,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
             upstreams: vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()],
-            ttl_min: 900, // fix55-taskB
+            ttl_min: 7200, // r154: 覆盖 2h 刷新间隔
             ttl_max: 86400,
             budget_s: 240,  // fix54r37
             concurrency: 96, // fix54r37
             allow_max: 6000, // fix55-taskB
             interval_h: 2,  // fix55-taskB
+            retry_rounds: 2,   // r171
+            retry_sleep_s: 10, // r171
         }
     }
 }
@@ -64,8 +70,12 @@ pub fn load_config(data_dir: &Path) -> Config {
     if let Some(v) = config_int(&kv, "IPBLOCK_TTL_MAX") {
         cfg.ttl_max = v;
     }
-    if cfg.ttl_min < 300 {
-        cfg.ttl_min = 300; // fix54r33
+    // r154: ttl_min 下限 7200（=刷新间隔）。旧下限 300/默认 900，
+    // 正条目 15 分钟过期，2 小时一轮 refresh 时缓存命中≈0，
+    // 每轮从零扫 15 万域名必然耗尽预算。拉长后覆盖多轮累积；
+    // stale 条目本就保留 24h 进清单，拦截口径不变。
+    if cfg.ttl_min < 7200 {
+        cfg.ttl_min = 7200;
     }
     if cfg.ttl_max < 86400 {
         cfg.ttl_max = 86400;
@@ -96,6 +106,12 @@ pub fn load_config(data_dir: &Path) -> Config {
         if v >= 0 {
             cfg.interval_h = v;
         }
+    }
+    if let Some(v) = config_int(&kv, "IPBLOCK_RETRY_ROUNDS") {
+        cfg.retry_rounds = v.clamp(0, 4);
+    }
+    if let Some(v) = config_int(&kv, "IPBLOCK_RETRY_SLEEP_S") {
+        cfg.retry_sleep_s = v.clamp(0, 120);
     }
 
     // fix54r16: env overrides (script egress check / budget / concurrency).
@@ -220,7 +236,7 @@ mod tests {
         .unwrap();
         let cfg = load_config(&d);
         assert_eq!(cfg.upstreams, vec!["127.0.0.1:5353".to_string()]);
-        assert_eq!(cfg.ttl_min, 300);
+        assert_eq!(cfg.ttl_min, 7200);
         assert_eq!(cfg.ttl_max, 86400);
 
         std::fs::write(
@@ -244,9 +260,32 @@ mod tests {
         let cfg = load_config(&d);
         std::env::remove_var("IPBLOCK_BUDGET_S");
         assert_eq!(cfg.budget_s, 240);
-        assert_eq!(cfg.ttl_min, 900);
+        assert_eq!(cfg.ttl_min, 7200);
         assert_eq!(cfg.allow_max, 6000);
         assert_eq!(cfg.interval_h, 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn retry_config_defaults_and_clamps() {
+        let d = temp_dir("retry");
+        std::fs::write(d.join("config"), "IPBLOCK_BUDGET_S=60\n").unwrap();
+        let cfg = load_config(&d);
+        assert_eq!((cfg.retry_rounds, cfg.retry_sleep_s), (2, 10));
+        std::fs::write(
+            d.join("config"),
+            "IPBLOCK_RETRY_ROUNDS=99\nIPBLOCK_RETRY_SLEEP_S=0\n",
+        )
+        .unwrap();
+        let cfg = load_config(&d);
+        assert_eq!((cfg.retry_rounds, cfg.retry_sleep_s), (4, 0));
+        std::fs::write(
+            d.join("config"),
+            "IPBLOCK_RETRY_ROUNDS=0\nIPBLOCK_RETRY_SLEEP_S=9999\n",
+        )
+        .unwrap();
+        let cfg = load_config(&d);
+        assert_eq!((cfg.retry_rounds, cfg.retry_sleep_s), (0, 120));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -85,7 +85,8 @@ pub fn log_msg(msg: String) {
     };
     let _ = writeln!(std::io::stderr(), "nora-adblockd: {msg}");
     let _guard = LOG_MU.lock().unwrap_or_else(|e| e.into_inner());
-    let path = crate::paths::data_dir().join("daemon.log");
+    let path = crate::paths::data_dir().join("log/daemon.log");
+    crate::paths::ensure_parent(&path);
     rotate_if_large(&path, MAX_LOG_BYTES);
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(&path) {
         let _ = writeln!(f, "{} {}", format_log_timestamp(crate::sys::now_unix()), msg);

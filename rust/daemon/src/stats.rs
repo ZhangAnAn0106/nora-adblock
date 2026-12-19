@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const MAX_COUNT_DOMAINS: usize = 500;
-const STATS_FLUSH_INTERVAL_SECS: i64 = 10;
+const STATS_FLUSH_INTERVAL_SECS: i64 = 20;
 const OBSERVE_MAX_KEYS: usize = 20000;
 const PENDING_MAX_KEYS: usize = 5000;
 
@@ -166,7 +166,7 @@ impl BlockLog {
     }
 
     fn load_stats(&self) {
-        let Ok(body) = std::fs::read(self.dir.join("blocked_stats")) else {
+        let Ok(body) = std::fs::read(self.dir.join("run/blocked_stats")) else {
             return;
         };
         let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -253,7 +253,7 @@ impl BlockLog {
 
     fn load_hour_stats(&self) {
         let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(body) = std::fs::read(self.dir.join("hour_stats.tsv")) {
+        if let Ok(body) = std::fs::read(self.dir.join("run/hour_stats.tsv")) {
             let cutoff = (crate::sys::now_unix() - 8 * 86400).div_euclid(3600);
             for raw in String::from_utf8_lossy(&body).lines() {
                 let parts: Vec<&str> = raw.trim().split('\t').collect();
@@ -320,13 +320,34 @@ impl BlockLog {
                 if !g.counts.contains_key(domain) && g.counts.len() >= MAX_COUNT_DOMAINS {
                     evict_min_locked(&mut g);
                 }
-                *g.counts.entry(domain.to_string()).or_insert(0) += 1;
-                g.last_seen.insert(domain.to_string(), now);
+                // r154: 已有键走 get_mut 免 String 分配（热路径）
+                match g.counts.get_mut(domain) {
+                    Some(n) => *n += 1,
+                    None => {
+                        g.counts.insert(domain.to_string(), 1);
+                    }
+                }
+                match g.last_seen.get_mut(domain) {
+                    Some(ts) => *ts = now,
+                    None => {
+                        g.last_seen.insert(domain.to_string(), now);
+                    }
+                }
                 if uid != 0 {
-                    g.last_uid.insert(domain.to_string(), uid);
+                    match g.last_uid.get_mut(domain) {
+                        Some(u) => *u = uid,
+                        None => {
+                            g.last_uid.insert(domain.to_string(), uid);
+                        }
+                    }
                 }
                 if g.pending.contains_key(domain) || g.pending.len() < PENDING_MAX_KEYS {
-                    *g.pending.entry(domain.to_string()).or_insert(0) += 1;
+                    match g.pending.get_mut(domain) {
+                        Some(n) => *n += 1,
+                        None => {
+                            g.pending.insert(domain.to_string(), 1);
+                        }
+                    }
                 }
                 g.total += 1;
                 if g.observe_on {
@@ -414,7 +435,7 @@ impl BlockLog {
         if pending.is_empty() || !crate::log::logging_on() {
             return;
         }
-        let path = self.dir.join("blocked.log");
+        let path = self.dir.join("log/blocked.log");
         crate::log::rotate_if_large(&path, crate::log::MAX_LOG_BYTES);
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(&path) {
             let mut domains: Vec<&String> = pending.keys().collect();
@@ -458,7 +479,7 @@ impl BlockLog {
         for (d, n, last) in entries {
             sb.push_str(&format!("{d} {n} {last} {}\n", last_uid.get(d).copied().unwrap_or(0)));
         }
-        let _ = crate::util::write_file_atomic(&self.dir.join("blocked_stats"), sb.as_bytes());
+        let _ = crate::util::write_file_atomic(&self.dir.join("run/blocked_stats"), sb.as_bytes());
     }
 
     fn write_hour_stats(&self, hour_stats: &HashMap<i64, [i64; 2]>) {
@@ -468,13 +489,16 @@ impl BlockLog {
         for ep in eps {
             sb.push_str(&format!("{ep}\t{}\t{}\n", hour_stats[&ep][0], hour_stats[&ep][1]));
         }
-        let _ = crate::util::write_file_atomic(&self.dir.join("hour_stats.tsv"), sb.as_bytes());
+        let _ = crate::util::write_file_atomic(&self.dir.join("run/hour_stats.tsv"), sb.as_bytes());
     }
 
     pub fn flush_observe_if_due(self: &Arc<Self>) {
         let due = {
             let g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-            g.observe_on && crate::sys::now_unix() - g.last_observe_flush_unix >= 300
+            // r116: 有增量 60s 即落盘（旧 300s，开机首轮 delta 空
+            // 后要等满 5 分钟，observe_rows 长时间假 0）
+            g.observe_on && !g.observe.is_empty()
+                && crate::sys::now_unix() - g.last_observe_flush_unix >= 15
         };
         if due {
             self.flush_observe();
@@ -494,7 +518,7 @@ impl BlockLog {
         if delta.is_empty() {
             return;
         }
-        let path = self.dir.join("block_observe.tsv");
+        let path = self.dir.join("run/block_observe.tsv");
         let mut merged: HashMap<ObserveKey, i64> = HashMap::new();
         if let Ok(body) = std::fs::read(&path) {
             for raw in String::from_utf8_lossy(&body).lines() {
@@ -595,6 +619,10 @@ impl BlockLog {
     }
 
     /// (day, total, unique) snapshot for diagnostics.
+    /// r220: 累计判定数 (apply 避高峰速率采样用, 只在 tick 读)。
+    pub fn judged_total(&self) -> i64 {
+        self.mu.lock().unwrap_or_else(|e| e.into_inner()).judged
+    }
     pub fn snapshot(&self) -> (String, i64, usize) {
         let g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         (g.day.clone(), g.total, g.counts.len())

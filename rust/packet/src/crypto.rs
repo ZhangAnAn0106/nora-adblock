@@ -17,25 +17,47 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+/// r207: SHA-256 去 Vec 分配。调用方总长有界 (HMAC 内层
+/// 64+info/ikm、外层 96、DCID 派生均 <200B), <=1024B 走栈
+/// 缓冲零分配; 超界回退旧 Vec 路 (正确性不变, 只是慢)。
+const SHA256_STACK_CAP: usize = 1024;
+
 pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
     let total: usize = parts.iter().map(|p| p.len()).sum();
-    // Materialise message + padding. Callers hash at most a few
-    // hundred bytes (HMAC blocks / DCID), so this stays tiny.
-    let mut msg = Vec::with_capacity(total + 72);
+    let bitlen = (total as u64).wrapping_mul(8);
+    // padded 长度: total + 1 (0x80) + 补零 + 8 (bitlen), 64 对齐
+    let padded = (total + 72) / 64 * 64;
+    if total <= SHA256_STACK_CAP {
+        let mut msg = [0u8; SHA256_STACK_CAP + 72];
+        let mut off = 0usize;
+        for p in parts {
+            msg[off..off + p.len()].copy_from_slice(p);
+            off += p.len();
+        }
+        msg[total] = 0x80;
+        // 其余补零区栈数组已清零
+        msg[padded - 8..padded].copy_from_slice(&bitlen.to_be_bytes());
+        return sha256_padded(&msg[..padded]);
+    }
+    let mut msg = Vec::with_capacity(padded);
     for p in parts {
         msg.extend_from_slice(p);
     }
-    let bitlen = (total as u64).wrapping_mul(8);
     msg.push(0x80);
     while msg.len() % 64 != 56 {
         msg.push(0);
     }
     msg.extend_from_slice(&bitlen.to_be_bytes());
+    sha256_padded(&msg)
+}
 
+/// 压缩已填充消息 (长度须为 64 倍数)。
+fn sha256_padded(msg: &[u8]) -> [u8; 32] {
+    debug_assert!(msg.len() % 64 == 0);
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
     let mut w = [0u32; 64];
     for block in msg.chunks_exact(64) {
         for i in 0..16 {
@@ -102,10 +124,19 @@ pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
         ipad[i] = k[i] ^ 0x36;
         opad[i] = k[i] ^ 0x5c;
     }
-    let mut inner_parts: Vec<&[u8]> = Vec::with_capacity(parts.len() + 1);
-    inner_parts.push(&ipad);
-    inner_parts.extend_from_slice(parts);
-    let inner = sha256(&inner_parts);
+    // r207: inner parts 栈数组, 不再 Vec 分配 (调用方 parts<=2;
+    // 超 7 回退 Vec 保正确)。
+    let inner = if parts.len() <= 7 {
+        let mut inner_parts: [&[u8]; 8] = [&[]; 8];
+        inner_parts[0] = &ipad;
+        inner_parts[1..1 + parts.len()].copy_from_slice(parts);
+        sha256(&inner_parts[..1 + parts.len()])
+    } else {
+        let mut inner_parts: Vec<&[u8]> = Vec::with_capacity(parts.len() + 1);
+        inner_parts.push(&ipad);
+        inner_parts.extend_from_slice(parts);
+        sha256(&inner_parts)
+    };
     sha256(&[&opad, &inner])
 }
 
@@ -130,40 +161,46 @@ pub(crate) fn hkdf_expand_label(secret: &[u8], label: &str, length: usize) -> [u
 
 // ---------- AES-128 encrypt (FIPS 197) ----------
 
-fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+// r201: 表版密码学 (旧版每字节现算 GF 逆元, QUIC 判定 5ms+)。
+// Initial 密钥由公开 DCID 派生, 查表侧信道无保密需求。
+const fn gf_mul_c(mut a: u8, mut b: u8) -> u8 {
     let mut r = 0u8;
     while b != 0 {
-        if b & 1 != 0 {
-            r ^= a;
-        }
+        if b & 1 != 0 { r ^= a; }
         let hi = a & 0x80;
         a <<= 1;
-        if hi != 0 {
-            a ^= 0x1b;
-        }
+        if hi != 0 { a ^= 0x1b; }
         b >>= 1;
     }
     r
 }
-
-fn sbox(x: u8) -> u8 {
-    // Multiplicative inverse in GF(2^8) via x^254, then affine map.
-    let inv = if x == 0 {
-        0
-    } else {
-        let mut r = 1u8;
-        let mut base = x;
-        let mut e = 254u16;
-        while e > 0 {
-            if e & 1 != 0 {
-                r = gf_mul(r, base);
+const fn build_sbox() -> [u8; 256] {
+    let mut t = [0u8; 256];
+    let mut x = 0usize;
+    while x < 256 {
+        let inv = if x == 0 { 0 } else {
+            let mut r = 1u8;
+            let mut base = x as u8;
+            let mut e = 254u16;
+            while e > 0 {
+                if e & 1 != 0 { r = gf_mul_c(r, base); }
+                base = gf_mul_c(base, base);
+                e >>= 1;
             }
-            base = gf_mul(base, base);
-            e >>= 1;
-        }
-        r
-    };
-    inv ^ inv.rotate_left(1) ^ inv.rotate_left(2) ^ inv.rotate_left(3) ^ inv.rotate_left(4) ^ 0x63
+            r
+        };
+        t[x] = inv ^ inv.rotate_left(1) ^ inv.rotate_left(2)
+            ^ inv.rotate_left(3) ^ inv.rotate_left(4) ^ 0x63;
+        x += 1;
+    }
+    t
+}
+const SBOX: [u8; 256] = build_sbox();
+#[inline]
+fn sbox(x: u8) -> u8 { SBOX[x as usize] }
+#[inline]
+fn xtime(x: u8) -> u8 {
+    (x << 1) ^ if x & 0x80 != 0 { 0x1b } else { 0 }
 }
 
 pub(crate) struct Aes128 {
@@ -216,13 +253,14 @@ impl Aes128 {
                     s[col * 4 + row] = t[((col + row) % 4) * 4 + row];
                 }
             }
-            // MixColumns.
+            // MixColumns (xtime 特化 x2/x3)。
             for col in 0..4 {
                 let a = [s[col * 4], s[col * 4 + 1], s[col * 4 + 2], s[col * 4 + 3]];
-                s[col * 4] = gf_mul(a[0], 2) ^ gf_mul(a[1], 3) ^ a[2] ^ a[3];
-                s[col * 4 + 1] = a[0] ^ gf_mul(a[1], 2) ^ gf_mul(a[2], 3) ^ a[3];
-                s[col * 4 + 2] = a[0] ^ a[1] ^ gf_mul(a[2], 2) ^ gf_mul(a[3], 3);
-                s[col * 4 + 3] = gf_mul(a[0], 3) ^ a[1] ^ a[2] ^ gf_mul(a[3], 2);
+                let x = [xtime(a[0]), xtime(a[1]), xtime(a[2]), xtime(a[3])];
+                s[col * 4] = x[0] ^ (x[1] ^ a[1]) ^ a[2] ^ a[3];
+                s[col * 4 + 1] = a[0] ^ x[1] ^ (x[2] ^ a[2]) ^ a[3];
+                s[col * 4 + 2] = a[0] ^ a[1] ^ x[2] ^ (x[3] ^ a[3]);
+                s[col * 4 + 3] = (x[0] ^ a[0]) ^ a[1] ^ a[2] ^ x[3];
             }
             add_rk(&mut s, &self.round_keys[round]);
         }
@@ -242,53 +280,97 @@ impl Aes128 {
 
 // ---------- AES-128-GCM decrypt (NIST SP 800-38D) ----------
 
-/// GHASH multiplication in GF(2^128) with the GCM polynomial.
-fn ghash_mul(x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
-    // Bit-reflected algorithm (SP 800-38D §6.3, Algorithm 1).
-    let mut z = [0u8; 16];
-    let mut v = *y;
-    for i in 0..128 {
-        if (x[i / 8] >> (7 - (i % 8))) & 1 != 0 {
-            for j in 0..16 {
-                z[j] ^= v[j];
+/// r207: GHASH 4-bit nibble 表 (旧版每块 128 步逐位乘,
+/// QUIC avg 3185us 主因之一)。GCM 表示下乘 x = 右移 1 +
+/// lsb 时异或 R (SP 800-38D Algorithm 1); x 的 MSB 起第 i
+/// 位对应 x^i。按 nibble 分组: X = sum_k n_k(x)*x^(4k)
+/// (n_k 为第 k 个 nibble, k=0 最靠 MSB), Horner 自末
+/// nibble 起 z = z*x^4 ^ (n_k(x)*H)。每 H 预计算 16 项
+/// T[n] = n(x)*H 一次, 全报文所有块共用; z*x^4 用常数
+/// 修正表 C4 (低 4 位的约化, GF 线性: shr4(v) =
+/// (v>>4) ^ C4[v&15])。每块 32 步查表代替 128 步逐位。
+const GHASH_R: u128 = 0xe1000000000000000000000000000000u128;
+
+#[inline]
+fn ghash_shr1(v: u128) -> u128 {
+    // 无分支: lsb=1 时 mask 全 1 异或 R
+    let mask = 0u128.wrapping_sub(v & 1);
+    (v >> 1) ^ (GHASH_R & mask)
+}
+
+const fn build_ghash_c4() -> [u128; 16] {
+    let mut t = [0u128; 16];
+    let mut m = 0usize;
+    while m < 16 {
+        let mut v = m as u128;
+        let mut i = 0;
+        while i < 4 {
+            let lsb = v & 1;
+            v >>= 1;
+            if lsb != 0 {
+                v ^= GHASH_R;
             }
+            i += 1;
         }
-        let lsb = v[15] & 1;
-        // v >>= 1 as a 128-bit big-endian integer.
-        let mut carry = 0u8;
-        for b in v.iter_mut() {
-            let next = *b & 1;
-            *b = (*b >> 1) | (carry << 7);
-            carry = next;
-        }
-        if lsb != 0 {
-            v[0] ^= 0xe1;
-        }
+        t[m] = v;
+        m += 1;
     }
-    z
+    t
+}
+const GHASH_C4: [u128; 16] = build_ghash_c4();
+
+struct GhashTable {
+    t: [u128; 16],
+}
+
+impl GhashTable {
+    fn new(h: &[u8; 16]) -> Self {
+        let hv = u128::from_be_bytes(*h);
+        // hs[j] = H*x^j, j=0..3; nibble 位 (8>>j) 对应 x^j
+        let mut hs = [0u128; 4];
+        hs[0] = hv;
+        for j in 1..4 {
+            hs[j] = ghash_shr1(hs[j - 1]);
+        }
+        let mut t = [0u128; 16];
+        for (n, e) in t.iter_mut().enumerate() {
+            let mut v = 0u128;
+            for j in 0..4 {
+                if n & (8 >> j) != 0 {
+                    v ^= hs[j];
+                }
+            }
+            *e = v;
+        }
+        GhashTable { t }
+    }
+
+    #[inline]
+    fn mul(&self, x: u128) -> u128 {
+        let mut z: u128 = 0;
+        // k=31 (最靠 LSB 的 nibble) -> 0, Horner 见上注释
+        for k in (0..32).rev() {
+            let nib = ((x >> (124 - 4 * k)) & 0xf) as usize;
+            z = (z >> 4) ^ GHASH_C4[(z & 0xf) as usize] ^ self.t[nib];
+        }
+        z
+    }
 }
 
 fn ghash(h: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let mut y = [0u8; 16];
-    let absorb = |data: &[u8], y: &mut [u8; 16]| {
+    let table = GhashTable::new(h);
+    let mut y: u128 = 0;
+    let absorb = |data: &[u8], y: &mut u128| {
         for chunk in data.chunks(16) {
             let mut block = [0u8; 16];
             block[..chunk.len()].copy_from_slice(chunk);
-            for i in 0..16 {
-                y[i] ^= block[i];
-            }
-            *y = ghash_mul(y, h);
+            *y = table.mul(*y ^ u128::from_be_bytes(block));
         }
     };
     absorb(aad, &mut y);
     absorb(ciphertext, &mut y);
-    let mut len_block = [0u8; 16];
-    len_block[0..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
-    len_block[8..16].copy_from_slice(&((ciphertext.len() as u64) * 8).to_be_bytes());
-    for i in 0..16 {
-        y[i] ^= len_block[i];
-    }
-    ghash_mul(&y, h)
+    let len_block = ((aad.len() as u128) * 8) << 64 | (ciphertext.len() as u128) * 8;
+    table.mul(y ^ len_block).to_be_bytes()
 }
 
 /// Decrypt + verify AES-128-GCM. `sealed` is ciphertext||tag(16),
@@ -356,6 +438,74 @@ mod tests {
             hex(&sha256(&[b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"])),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn sha256_stack_boundaries_and_fallback() {
+        // r207: 栈路边界 (55/56 填充跨块、1024 上限) 与
+        // 超界 Vec 回退路, 分片与整段结果一致。
+        let mut seed = 0x12345678u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        for total in [0usize, 1, 55, 56, 57, 63, 64, 65, 119, 120, 1023, 1024, 1025, 2048] {
+            let msg: Vec<u8> = (0..total).map(|_| rnd()).collect();
+            let whole = sha256(&[&msg]);
+            let mid = total / 2;
+            assert_eq!(sha256(&[&msg[..mid], &msg[mid..]]), whole, "total={total}");
+            assert_eq!(sha256(&[&msg[..], b"", b""]), whole, "total={total}");
+        }
+        // FIPS 180-4: 1,000,000 x 'a' (走超界回退路)
+        assert_eq!(
+            hex(&sha256(&[&vec![b'a'; 1_000_000]])),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn ghash_table_equiv_bitwise() {
+        // r207: 4-bit 表与 SP 800-38D Algorithm 1 逐位参考等价。
+        fn mul_ref(x: u128, y: u128) -> u128 {
+            let mut v = y;
+            let mut z: u128 = 0;
+            for i in 0..128 {
+                if (x >> (127 - i)) & 1 != 0 {
+                    z ^= v;
+                }
+                let lsb = v & 1;
+                v >>= 1;
+                if lsb != 0 {
+                    v ^= GHASH_R;
+                }
+            }
+            z
+        }
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rnd128 = move || {
+            let mut v: u128 = 0;
+            for _ in 0..2 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                v = (v << 64) | seed as u128;
+            }
+            v
+        };
+        for _ in 0..200 {
+            let h = rnd128();
+            let table = GhashTable::new(&h.to_be_bytes());
+            for _ in 0..20 {
+                let x = rnd128();
+                assert_eq!(table.mul(x), mul_ref(x, h), "x={x:032x} h={h:032x}");
+            }
+        }
+        // 退化值: H=0 / x=0 / x=MSB (x^0=1 => 结果=H)
+        let h = rnd128();
+        let table = GhashTable::new(&h.to_be_bytes());
+        assert_eq!(table.mul(0), 0);
+        assert_eq!(table.mul(1u128 << 127), h);
+        assert_eq!(GhashTable::new(&[0u8; 16]).mul(rnd128()), 0);
     }
 
     #[test]

@@ -241,9 +241,13 @@ fn ip_verdict_and_ech_fallback() {
     let e = engine();
     let sw = Switches { sni_filter: true, doh_filter: false, dot_filter: false };
     let sync = AppAllowSync::new();
-    let ip: IpAddr = "203.0.113.7".parse().unwrap();
+    let ip: IpAddr = "203.0.114.7".parse().unwrap();
     let mut c = IpVerdictCache::new();
-    c.learn(ip, "ads.example.com", true, false, NOW);
+    assert!(c.learn(ip, "ads.example.com", true, false, NOW));
+    // r166: 同条目重复学习 noop
+    assert!(c.learn_noop(ip, "ads.example.com", true, false, NOW));
+    assert!(!c.learn(ip, "ads.example.com", true, false, NOW));
+    assert!(!c.learn_noop(ip, "other.example.com", true, false, NOW));
     assert_eq!(c.lookup(ip, NOW), Some("ads.example.com"));
     assert_eq!(e.ech_fallback_blocked(&c, ip, 443, sw, &sync, NOW), Some("ads.example.com"));
     assert_eq!(e.ech_fallback_blocked(&c, ip, 80, sw, &sync, NOW), None); // plain HTTP no
@@ -252,7 +256,7 @@ fn ip_verdict_and_ech_fallback() {
     c.learn(ip, "good.example.org", false, true, NOW);
     assert_eq!(c.lookup(ip, NOW), None);
     // shared CDN: 3 ordinary suffixes -> veto
-    let ip2: IpAddr = "203.0.113.8".parse().unwrap();
+    let ip2: IpAddr = "203.0.114.8".parse().unwrap();
     let mut c2 = IpVerdictCache::new();
     c2.learn(ip2, "ads.example.com", true, false, NOW);
     for d in ["a.one.org", "b.two.org", "c.three.org"] {
@@ -290,4 +294,62 @@ fn temp_allow_parse() {
     let m = parse_temp_allow(&format!("a.example.com {}\nb.example.com {}\nbad\n", NOW + 60, NOW - 1), NOW);
     assert_eq!(m.len(), 1);
     assert!(m.contains_key("a.example.com"));
+    // 补漏: 单标签/非法域名拒收 (com 入表后缀放行整棵 TLD)。
+    let m = parse_temp_allow(
+        &format!(
+            "com {}\nlocalhost {}\n-bad.example.com {}\nunder_score.example.com {}\nok.example.com {}\n",
+            NOW + 60, NOW + 60, NOW + 60, NOW + 60, NOW + 60
+        ),
+        NOW,
+    );
+    assert_eq!(m.len(), 1);
+    assert!(m.contains_key("ok.example.com"));
+}
+
+#[test]
+fn adguard_exception_domain_modifier_dropped() {
+    // 补漏: @@ 例外行带 domain= 是作用域放行, 入表变全局
+    // 放行故整行丢; 无 domain= 例外与 block 行不变。
+    let w = parse_list_text(
+        "@@||scoped.example.com^$domain=site.example.com\n@@||plain.example.com^$third-party\n||block.example.com^$domain=site.example.com\n",
+        ListOptions::default(),
+    );
+    assert!(!w.set.matches("scoped.example.com"));
+    assert!(w.set.matches("plain.example.com"));
+    assert!(w.set.matches("block.example.com"));
+    assert!(adguard_exception_scoped("@@||a.example.com^$important,domain=x.example.com"));
+    assert!(!adguard_exception_scoped("@@||a.example.com^$third-party"));
+    assert!(!adguard_exception_scoped("||a.example.com^$domain=x.example.com"));
+}
+
+#[test]
+fn ech_public_subdomain_and_unicode_r191() {
+    let sw = Switches { sni_filter: true, doh_filter: true, dot_filter: true };
+    let sync = AppAllowSync::new();
+    let mut e = engine();
+    e.block.add("cloudflare-ech.com");
+    // 公开名子域豁免 (大小写/尾点不敏感), 后缀冒充不豁免
+    assert!(is_ech_public_name("cloudflare-ech.com"));
+    assert!(is_ech_public_name("x.y.cloudflare-ech.com"));
+    assert!(is_ech_public_name("X.Cloudflare-ECH.com."));
+    assert!(!is_ech_public_name("cloudflare-ech.com.evil.com"));
+    assert!(!is_ech_public_name("notcloudflare-ech.com"));
+    assert!(!is_ech_public_name("ééééééééé.example")); // 非 ASCII 不 panic
+    assert!(!e.ech_outer_blocked("x.cloudflare-ech.com", 443, sw, &sync, NOW));
+    e.block.add("evil.com");
+    assert!(e.ech_outer_blocked("cloudflare-ech.com.evil.com", 443, sw, &sync, NOW));
+    // DNS 响应 Ech 目标子域豁免, 普通 CNAME 子域照拦
+    let targets = [ChainTarget { name: "x.cloudflare-ech.com", kind: ChainKind::Ech }];
+    let v = e.judge_dns_response(&["video.example.org"], &[65], &targets, &sync, NOW);
+    assert!(!v.blocked);
+    let targets = [ChainTarget { name: "x.cloudflare-ech.com", kind: ChainKind::Cname }];
+    let v = e.judge_dns_response(&["video.example.org"], &[1], &targets, &sync, NOW);
+    assert!(v.blocked);
+    // 非 ASCII 名转 punycode 命中名单
+    let mut e2 = Engine::new();
+    e2.block.add("xn--bcher-kva.example");
+    e2.block.add("xn--4rr70v.example");
+    assert!(e2.blocked("bücher.example", NOW));
+    assert!(e2.blocked("x.广告.example", NOW));
+    assert!(!e2.blocked("good.example", NOW));
 }

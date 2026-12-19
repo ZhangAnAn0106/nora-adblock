@@ -34,6 +34,12 @@ pub struct Config {
     pub conn_log_keep: i32,
     pub conn_log_max: i32,
     pub ipblk_mode: i32,
+    pub wifi_captive_fix: bool,
+    /// r219: AI 自学习打分拦截开关 (默认开)。
+    pub learn_ai: bool,
+    /// r216: 运行时字段 (不从 config 文件解析), grace 期为 true,
+    /// SNI 放行 connmark 改打 CONN_MARK_GRACE。
+    pub boot_grace: bool,
 }
 
 impl Default for Config {
@@ -53,7 +59,7 @@ impl Default for Config {
             quic_exempt_pkgs: Vec::new(),
             cloud_rules: true,
             cloud_auto: true,
-            cloud_interval_hours: 24,
+            cloud_interval_hours: 12,
             proxy_uids: vec![0],
             proxy_pkgs: vec!["com.boxproxy.box".to_string()],
             proxy_marks: vec![16777216, 33554432, 50331648],
@@ -61,11 +67,14 @@ impl Default for Config {
             block_observe_keep: 7,
             block_observe_uid: true,
             temp_allow_min: 10,
-            appeal_enable: true,
+            appeal_enable: false,
             conn_log: false,
             conn_log_keep: 3600,
             conn_log_max: 200,
             ipblk_mode: 1,
+            wifi_captive_fix: true,
+            learn_ai: true,
+            boot_grace: false,
         }
     }
 }
@@ -226,9 +235,8 @@ pub fn load_config(path: &Path) -> Config {
                     seen_quic_mode = true;
                 }
             }
-            "QUIC_EXEMPT_PACKAGES" => {
-                cfg.quic_exempt_pkgs = parse_string_list_value(k, v, std::mem::take(&mut cfg.quic_exempt_pkgs))
-            }
+            // r109: empty exempt list is the generated default, valid.
+            "QUIC_EXEMPT_PACKAGES" => cfg.quic_exempt_pkgs = parse_string_list(v),
             "CLOUD_RULES" => cfg.cloud_rules = parse_bool_value(k, v, cfg.cloud_rules),
             "CLOUD_AUTO" => cfg.cloud_auto = parse_bool_value(k, v, cfg.cloud_auto),
             "CLOUD_INTERVAL_HOURS" => {
@@ -249,6 +257,8 @@ pub fn load_config(path: &Path) -> Config {
             "CONN_LOG" => cfg.conn_log = parse_bool_value(k, v, cfg.conn_log),
             "CONN_LOG_KEEP" => cfg.conn_log_keep = parse_int_value(k, v, cfg.conn_log_keep, 60, 86400).0,
             "CONN_LOG_MAX" => cfg.conn_log_max = parse_int_value(k, v, cfg.conn_log_max, 10, 2000).0,
+            "WIFI_CAPTIVE_FIX" => cfg.wifi_captive_fix = parse_bool_value(k, v, cfg.wifi_captive_fix),
+            "LEARN_AI" => cfg.learn_ai = parse_bool_value(k, v, cfg.learn_ai),
             "IPBLK_MODE" => {
                 let (n, ok) = parse_int_value(k, v, cfg.ipblk_mode, 0, 2);
                 if ok {
@@ -320,9 +330,19 @@ pub fn resolve_package_uids(pkgs: &[String]) -> Vec<i32> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for pkg in pkgs {
-        if let Some(uid) = uids.get(pkg) {
-            if seen.insert(*uid) {
-                out.push(*uid);
+        // r154 三认 uid 跟随：packages.list 为主（uid 变文件必变，
+        // 缓存按 sig 失效）；查不到时用数据目录 owner 兜底（重装
+        // 换 uid 后 packages.list 尚未刷新/被截断时仍跟得上）。
+        let uid = uids.get(pkg).copied().or_else(|| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(format!("/data/data/{pkg}"))
+                .ok()
+                .map(|m| m.uid() as i32)
+                .filter(|u| *u >= 10000)
+        });
+        if let Some(uid) = uid {
+            if seen.insert(uid) {
+                out.push(uid);
             }
         }
     }

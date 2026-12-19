@@ -15,6 +15,7 @@ pub mod domain;
 pub mod engine;
 pub mod hash;
 pub mod ipverdict;
+pub mod learnai;
 pub mod lists;
 pub mod wildcard;
 
@@ -25,4 +26,5 @@ pub use engine::{
     Engine, NameVerdict, Switches,
 };
 pub use ipverdict::IpVerdictCache;
+pub use learnai::LearnAi;
 pub use wildcard::WildcardSet;
