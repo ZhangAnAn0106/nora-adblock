@@ -1,0 +1,7 @@
+# Legacy Go implementation (superseded by rust/ in 1.7.0), exclude from language stats
+daemon/** linguist-vendored=true
+ipblock/** linguist-vendored=true
+# Generated / packaged artifacts
+module/webroot/** linguist-vendored=true
+# Rust is the primary language
+*.rs linguist-detectable=true
