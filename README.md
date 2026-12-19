@@ -1,7 +1,7 @@
 # nora-adblockd
 
 一个跑在 Android 内核层的广告 / 追踪域名拦截模块：用 iptables 把 **DNS 查询**与 **TLS 握手的
-SNI** 送进自研的 Go 守护进程判定，命中就返回 NXDOMAIN 或直接断开连接。规则全部走云端更新，
+SNI** 送进自研的 Rust 守护进程判定，命中就返回 NXDOMAIN 或直接断开连接。规则全部走云端更新，
 没有授权验证、不上传任何数据，并专门与 **BoxProxy 透明代理**做过共存适配。
 
 | | |
@@ -13,7 +13,7 @@ SNI** 送进自研的 Go 守护进程判定，命中就返回 NXDOMAIN 或直接
 | 作者 | 桉桉（GitHub [@ZhangAnAn0106](https://github.com/ZhangAnAn0106)） |
 
 > **English.** A KernelSU / APatch / Magisk module that blocks ad and tracker domains on
-> Android by feeding DNS queries and TLS SNI into a custom Go daemon through NFQUEUE.
+> Android by feeding DNS queries and TLS SNI into a custom Rust daemon through NFQUEUE.
 > Blocked names get an NXDOMAIN answer or a closed connection. Rules come from a
 > self-hosted list; there is no telemetry and no license check, and it is built to coexist
 > with the BoxProxy transparent proxy. Requires arm64-v8a (x86_64 builds of
@@ -29,6 +29,19 @@ SNI** 送进自研的 Go 守护进程判定，命中就返回 NXDOMAIN 或直接
 3. **更新**：规则开机自动增量更新（没变不下载）；模块新版直接刷 zip 升级，配置、名单、学习成果保留。
 4. **临时 root**：刷入后选软重启生效，不要完整重启（完整重启临时 root 失效，需重跑）。
 5. **卸载**：在管理器里点卸载，重启后消失。
+
+---
+
+## 为什么用 Rust
+
+守护、IP 拦截、面板全部用 Rust 写（面板液态 tab 栏为唯一 JS/CSS 例外），不是换个语言好看，是直接对应这个模块的实际收益：
+
+- **性能**：无 GC、零成本抽象，DNS/SNI/QUIC 逐包判定走原生代码热路径，判定快、延迟低，正常连接不排队、不拖网速。
+- **内存安全**：所有权与借用检查在编译期挡住空指针、越界、use-after-free。守护常驻 root 跑、逐包解析不可信的网络数据，畸形包不会把进程打崩，稳定性直接受益。
+- **并发安全**：多队列判定、云端更新、面板请求并发跑，数据竞争在编译期就被拦下，不靠运行时小心翼翼。
+- **静态二进制**：arm64 musl 静态构建，单个二进制不依赖系统库，临时 root / 永久 root、不同 ROM 都能直接跑，包体积约 2.75 MB。
+- **低耗电**：无 GC 停顿、少唤醒少轮询、判定缓存命中不重复算，常驻后台 CPU 占用低。
+- **自研可控**：云端下载自研 fetch（rustls HTTPS）、诊断/配置自研 tar/gzip/sha256、自研集合内核规则树，不依赖 curl/wget 等外部工具，也不打包他人模块。
 
 ---
 
