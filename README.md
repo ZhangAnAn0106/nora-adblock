@@ -6,7 +6,7 @@ SNI** 送进自研的 Go 守护进程判定，命中就返回 NXDOMAIN 或直接
 
 | | |
 |---|---|
-| 版本 | **1.6.0**（versionCode 160） |
+| 版本 | **1.7.0**（versionCode 383） |
 | 架构 | **arm64-v8a**（仅 arm64） |
 | 环境 | KernelSU / APatch / Magisk；内核需支持 NFQUEUE（`nfnetlink_queue`） |
 | 许可 | GPL-3.0 |
@@ -19,6 +19,16 @@ SNI** 送进自研的 Go 守护进程判定，命中就返回 NXDOMAIN 或直接
 > with the BoxProxy transparent proxy. Requires arm64-v8a (x86_64 builds of
 > both the daemon and the IP-layer builder are bundled at the same version)
 > plus a kernel with NFQUEUE support. GPL-3.0.
+
+---
+
+## 使用方法（简洁版）
+
+1. **安装**：在 KernelSU / APatch / Magisk 里刷入模块 zip，重启。首次联网会自动拉云端规则，也可在面板手动更新。
+2. **面板**：在管理器里打开模块 WebUI，四页：首页看状态、拦截看记录、规则改名单、设置改开关与 AI 自学习。
+3. **更新**：规则开机自动增量更新（没变不下载）；模块新版直接刷 zip 升级，配置、名单、学习成果保留。
+4. **临时 root**：刷入后选软重启生效，不要完整重启（完整重启临时 root 失效，需重跑）。
+5. **卸载**：在管理器里点卸载，重启后消失。
 
 ---
 
