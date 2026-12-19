@@ -1,6 +1,4 @@
 # Legacy Go implementation (superseded by rust/ in 1.7.0), exclude from language stats
-daemon/** linguist-vendored=true
-ipblock/** linguist-vendored=true
 # Packaging scripts and generated panel HTML are not the primary language
 *.sh linguist-vendored=true
 *.html linguist-vendored=true
